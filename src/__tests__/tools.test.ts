@@ -51,3 +51,17 @@ test("parses blocks whose fences the web page stripped", () => {
   assert.deepEqual(calls.map((c) => c.name), ["list_dir", "gh"]);
   assert.equal(parseToolCalls("uso la tool\nde lectura").calls.length, 0);
 });
+
+test("security review: secrets and gh token", async () => {
+  assert.equal(needsPermission({ name: "read_file", path: ".env/" }), true);
+  assert.equal(needsPermission({ name: "read_file", path: ".env/." }), true);
+  assert.equal(needsPermission({ name: "search", pattern: ".", path: ".env" }), true);
+  assert.equal(needsPermission({ name: "gh", args: ["auth", "status", "--show-token"] }), true);
+  assert.equal(needsPermission({ name: "gh", args: ["auth", "status"] }), true);
+  assert.equal(needsPermission({ name: "gh", args: ["pr", "checks", "--watch"] }), true);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dots-tools-"));
+  fs.writeFileSync(path.join(dir, ".env"), "SECRET=1");
+  fs.symlinkSync(path.join(dir, ".env"), path.join(dir, "notas.txt"));
+  assert.match(await runTool({ name: "read_file", path: "notas.txt" }, dir, new AbortController().signal), /sensible/);
+  fs.rmSync(dir, { recursive: true });
+});

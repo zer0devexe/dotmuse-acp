@@ -106,7 +106,7 @@ export function parseToolCalls(text: string): { calls: ToolCall[]; errors: strin
 
 /** Explicit command+subcommand pairs that only read; everything else (aliases, extensions, api) asks. */
 const READ_ONLY_GH = new Set(["pr list", "pr view", "pr status", "pr diff", "pr checks", "issue list", "issue view", "issue status",
-  "repo list", "repo view", "run list", "run view", "release list", "release view", "workflow list", "workflow view", "auth status",
+  "repo list", "repo view", "run list", "run view", "release list", "release view", "workflow list", "workflow view",
   "search repos", "search issues", "search prs", "search code", "search commits", "label list", "gist list"]);
 export function toolKind(c: ToolCall): ToolKind {
   switch (c.name) {
@@ -120,11 +120,15 @@ export function toolKind(c: ToolCall): ToolKind {
 function ghReadOnly(c: ToolCall): boolean {
   const a = Array.isArray(c.args) ? c.args.map(String) : [];
   // --web opens a browser; -R/--repo is fine. Anything with "=" executing flags is still read-only for these.
-  return a.length >= 2 && READ_ONLY_GH.has(`${a[0]} ${a[1]}`) && !a.includes("--web") && !a.includes("-w");
+  // Flags that open a browser, print secrets or never exit always ask.
+  const risky = a.some((x) => /^(--web|-w|--show-token(=.*)?|-t|--watch|-i|--interactive)$/.test(x));
+  return a.length >= 2 && READ_ONLY_GH.has(`${a[0]} ${a[1]}`) && !risky;
 }
 /** Whether a call needs the user's approval. */
-export const needsPermission = (c: ToolCall) =>
-  !["read", "search", "fetch"].includes(toolKind(c)) || (c.name === "read_file" && SENSITIVE.test(String(c.path ?? "")));
+/** Normalized path (no trailing "/" or "/.") so ".env/" still counts as sensitive. */
+const normPath = (p: unknown) => path.posix.normalize(String(p ?? ".").replace(/\\/g, "/")).replace(/\/+$/, "");
+const touchesSensitive = (c: ToolCall) => ["read_file", "list_dir", "search"].includes(c.name) && SENSITIVE.test(normPath(c.path));
+export const needsPermission = (c: ToolCall) => !["read", "search", "fetch"].includes(toolKind(c)) || touchesSensitive(c);
 
 export function toolTitle(c: ToolCall): string {
   const s = (v: unknown) => String(v ?? "");
@@ -174,11 +178,14 @@ function exec(cmd: string, args: string[], cwd: string, signal: AbortSignal): Pr
       const sig = (s: NodeJS.Signals) => { try { process.platform === "win32" ? child.kill(s) : process.kill(-child.pid!, s); } catch {} };
       sig("SIGTERM");
       setTimeout(() => sig("SIGKILL"), 3000).unref();
+      // A grandchild that escaped the group can keep the pipes open: stop waiting for them.
+      setTimeout(() => { child.stdout.destroy(); child.stderr.destroy(); done(`${out.trimEnd()}\n[exit killed, ${why}]`); }, 5000).unref();
     };
     const t = setTimeout(() => killTree("tiempo agotado"), CMD_TIMEOUT_MS);
     const onAbort = () => killTree("cancelado");
     signal.addEventListener("abort", onAbort, { once: true });
-    const done = (msg: string) => { clearTimeout(t); signal.removeEventListener("abort", onAbort); resolve(msg); };
+    let settled = false;
+    const done = (msg: string) => { if (settled) return; settled = true; clearTimeout(t); signal.removeEventListener("abort", onAbort); resolve(msg); };
     child.on("error", (e) => done(`error: ${e.message}`));
     child.on("close", (code) => done(`${out.trimEnd()}\n[exit ${code ?? "killed"}${why ? `, ${why}` : ""}]`));
   });
@@ -195,7 +202,10 @@ export async function runTool(c: ToolCall, cwd: string, signal: AbortSignal): Pr
           .map((e) => e.name + (e.isDirectory() ? "/" : "")).sort().join("\n") || "(vacía)");
       }
       case "read_file": {
-        const lines = readRegular(resolveInside(cwd, c.path)).split("\n");
+        const real = resolveInside(cwd, c.path);
+        // A link or odd spelling must not reach a secret without the permission its real name would ask for.
+        if (SENSITIVE.test(real) && !SENSITIVE.test(normPath(c.path))) return `error: ${c.path} apunta a un archivo sensible; pídelo por su nombre real`;
+        const lines = readRegular(real).split("\n");
         const off = Math.max(0, Number(c.offset ?? 1) - 1);
         const lim = Number(c.limit ?? 400);
         const out = lines.slice(off, off + lim).map((l, i) => `${off + i + 1}\t${l}`).join("\n");
@@ -203,7 +213,8 @@ export async function runTool(c: ToolCall, cwd: string, signal: AbortSignal): Pr
       }
       case "search": {
         const where = resolveInside(cwd, c.path);
-        return cap(await exec("rg", ["-n", "--no-heading", "-m", "50", "--", String(c.pattern ?? ""), where], cwd, signal)
+        const hide = SENSITIVE.test(normPath(c.path)) ? [] : ["--glob", "!.env*", "--glob", "!*.pem", "--glob", "!*.key", "--glob", "!id_*", "--glob", "!*credentials*", "--glob", "!*secret*"];
+        return cap(await exec("rg", ["-n", "--no-heading", "-m", "50", ...hide, "--", String(c.pattern ?? ""), where], cwd, signal)
           .then((r) => r.startsWith("error:") ? exec("grep", ["-rnE", "--exclude-dir=node_modules", "--exclude-dir=.git", "--", String(c.pattern ?? ""), where], cwd, signal) : r));
       }
       case "write_file": {
