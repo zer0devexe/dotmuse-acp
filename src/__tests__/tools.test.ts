@@ -76,3 +76,21 @@ test("a mangled tool call is reported instead of ending the turn", () => {
 test("escaped newlines left in prose count as a mangled call", () => {
   assert.equal(parseToolCalls('Image not found\\n\\n## Churn por antigüedad\\n\\n| a |').errors.length, 1);
 });
+
+test("delegate asks permission (kind other); delegate_status does not; instructions explain it only when available", async () => {
+  const { toolInstructions, toolKind } = await import("../tools.js");
+  assert.equal(needsPermission({ name: "delegate", assistant: "jarvis", task: "x" }), true);
+  assert.equal(toolKind({ name: "delegate" }), "other");
+  assert.equal(needsPermission({ name: "delegate_status", id: "d1" }), false);
+  const team = { self: "F.R.I.D.A.Y", maxActive: 2, members: [
+    { id: "friday", name: "F.R.I.D.A.Y", site: "ChatGPT" }, { id: "jarvis", name: "J.A.R.V.I.S", site: "Meta" }] };
+  const plain = toolInstructions("/p");
+  assert.ok(!plain.includes("delegate"));
+  const lead = toolInstructions("/p", team);
+  assert.match(lead, /- delegate \{"assistant", "task", "wait"\?\}/);
+  assert.match(lead, /"jarvis" \(J\.A\.R\.V\.I\.S, Meta\)/);
+  assert.match(lead, /"friday" \(F\.R\.I\.D\.A\.Y, ChatGPT, tú en otra conversación\)/);
+  assert.match(lead, /Máximo 2 encargos a la vez/);
+  assert.match(toolInstructions("/p", "delegated"), /no puedes usar delegate/);
+  assert.equal(parseToolCalls('```tool\n{"name":"delegate","assistant":"jarvis","task":"revisa"}\n```').calls[0].assistant, "jarvis");
+});

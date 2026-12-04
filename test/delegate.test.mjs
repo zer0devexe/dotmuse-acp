@@ -1,0 +1,300 @@
+// delegate / delegate_status end to end: a real ACP agent process (DOTS_ACP_FAKE=1, no browser)
+// with a scripted fake assistant, and the MCP daemon on random local ports.
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { Daemon } from "../dist/mcp/daemon.js";
+import { spawnAcpAgent } from "./helpers/acp-stdio-client.mjs";
+
+const FRIDAY = "F.R.I.D.A.Y";
+const JARVIS = "J.A.R.V.I.S";
+/** A message of the scripted fake assistant that calls tools. */
+const tools = (...calls) => calls.map((c) => "```tool\n" + JSON.stringify(c) + "\n```").join("\n");
+/** First message of a session for the scripted fake: each later send answers with the next step. */
+const script = (...steps) => "SCRIPT:" + JSON.stringify(steps);
+
+async function setup(t, env = {}) {
+  const stateDir = fs.mkdtempSync(join(tmpdir(), "dots-delegate-state-"));
+  const cwd = fs.mkdtempSync(join(tmpdir(), "dots-delegate-cwd-"));
+  const daemon = new Daemon({ token: "public-token", ipcToken: "local-token", stateDir, mcpPort: 0, ipcPort: 0 });
+  const { mcpPort, ipcPort } = await daemon.start();
+  const registrations = [];
+  const register = daemon.tools.register.bind(daemon.tools);
+  t.mock.method(daemon.tools, "register", (sessionId, dir, delegate) => {
+    const result = register(sessionId, dir, delegate);
+    if (result) registrations.push({ sessionId, delegate, toolToken: result.toolToken });
+    return result;
+  });
+  const client = spawnAcpAgent({ env: {
+    DOTS_ACP_FAKE_AGENT: "1", DOTS_ACP_FAKE_SHARED: "chatgpt", DOTS_BACKEND: "meta", DOTS_TRANSPORT: "browser",
+    DOTS_TOOLS: "1", DOTS_MCP_TOOLS: "1", DOTS_IPC_PORT: String(ipcPort), DOTS_IPC_TOKEN: daemon.ipcToken,
+    DOTS_CONFIG_DIR: stateDir, DOTS_DATA_DIR: stateDir, DOTS_DOT_NAME: FRIDAY, DOTS_MUSE_NAME: JARVIS, ...env,
+  } });
+  t.after(async () => {
+    await client.close();
+    await daemon.close();
+    fs.rmSync(cwd, { force: true, recursive: true });
+    fs.rmSync(stateDir, { force: true, recursive: true });
+  });
+  await client.call("initialize", { protocolVersion: 1, clientCapabilities: {} });
+  const { sessionId } = await client.call("session/new", { cwd, mcpServers: [] });
+  const prompt = (text, timeoutMs = 10_000) => client.call("session/prompt", { sessionId, prompt: [{ type: "text", text }] }, { timeoutMs });
+
+  const handled = new Set();
+  /** The next permission request the agent sent, in arrival order. */
+  async function nextPermission(timeoutMs = 5000) {
+    const end = Date.now() + timeoutMs;
+    for (;;) {
+      const req = client.messages.find((m) => m.method === "session/request_permission" && Object.hasOwn(m, "id") && !handled.has(m.id));
+      if (req) { handled.add(req.id); return req; }
+      assert.ok(Date.now() < end, "no permission request arrived");
+      await delay(10);
+    }
+  }
+  const answer = (req, optionId = "allow") => client.respond(req.id, { outcome: { outcome: "selected", optionId } });
+  const updates = () => client.notifications.filter((n) => n.method === "session/update").map((n) => ({ sessionId: n.params.sessionId, ...n.params.update }));
+  /** Final text of the parent's tool call whose title starts with `prefix`. */
+  function toolOutputs(prefix) {
+    const ids = updates().filter((u) => u.sessionUpdate === "tool_call" && u.title.startsWith(prefix)).map((u) => u.toolCallId);
+    return ids.map((id) => updates().filter((u) => u.toolCallId === id && u.content).map((u) => u.content[0].content.text).pop() ?? "");
+  }
+  async function waitFor(check, what, timeoutMs = 5000) {
+    const end = Date.now() + timeoutMs;
+    while (!check()) {
+      assert.ok(Date.now() < end, `timed out waiting for ${what}`);
+      await delay(10);
+    }
+  }
+  const mcp = async (name, args) => {
+    const res = await fetch(`http://127.0.0.1:${mcpPort}/mcp/public-token`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    return (await res.json()).result;
+  };
+  return { client, cwd, sessionId, prompt, nextPermission, answer, updates, toolOutputs, waitFor, registrations, mcp };
+}
+
+test("delegate with wait: the task runs in the same folder and its tools ask permission in the parent chat", async (t) => {
+  const { client, cwd, sessionId, prompt, nextPermission, answer, updates, toolOutputs } = await setup(t);
+  const task = script(tools({ name: "write_file", path: "api.txt", content: "API" }), "Hecho: api.txt escrito.");
+  const turn = prompt(script(tools({ name: "delegate", assistant: "jarvis", task }), "Listo."));
+
+  const ask = await nextPermission();
+  assert.equal(ask.params.sessionId, sessionId);
+  assert.equal(ask.params.toolCall.kind, "other");
+  assert.match(ask.params.toolCall.title, /^delegate → jarvis: SCRIPT:/);
+  assert.equal(ask.params.toolCall.rawInput.task, task);
+  answer(ask);
+
+  const write = await nextPermission();
+  assert.equal(write.params.sessionId, sessionId, "the delegated task asks in the parent chat");
+  assert.equal(write.params.toolCall.title, `${JARVIS} › write_file: api.txt`);
+  assert.equal(fs.existsSync(join(cwd, "api.txt")), false);
+  answer(write);
+
+  assert.equal((await turn).stopReason, "end_turn");
+  assert.equal(fs.readFileSync(join(cwd, "api.txt"), "utf8"), "API");
+  const [result] = toolOutputs("delegate → jarvis");
+  assert.match(result, /^\[encargo d1 · J\.A\.R\.V\.I\.S · terminado en \d+ s\]/);
+  assert.match(result, /Hecho: api\.txt escrito\./);
+  assert.ok(!/comparte una sola conversación/.test(result), "Muse sessions are isolated: no serialization note");
+  // Everything the delegated task did shows up in the parent session, titled with its name.
+  assert.ok(updates().every((u) => u.sessionId === sessionId));
+  const childCall = updates().find((u) => u.sessionUpdate === "tool_call" && u.title === `${JARVIS} › write_file: api.txt`);
+  assert.deepEqual(updates().filter((u) => u.toolCallId === childCall.toolCallId).map((u) => u.status), ["pending", "in_progress", "completed"]);
+  // Its own text is the tool result, not part of the parent's reply.
+  const said = updates().filter((u) => u.sessionUpdate === "agent_message_chunk").map((u) => u.content.text).join("");
+  assert.ok(!said.includes('{"name":"write_file"'));
+  client.assertStdoutPure();
+});
+
+test("delegate without waiting returns an id; delegate_status reports progress and collects the result", async (t) => {
+  const { prompt, nextPermission, answer, toolOutputs } = await setup(t);
+  const task = script({ reply: "Modelos revisados, sin errores.", delay: 400 });
+  const turn = prompt(script(
+    tools({ name: "delegate", assistant: "jarvis", task, wait: false }),
+    tools({ name: "delegate_status", id: "d1" }),
+    tools({ name: "delegate_status", id: "d1", wait: true }),
+    tools({ name: "delegate_status" }),
+    "Fin.",
+  ));
+  answer(await nextPermission());
+  assert.equal((await turn).stopReason, "end_turn");
+  const [started] = toolOutputs("delegate → jarvis");
+  assert.match(started, /Encargo d1 enviado a J\.A\.R\.V\.I\.S/);
+  assert.match(started, /delegate_status \{"id": "d1"\}/);
+  const [running, finished] = toolOutputs("delegate_status: d1");
+  assert.match(running, /\[encargo d1 · J\.A\.R\.V\.I\.S · (trabajando|en cola)/);
+  assert.match(finished, /terminado/);
+  assert.match(finished, /Modelos revisados, sin errores\./);
+  const [list] = toolOutputs("delegate_status: todos");
+  assert.match(list, /- d1 → J\.A\.R\.V\.I\.S: terminado/);
+});
+
+test("Friday delegates through MCP and a Friday task's tools are relayed to the parent chat", async (t) => {
+  const { client, cwd, sessionId, prompt, nextPermission, answer, registrations, mcp, toolOutputs } = await setup(t, {
+    DOTS_ACP_FAKE_DELAY_MS: "300", DOTS_MCP_TOOL_QUIET_MS: "200",
+  });
+  await client.call("session/set_config_option", { sessionId, configId: "model", value: "friday" });
+  const turn = prompt("Friday, reparte el trabajo.");
+  await waitForRegistration(registrations, sessionId);
+  const parent = registrations.find((r) => r.sessionId === sessionId);
+  assert.equal(parent.delegate, true);
+
+  // Friday (via its MCP connector) hands a task to Jarvis and waits for it.
+  const jarvisTask = script(tools({ name: "write_file", path: "jarvis.txt", content: "J" }), "Jarvis terminó.");
+  const delegated = mcp("delegate", { toolToken: parent.toolToken, assistant: "jarvis", task: jarvisTask });
+  const ask = await nextPermission();
+  assert.equal(ask.params.sessionId, sessionId);
+  assert.equal(ask.params.toolCall.kind, "other");
+  answer(ask);
+  const write = await nextPermission();
+  assert.equal(write.params.toolCall.title, `${JARVIS} › write_file: jarvis.txt`);
+  answer(write);
+  const result = await delegated;
+  assert.equal(result.isError, undefined);
+  assert.match(result.content[0].text, /Jarvis terminó\./);
+  assert.equal(fs.readFileSync(join(cwd, "jarvis.txt"), "utf8"), "J");
+  assert.equal((await turn).stopReason, "end_turn");
+
+  // Jarvis hands a task to Friday: Friday's own MCP calls ask in the parent chat too.
+  await client.call("session/set_config_option", { sessionId, configId: "model", value: "jarvis" });
+  const second = prompt(script(tools({ name: "delegate", assistant: "friday", task: "Escribe friday.txt" }), "Ok."));
+  answer(await nextPermission());
+  const child = await waitForRegistration(registrations, (id) => id !== sessionId);
+  assert.equal(child.delegate, "nested");
+  // A delegated Friday cannot delegate either.
+  const nested = await mcp("delegate", { toolToken: child.toolToken, assistant: "jarvis", task: "x" });
+  assert.equal(nested.isError, true);
+  assert.match(nested.content[0].text, /no puede delegar/);
+  const fridayWrite = mcp("write_file", { toolToken: child.toolToken, path: "friday.txt", content: "F" });
+  const fridayAsk = await nextPermission();
+  assert.equal(fridayAsk.params.sessionId, sessionId);
+  assert.equal(fridayAsk.params.toolCall.title, `${FRIDAY} › write_file: friday.txt`);
+  answer(fridayAsk);
+  assert.match((await fridayWrite).content[0].text, /escrito friday\.txt/);
+  assert.equal((await second).stopReason, "end_turn");
+  const [fridayResult] = toolOutputs("delegate → friday");
+  assert.match(fridayResult, /Escribe friday\.txt/);
+  assert.match(fridayResult, /no uses delegate/);
+  assert.equal(fs.readFileSync(join(cwd, "friday.txt"), "utf8"), "F");
+});
+
+async function waitForRegistration(registrations, match) {
+  const test = typeof match === "function" ? (r) => match(r.sessionId) : (r) => r.sessionId === match;
+  const end = Date.now() + 5000;
+  for (;;) {
+    const found = registrations.find(test);
+    if (found) return found;
+    assert.ok(Date.now() < end, "the agent did not register the session");
+    await delay(10);
+  }
+}
+
+test("a delegated task cannot delegate (maximum depth 1) and is not asked about it", async (t) => {
+  const { prompt, nextPermission, answer, client, toolOutputs } = await setup(t);
+  const task = script(tools({ name: "delegate", assistant: "jarvis", task: "más trabajo" }), { reply: "Resultado: ", echo: true });
+  const turn = prompt(script(tools({ name: "delegate", assistant: "jarvis", task }), "Fin."));
+  answer(await nextPermission());
+  assert.equal((await turn).stopReason, "end_turn");
+  const permissions = client.messages.filter((m) => m.method === "session/request_permission");
+  assert.equal(permissions.length, 1, "only the parent's delegate asked");
+  const [nested] = toolOutputs(`${JARVIS} › delegate`);
+  assert.match(nested, /^error: .*no puede delegar \(profundidad máxima 1\)/);
+  const [result] = toolOutputs("delegate → jarvis");
+  assert.match(result, /no puede delegar/);
+});
+
+test("at most 2 delegated tasks at once; 'allow always' skips later prompts; cancelling the chat cancels them", async (t) => {
+  const { prompt, nextPermission, answer, client, sessionId, toolOutputs } = await setup(t);
+  const slow = script({ reply: "tarde", delay: 30_000 });
+  const turn = prompt(script(
+    tools(
+      { name: "delegate", assistant: "jarvis", task: slow, wait: false },
+      { name: "delegate", assistant: "jarvis", task: slow, wait: false },
+      { name: "delegate", assistant: "jarvis", task: slow, wait: false },
+    ),
+    "Encargados.",
+    // Second prompt, after the cancel:
+    tools({ name: "delegate_status" }),
+    "Visto.",
+  ));
+  answer(await nextPermission(), "always");
+  assert.equal((await turn).stopReason, "end_turn");
+  assert.equal(client.messages.filter((m) => m.method === "session/request_permission").length, 1);
+  const [first, second, third] = toolOutputs("delegate → jarvis");
+  assert.match(first, /Encargo d1 enviado/);
+  assert.match(second, /Encargo d2 enviado/);
+  assert.match(third, /^error: ya hay 2 encargos en marcha \(d1 → J\.A\.R\.V\.I\.S, d2 → J\.A\.R\.V\.I\.S\); el máximo es 2/);
+
+  // The turn is over but the tasks still run; cancelling the chat stops them.
+  client.notify("session/cancel", { sessionId });
+  await delay(100);
+  assert.equal((await prompt("¿cómo van?")).stopReason, "end_turn");
+  const [list] = toolOutputs("delegate_status: todos");
+  assert.match(list, /- d1 → J\.A\.R\.V\.I\.S: cancelado/);
+  assert.match(list, /- d2 → J\.A\.R\.V\.I\.S: cancelado/);
+});
+
+test("cancelling a turn that waits for a task cancels the task", async (t) => {
+  const { prompt, nextPermission, answer, client, sessionId, toolOutputs } = await setup(t);
+  const turn = prompt(script(
+    tools({ name: "delegate", assistant: "jarvis", task: script({ reply: "nunca", delay: 30_000 }) }),
+    // Second prompt:
+    tools({ name: "delegate_status", id: "d1" }),
+    "Visto.",
+  ));
+  answer(await nextPermission());
+  await delay(100);
+  client.notify("session/cancel", { sessionId });
+  assert.equal((await turn).stopReason, "cancelled");
+  const [waited] = toolOutputs("delegate → jarvis");
+  assert.match(waited, /^error: \[encargo d1 · J\.A\.R\.V\.I\.S · cancelado\]/);
+  assert.equal((await prompt("¿y el encargo?")).stopReason, "end_turn");
+  const [status] = toolOutputs("delegate_status: d1");
+  assert.match(status, /^error: \[encargo d1 · J\.A\.R\.V\.I\.S · cancelado\]/);
+});
+
+test("tasks of an assistant with one shared conversation run one after another and say so", async (t) => {
+  // Every fake backend shares its chat here, like the real Dot.
+  const { prompt, nextPermission, answer, toolOutputs } = await setup(t, { DOTS_ACP_FAKE_SHARED: "chatgpt,meta" });
+  const turn = prompt(script(
+    // Waiting here would deadlock: this very turn holds Jarvis's only conversation.
+    tools({ name: "delegate", assistant: "jarvis", task: "x" }),
+    tools({ name: "delegate", assistant: "jarvis", task: script("uno"), wait: false }),
+    tools({ name: "delegate_status", id: "d1", wait: true }),
+    "Fin.",
+    // Second prompt:
+    tools({ name: "delegate_status", id: "d1", wait: true }),
+    "Visto.",
+  ));
+  answer(await nextPermission());
+  answer(await nextPermission());
+  assert.equal((await turn).stopReason, "end_turn");
+  const [blocked, queued] = toolOutputs("delegate → jarvis");
+  assert.match(blocked, /^error: J\.A\.R\.V\.I\.S comparte una sola conversación web y este turno la está usando/);
+  assert.match(queued, /Encargo d1 enviado/);
+  // Still queued behind this turn: the status answers instead of waiting forever.
+  const [status] = toolOutputs("delegate_status: d1");
+  assert.match(status, /en cola/);
+  // Once the turn ends, the task gets the conversation and its result notes it ran serially.
+  assert.equal((await prompt("¿y ahora?")).stopReason, "end_turn");
+  const [, done] = toolOutputs("delegate_status: d1");
+  assert.match(done, /^\[encargo d1 · J\.A\.R\.V\.I\.S · terminado/);
+  assert.match(done, /uno/);
+  assert.match(done, /comparte una sola conversación web, así que este encargo esperó su turno y se ejecutó en serie/);
+});
+
+test("a task that outlives DOTS_DELEGATE_TIMEOUT_MS is cancelled and reported as timed out", async (t) => {
+  const { prompt, nextPermission, answer, toolOutputs } = await setup(t, { DOTS_DELEGATE_TIMEOUT_MS: "200" });
+  const turn = prompt(script(tools({ name: "delegate", assistant: "jarvis", task: script({ reply: "tarde", delay: 30_000 }) }), "Fin."));
+  answer(await nextPermission());
+  assert.equal((await turn).stopReason, "end_turn");
+  const [result] = toolOutputs("delegate → jarvis");
+  assert.match(result, /^error: \[encargo d1 · J\.A\.R\.V\.I\.S · tiempo agotado \(1 s\)\]/);
+});
