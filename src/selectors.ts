@@ -28,6 +28,8 @@ const chatgptSelectors = {
   busyIndicator: '.typing-indicator[data-visible="true"], .working-indicator[data-visible="true"], .typing-bubble[data-active="true"]',
   /** Markdown body inside an assistant message (fallback to the container). */
   assistantMarkdown: '.message-text, .markdown, .prose',
+  /** Screen-reader surrogate inside an assistant message (skipped if code blocks only live in the visual DOM). */
+  assistantSurrogate: '',
   /** Login markers (shown when logged out). */
   loginButton: 'button[data-testid="login-button"], a[href*="/auth/login"]',
   /**
@@ -53,7 +55,9 @@ const metaSelectors: typeof chatgptSelectors = {
   userMessage: '[data-message-item="true"][data-message-role="user"]',
   busyIndicator: '[role="log"][aria-label="Chat messages"] [aria-busy="true"]',
   // Plain-text copy of each message (screen-reader surrogate), prefixed with "Assistant message: ".
+  // When code blocks exist only in the visual sibling DOM, browser.ts skips this surrogate and serializes the rendered nodes.
   assistantMarkdown: '[data-message-accessibility-surrogate="true"]',
+  assistantSurrogate: '[data-message-accessibility-surrogate="true"]',
   loginButton: 'a[href*="login" i]:visible, button:has-text("Log in"):visible',
   // Proposed selectors for Muse's side chats / new chat control (falls back to shared chat if absent).
   newChatButton: [
