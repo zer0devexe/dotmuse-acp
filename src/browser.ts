@@ -5,6 +5,13 @@ import fs from "node:fs";
 import { BACKEND, urlFor, selectorsFor, type Backend } from "./selectors.js";
 import { log } from "./log.js";
 import { ensurePrivateDir, escapeRegExp, writePrivateFile } from "./secure.js";
+import {
+  KeyedLock,
+  acquireFileLock,
+  ConversationStore,
+  SharedSessionTracker,
+  isConversationUrl,
+} from "./sessions.js";
 
 /** Optional: which Dot to open by its sidebar name. Unset = your default Dot (chatgpt.com/dots/home). */
 export const DOTS_NAME = process.env.DOTS_NAME?.trim() || "";
@@ -15,6 +22,8 @@ const HEADLESS = process.env.DOTS_HEADLESS === "1";
 
 /** File (0600, inside the 0700 profile) where the browser owner records its secret CDP WebSocket URL. */
 const CDP_FILE = "dotmuse-cdp.json";
+/** Cross-process lockfile (0600, inside the 0700 profile) serializing full turns on a shared chat tab. */
+const TURN_LOCK_FILE_NAME = "dotmuse-turn.lock";
 
 /**
  * Called by the process that launched the browser: records the per-launch WebSocket URL
@@ -42,23 +51,79 @@ export function ownBrowserWsUrl(profileDir: string, port: number): string {
   return ws;
 }
 
+export type TurnContext = {
+  /** True if this session has its own dedicated web conversation; false if sharing the assistant's chat. */
+  isolated: boolean;
+  /** Current URL of the web conversation. */
+  url: string;
+  /** Sends one message in this conversation (caller already holds the full-turn lock). */
+  send: (text: string, onDelta: (chunk: string) => void, signal: AbortSignal) => Promise<"end_turn" | "cancelled">;
+};
+
+export type BackendOptions = {
+  dataDir?: string;
+  profileDir?: string;
+  pinnedUrl?: string;
+  getContext?: () => Promise<BrowserContext>;
+  sendRaw?: (page: Page, text: string, onDelta: (chunk: string) => void, signal: AbortSignal) => Promise<"end_turn" | "cancelled">;
+  newChatSettleMs?: number;
+  lockPollMs?: number;
+};
+
+type SessionEntry = {
+  page: Page | null;
+  isolated: boolean;
+  urlSaved: boolean;
+  savedUrl?: string;
+};
+
+function normalizeUrl(url: string): string {
+  try {
+    const u = new URL(url);
+    u.pathname = u.pathname.replace(/\/+$/, "") || "/";
+    return u.toString();
+  } catch {
+    return url;
+  }
+}
+
+function sameHost(url: string, baseUrl: string): boolean {
+  try {
+    return new URL(url).hostname === new URL(baseUrl).hostname;
+  } catch {
+    return false;
+  }
+}
+
 export type BackendApi = ReturnType<typeof createBackend>;
 
-/** One browser (own profile, port and window class) driving one web chat. */
-export function createBackend(kind: Backend) {
+/** One browser (own profile, port and window class) driving one web assistant. */
+export function createBackend(kind: Backend, opts?: BackendOptions) {
 const IS_META = kind === "meta";
 const CHATGPT_URL = urlFor(kind);
 const selectors = selectorsFor(kind);
-const PROFILE_DIR =
-  (kind === BACKEND && process.env.DOTS_PROFILE_DIR) || path.join(DATA_DIR, IS_META ? "meta-profile" : "profile");
+const dataDir = opts?.dataDir ?? DATA_DIR;
+const PROFILE_DIR = opts?.profileDir
+  ?? ((kind === BACKEND && process.env.DOTS_PROFILE_DIR) || path.join(dataDir, IS_META ? "meta-profile" : "profile"));
+const PINNED_URL = opts?.pinnedUrl !== undefined
+  ? opts.pinnedUrl
+  : (kind === BACKEND ? process.env.DOTS_CONVERSATION_URL : undefined);
+const TURN_LOCK_FILE = path.join(PROFILE_DIR, TURN_LOCK_FILE_NAME);
+const supportsNewChat = Boolean(selectors.newChatButton) && !PINNED_URL;
+const newChatSettleMs = opts?.newChatSettleMs ?? 4_000;
 
 const CDP_PORT = (kind === BACKEND && Number(process.env.DOTS_CDP_PORT)) || (IS_META ? 9334 : 9333);
 const WINDOW_CLASS = IS_META ? "muse-acp" : "dots-acp";
+const conversations = new ConversationStore(dataDir);
+const sharedTracker = new SharedSessionTracker(PROFILE_DIR);
+const turnLocks = new KeyedLock();
+
 let ctxPromise: Promise<BrowserContext> | null = null;
-/** True when attached to another process's browser: use our own tab and never close it. */
+/** True when attached to another process's browser: never close the whole browser or clobber its tabs. */
 let sharedBrowser = false;
 
 async function getContext(headless = HEADLESS, visible = false): Promise<BrowserContext> {
+  if (opts?.getContext) return opts.getContext();
   if (!ctxPromise) {
     // The profile holds the logged-in cookies: owner only.
     ensurePrivateDir(PROFILE_DIR);
@@ -94,7 +159,22 @@ async function getContext(headless = HEADLESS, visible = false): Promise<Browser
   return ctxPromise;
 }
 
+const sessionEntries = new Map<string, SessionEntry>();
+const claimedPages = new WeakSet<Page>();
+const isolatedPages = new WeakSet<Page>();
+let dotPage: Promise<Page> | null = null;
+
 async function closeContext() {
+  if (sharedBrowser) {
+    // Close only isolated tabs we created whose conversation URL is already persisted.
+    for (const entry of sessionEntries.values()) {
+      if (entry.isolated && entry.urlSaved && entry.page && !entry.page.isClosed()) {
+        await entry.page.close().catch(() => {});
+      }
+    }
+  }
+  sessionEntries.clear();
+  dotPage = null;
   if (ctxPromise) {
     const ctx = await ctxPromise.catch(() => null);
     if (sharedBrowser) await ctx?.browser()?.close().catch(() => {}); // only disconnects
@@ -103,34 +183,221 @@ async function closeContext() {
   ctxPromise = null;
 }
 
-let dotPage: Promise<Page> | null = null;
-/** Returns the warm Dot tab, opening it once per process. */
-function openDot(): Promise<Page> {
-  if (!dotPage) {
-    dotPage = openDotFresh();
-    dotPage.then((p) => p.on("close", () => (dotPage = null))).catch(() => (dotPage = null));
+async function waitComposerOrLogin(page: Page): Promise<"composer" | "unknown"> {
+  const composerOrLogin = await Promise.race([
+    page.waitForSelector(selectors.composer, { timeout: 30_000 }).then(() => "composer" as const),
+    page.waitForSelector(selectors.loginButton, { timeout: 30_000 }).then(() => "login" as const),
+  ]).catch(() => "unknown" as const);
+  if (composerOrLogin === "login")
+    throw new Error(`No hay sesión en ${CHATGPT_URL}. Ejecuta \`dots-acp login\`${IS_META ? " con DOTS_BACKEND=meta" : ""} primero.`);
+  return composerOrLogin;
+}
+
+async function countConversationMessages(page: Page): Promise<number> {
+  const u = await page.locator(selectors.userMessage).count().catch(() => 0);
+  const a = await page.locator(selectors.assistantMessage).count().catch(() => 0);
+  return u + a;
+}
+
+/** Tries to start a brand-new isolated chat in `page` (e.g. Muse side chat). */
+async function tryStartNewChat(page: Page): Promise<{ ok: boolean; reason?: string }> {
+  if (!selectors.newChatButton) return { ok: false, reason: "unsupported" };
+  const beforeUrl = page.url();
+  const beforeMsgs = await countConversationMessages(page);
+
+  const newChatBtn = page.locator(selectors.newChatButton).first();
+  let visible = await newChatBtn.isVisible().catch(() => false);
+  if (!visible && selectors.sidebarToggle) {
+    const toggle = page.locator(selectors.sidebarToggle).first();
+    if (await toggle.isVisible().catch(() => false)) {
+      await toggle.click({ timeout: 2_000 }).catch(() => {});
+      await newChatBtn.waitFor({ state: "visible", timeout: 2_000 }).catch(() => {});
+      visible = await newChatBtn.isVisible().catch(() => false);
+    }
   }
+  if (!visible) return { ok: false, reason: "no_button" };
+
+  try {
+    await newChatBtn.click({ timeout: 5_000 });
+  } catch {
+    return { ok: false, reason: "click_failed" };
+  }
+
+  const deadline = Date.now() + newChatSettleMs;
+  while (Date.now() < deadline) {
+    if (page.url() !== beforeUrl) break;
+    if (beforeMsgs > 0 && (await countConversationMessages(page)) === 0) break;
+    await page.waitForTimeout(100);
+  }
+
+  await page.waitForSelector(selectors.composer, { timeout: 15_000 }).catch(() => {});
+  const afterUrl = page.url();
+  const afterMsgs = await countConversationMessages(page);
+  if (afterUrl !== beforeUrl && isConversationUrl(afterUrl, CHATGPT_URL)) return { ok: true };
+  if (afterMsgs === 0) return { ok: true };
+  return { ok: false, reason: "unchanged" };
+}
+
+async function claimBlankOrNewTab(ctx: BrowserContext): Promise<Page> {
+  const blank = ctx.pages().find((p) => !claimedPages.has(p) && !p.isClosed() && p.url() === "about:blank");
+  const page = blank ?? (await ctx.newPage());
+  claimedPages.add(page);
+  return page;
+}
+
+function captureUrl(sessionId: string, entry: SessionEntry) {
+  if (!entry.isolated || !entry.page || entry.page.isClosed()) return;
+  const cur = entry.page.url();
+  if (isConversationUrl(cur, CHATGPT_URL) && cur !== entry.savedUrl) {
+    entry.savedUrl = cur;
+    entry.urlSaved = true;
+    conversations.set(kind, sessionId, cur);
+    log(`conversación guardada (${sessionId.slice(0, 8)}): ${cur}`);
+  }
+}
+
+/**
+ * Opens or reattaches the dedicated tab/conversation for `(sessionId, kind)`.
+ * Returns `{ isolated: false, page: null }` if the site cannot start a new chat
+ * (caller then falls back to the shared tab under the shared turn lock).
+ */
+async function openSessionConversation(sessionId: string, signal?: AbortSignal): Promise<SessionEntry | null> {
+  return turnLocks.withLock(`open:${kind}`, signal, async () => {
+    const existing = sessionEntries.get(sessionId);
+    if (existing && existing.page && !existing.page.isClosed()) return existing;
+    if (existing) sessionEntries.delete(sessionId);
+
+    const ctx = await getContext();
+    const savedUrl = conversations.get(kind, sessionId);
+    let page: Page | null = null;
+
+    if (savedUrl) {
+      const targetNorm = normalizeUrl(savedUrl);
+      const matchingTab = ctx.pages().find(
+        (p) => !claimedPages.has(p) && !p.isClosed() && normalizeUrl(p.url()) === targetNorm,
+      );
+      if (matchingTab) {
+        claimedPages.add(matchingTab);
+        page = matchingTab;
+        const status = await waitComposerOrLogin(page);
+        if (status === "composer" && isConversationUrl(page.url(), CHATGPT_URL)) {
+          const entry: SessionEntry = { page, isolated: true, urlSaved: true, savedUrl: page.url() };
+          isolatedPages.add(page);
+          sessionEntries.set(sessionId, entry);
+          page.on("close", () => sessionEntries.delete(sessionId));
+          log(`sesión ${sessionId.slice(0, 8)} reconectada a pestaña: ${page.url()}`);
+          return entry;
+        }
+      } else {
+        page = await claimBlankOrNewTab(ctx);
+        try {
+          await page.goto(savedUrl, { waitUntil: "domcontentloaded" });
+          const status = await waitComposerOrLogin(page);
+          if (status === "composer" && isConversationUrl(page.url(), CHATGPT_URL)) {
+            const cur = page.url();
+            if (cur !== savedUrl) conversations.set(kind, sessionId, cur);
+            const entry: SessionEntry = { page, isolated: true, urlSaved: true, savedUrl: cur };
+            isolatedPages.add(page);
+            sessionEntries.set(sessionId, entry);
+            page.on("close", () => sessionEntries.delete(sessionId));
+            log(`sesión ${sessionId.slice(0, 8)} restaurada: ${cur}`);
+            return entry;
+          }
+          log(`conversación guardada ya no es válida (${sessionId.slice(0, 8)}); abriendo chat nuevo`);
+          conversations.delete(kind, sessionId);
+        } catch (e) {
+          if (String((e as any)?.message ?? "").includes("No hay sesión")) {
+            if (ctx.pages().length > 1) await page.close().catch(() => {});
+            throw e;
+          }
+          log(`no pude restaurar conversación (${sessionId.slice(0, 8)}); abriendo chat nuevo`);
+          conversations.delete(kind, sessionId);
+        }
+      }
+    }
+
+    if (!page) page = await claimBlankOrNewTab(ctx);
+    try {
+      if (!sameHost(page.url(), CHATGPT_URL) || isConversationUrl(page.url(), CHATGPT_URL)) {
+        await page.goto(CHATGPT_URL, { waitUntil: "domcontentloaded" });
+      }
+      await waitComposerOrLogin(page);
+    } catch (e) {
+      if (ctx.pages().length > 1) await page.close().catch(() => {});
+      throw e;
+    }
+
+    const started = await tryStartNewChat(page);
+    if (started.ok) {
+      const url = page.url();
+      const entry: SessionEntry = { page, isolated: true, urlSaved: false };
+      isolatedPages.add(page);
+      sessionEntries.set(sessionId, entry);
+      page.on("close", () => sessionEntries.delete(sessionId));
+      captureUrl(sessionId, entry);
+      log(`sesión ${sessionId.slice(0, 8)} en chat aislado: ${url}`);
+      return entry;
+    }
+
+    log(
+      `no pude iniciar un chat nuevo en ${CHATGPT_URL} (${started.reason ?? "desconocido"}); ` +
+      `usando conversación compartida (ajusta selectors.newChatButton en src/selectors.ts si cambió la web)`,
+    );
+    const hasOtherSiteTab = ctx.pages().some((p) => p !== page && !p.isClosed() && sameHost(p.url(), CHATGPT_URL));
+    if (sharedBrowser || hasOtherSiteTab) {
+      await page.close().catch(() => {});
+    } else if (!dotPage) {
+      dotPage = Promise.resolve(page);
+      page.on("close", () => (dotPage = null));
+    }
+    return { page: null, isolated: false, urlSaved: false };
+  });
+}
+
+/** Returns the warm shared tab (Dot, pinned URL, or fallback), opening it once per process. */
+async function openDot(): Promise<Page> {
+  if (dotPage) {
+    const existing = await dotPage.catch(() => null);
+    if (existing && !existing.isClosed()) return existing;
+    dotPage = null;
+  }
+  dotPage = openDotFresh();
+  dotPage.then((p) => p.on("close", () => (dotPage = null))).catch(() => (dotPage = null));
   return dotPage;
 }
 
 async function openDotFresh(): Promise<Page> {
   const ctx = await getContext();
-  // Reuse the site's tab if one is already open (shared browser), drop stray blank tabs.
-  const site = new URL(CHATGPT_URL).hostname;
+  // Reuse the site's non-isolated tab if one is already open, drop stray unclaimed blank tabs.
   const pages = ctx.pages();
-  for (const p of pages) if (p.url() === "about:blank" && pages.length > 1) await p.close().catch(() => {});
-  const page = ctx.pages().find((p) => { try { return new URL(p.url()).hostname === site; } catch { return false; } })
-    ?? ctx.pages()[0] ?? (await ctx.newPage());
-  await page.goto(CHATGPT_URL, { waitUntil: "domcontentloaded" });
-  const composerOrLogin = await Promise.race([
-    page.waitForSelector(selectors.composer, { timeout: 30_000 }).then(() => "composer"),
-    page.waitForSelector(selectors.loginButton, { timeout: 30_000 }).then(() => "login"),
-  ]).catch(() => "unknown");
-  if (composerOrLogin === "login")
-    throw new Error(`No hay sesión en ${CHATGPT_URL}. Ejecuta \`dots-acp login\`${IS_META ? " con DOTS_BACKEND=meta" : ""} primero.`);
+  for (const p of pages) {
+    if (!claimedPages.has(p) && !isolatedPages.has(p) && p.url() === "about:blank" && ctx.pages().length > 1) {
+      await p.close().catch(() => {});
+    }
+  }
+  const reusable = ctx.pages().filter((p) =>
+    !isolatedPages.has(p) && !p.isClosed() && (!IS_META || Boolean(PINNED_URL) || !isConversationUrl(p.url(), CHATGPT_URL)),
+  );
+  const page = reusable.find((p) => sameHost(p.url(), CHATGPT_URL))
+    ?? reusable.find((p) => p.url() === "about:blank")
+    ?? (await ctx.newPage());
 
-  if ((kind === BACKEND && process.env.DOTS_CONVERSATION_URL)) {
-    await page.goto(process.env.DOTS_CONVERSATION_URL!, { waitUntil: "domcontentloaded" });
+  // If the shared tab is already on the target page and ready, avoid clobbering it with a reload.
+  const alreadyOnTarget = PINNED_URL
+    ? normalizeUrl(page.url()) === normalizeUrl(PINNED_URL)
+    : IS_META
+      ? sameHost(page.url(), CHATGPT_URL) && !isConversationUrl(page.url(), CHATGPT_URL)
+      : !DOTS_NAME && page.url().startsWith(DOTS_HOME_URL);
+  if (alreadyOnTarget && (await page.locator(selectors.composer).first().isVisible().catch(() => false))) {
+    log("Dot ya abierto:", page.url());
+    return page;
+  }
+
+  await page.goto(CHATGPT_URL, { waitUntil: "domcontentloaded" });
+  await waitComposerOrLogin(page);
+
+  if (PINNED_URL) {
+    await page.goto(PINNED_URL, { waitUntil: "domcontentloaded" });
   } else if (IS_META) {
     // muse.ai: chat on the home page; the conversation continues in this tab.
   } else if (!DOTS_NAME) {
@@ -213,21 +480,20 @@ async function busyAfter(page: Page, sent: string): Promise<boolean> {
 }
 
 /**
- * Sends `text` and streams the reply. `onDelta` receives incremental text.
- * Resolves when streaming ends, timeout, or abort.
+ * Legacy single-message helper: serializes on the shared backend lock when called directly.
+ * Prefer `runTurn` for full agentLoop turns so multi-step tool rounds never interleave.
  */
-// All sessions share one Dot tab, so turns run one at a time.
-let turnLock: Promise<unknown> = Promise.resolve();
-function sendAndStream(
+async function sendAndStream(
   page: Page,
   text: string,
   onDelta: (chunk: string) => void,
   signal: AbortSignal,
 ): Promise<"end_turn" | "cancelled"> {
-  const run = turnLock.then(() => (signal.aborted ? ("cancelled" as const) : sendAndStreamNow(page, text, onDelta, signal)));
-  turnLock = run.catch(() => {});
-  return run;
+  const res = await turnLocks.withLock(`shared:${kind}`, signal, () => sendRaw(page, text, onDelta, signal));
+  return res ?? "cancelled";
 }
+
+const sendRaw = opts?.sendRaw ?? sendAndStreamNow;
 
 async function sendAndStreamNow(
   page: Page,
@@ -315,7 +581,98 @@ async function sendAndStreamNow(
   return "end_turn";
 }
 
-return { kind, PROFILE_DIR, getContext, closeContext, openDot, sendAndStream };
+async function runWithSharedLock(
+  signal: AbortSignal,
+  fn: (ctx: TurnContext) => Promise<"end_turn" | "cancelled">,
+): Promise<"end_turn" | "cancelled"> {
+  const releaseMem = await turnLocks.acquire(`shared:${kind}`, signal);
+  if (!releaseMem) return "cancelled";
+  let releaseFile: (() => void) | null = null;
+  try {
+    releaseFile = await acquireFileLock(TURN_LOCK_FILE, signal, { pollMs: opts?.lockPollMs });
+    if (!releaseFile) return "cancelled";
+    const page = await openDot();
+    if (signal.aborted) return "cancelled";
+    return await fn({
+      isolated: false,
+      url: page.url(),
+      send: (text, onDelta, sig) => sendRaw(page, text, onDelta, sig),
+    });
+  } finally {
+    releaseFile?.();
+    releaseMem();
+  }
+}
+
+/**
+ * Runs a complete ACP turn (initial prompt + all tool rounds in agentLoop) for `sessionId`.
+ * - For backends supporting per-session chats (Muse), opens/restores a dedicated tab and chat URL.
+ * - For shared chats (ChatGPT Dot, pinned URL, or fallback), serializes the entire turn both
+ *   in-process and across processes sharing the browser.
+ */
+async function runTurn(
+  sessionId: string,
+  signal: AbortSignal,
+  fn: (ctx: TurnContext) => Promise<"end_turn" | "cancelled">,
+): Promise<"end_turn" | "cancelled"> {
+  if (!supportsNewChat) return runWithSharedLock(signal, fn);
+
+  const releaseSession = await turnLocks.acquire(`session:${kind}:${sessionId}`, signal);
+  if (!releaseSession) return "cancelled";
+  try {
+    const entry = await openSessionConversation(sessionId, signal);
+    if (!entry || signal.aborted) return "cancelled";
+    if (entry.isolated && entry.page) {
+      const page = entry.page;
+      return await fn({
+        isolated: true,
+        url: page.url(),
+        send: async (text, onDelta, sig) => {
+          const res = await sendRaw(page, text, onDelta, sig);
+          captureUrl(sessionId, entry);
+          return res;
+        },
+      });
+    }
+    return await runWithSharedLock(signal, fn);
+  } finally {
+    releaseSession();
+  }
+}
+
+/** Prewarms the browser safely without navigating tabs owned by another process or creating empty chats. */
+async function prewarm() {
+  await getContext();
+  if (sharedBrowser || supportsNewChat) return;
+  const releaseMem = await turnLocks.acquire(`shared:${kind}`);
+  if (!releaseMem) return;
+  let releaseFile: (() => void) | null = null;
+  try {
+    releaseFile = await acquireFileLock(TURN_LOCK_FILE, undefined, { pollMs: opts?.lockPollMs });
+    if (!releaseFile) return;
+    await openDot();
+  } finally {
+    releaseFile?.();
+    releaseMem();
+  }
+}
+
+const didSessionSwitch = (sessionId: string, cwd: string) => sharedTracker.didSwitch(sessionId, cwd);
+const recordSharedSession = (sessionId: string, cwd: string) => sharedTracker.record(sessionId, cwd);
+
+return {
+  kind,
+  PROFILE_DIR,
+  supportsNewChat,
+  getContext,
+  closeContext,
+  openDot,
+  prewarm,
+  sendAndStream,
+  runTurn,
+  didSessionSwitch,
+  recordSharedSession,
+};
 }
 
 const backends = new Map<Backend, BackendApi>();

@@ -16,10 +16,10 @@ Los dos viven en un solo agente y se eligen en el selector de modelos, igual que
 - **Dos asistentes, un agente:** Dot y Muse aparecen como modelos del mismo proveedor. Cada uno usa su propio navegador y perfil, y solo se abre cuando lo eliges.
 - **Respuestas completas:** los asistentes suelen mandar varios mensajes seguidos ("voy a mirarlo…" y luego la respuesta). El agente los recoge todos y da el turno por terminado cuando la propia página deja de mostrar que está escribiendo.
 - **Solo lo nuevo:** te devuelve únicamente lo que el asistente escribe después de tu mensaje, aunque el chat tenga historial.
-- **Retoma sesiones:** T3 Code puede volver a abrir un chat anterior; el agente se reengancha a la misma conversación.
+- **Retoma sesiones:** T3 Code puede volver a abrir un chat anterior; el agente reabre la conversación web guardada de esa sesión (o se reengancha al Dot).
 - **Mensajes limpios:** quita las instrucciones internas que T3 Code añade a cada mensaje y, al cambiar de modelo en mitad de un chat, el resumen del hilo. El asistente solo ve tu texto.
 - **`/goal`:** `/goal <objetivo>` le da un objetivo, `/goal` pregunta cómo va y `/goal clear` lo cancela.
-- **Un navegador compartido:** si tienes varios chats abiertos, todos usan el mismo navegador y la misma pestaña, sin abrir ventanas nuevas.
+- **Sesiones aisladas y turnos sin mezclar:** varios chats comparten el mismo navegador sin abrir ventanas nuevas. En Muse intenta abrir un chat aparte por sesión y recordar su URL; cuando varias sesiones comparten conversación (como ocurre con Dot), cada turno completo —incluyendo todas sus rondas de herramientas— se serializa de principio a fin.
 
 ## Seguridad
 
@@ -125,11 +125,14 @@ Para reglas endurecidas (con `no_screen_share`, bloqueo de foco/activación e in
 
 ## Cómo funciona (modo navegador)
 
-- `initialize` precarga el navegador del asistente por defecto.
+- `initialize` precarga el navegador del asistente por defecto (sin tocar pestañas de otro proceso ni crear chats vacíos).
 - `session/new`, `session/load` y `session/resume` anuncian Dot y Muse como modelos; `session/set_config_option` (o `session/set_model`) cambia el asistente de esa sesión.
+- **Aislamiento por sesión (`(sesión ACP, asistente)`):**
+  - **Muse (`muse.ai`):** abre una pestaña propia por sesión, intenta crear un chat nuevo / *side chat* (`metaSelectors.newChatButton` / `sidebarToggle` en [`src/selectors.ts`](src/selectors.ts)) y guarda la URL de esa conversación en `conversations.json` (permisos `0600`) para volver a ella en `session/load` y `session/resume`. Si la web cambia y no encuentra el botón de chat nuevo, cae de forma segura a la conversación compartida con serialización de turnos completos.
+  - **Limitación de ChatGPT Dot (`chatgpt.com/dots`):** a diferencia de los chats normales de ChatGPT (`/c/<id>`), un Dot tiene **una única conversación continua** (`chatgpt.com/dots/home`) y no ofrece un botón de "nuevo chat" independiente por sesión. Por eso las sesiones ACP que usan el mismo Dot comparten historial en esa conversación. Para evitar interferencias, `dots-acp` serializa el **turno completo del `agentLoop`** (mensaje inicial + todas las rondas de herramientas y permisos hasta terminar o cancelar) tanto dentro del mismo proceso como entre varios procesos que comparten navegador (mediante un archivo de bloqueo privado en el perfil), y avisa al Dot con la carpeta del proyecto cuando cambia la sesión activa.
+  - Si defines `DOTS_CONVERSATION_URL`, todas las sesiones de ese asistente usan esa URL fija con serialización de turnos completos.
 - `session/prompt` limpia el texto, apunta los mensajes que ya hay en pantalla, escribe y envía, y emite como `agent_message_chunk` solo los mensajes nuevos. Termina cuando el indicador de "escribiendo" de la página se apaga y pasa `DOTS_SETTLE_MS` sin cambios.
-- Varios procesos del agente comparten el navegador de cada asistente por un puerto local, así que los turnos van de uno en uno por asistente.
-- `session/cancel` pulsa el botón de parar si existe.
+- `session/cancel` cancela de inmediato si la sesión está esperando turno o aprobación de herramienta, o pulsa el botón de parar si está respondiendo.
 - Los logs van a stderr y al archivo de log; stdout es solo el canal ACP.
 
 Las webs cambian su HTML a menudo. Todos los selectores están en [`src/selectors.ts`](src/selectors.ts), separados para ChatGPT y Muse (notas en [`notes/selectors.md`](notes/selectors.md)). Si algo se rompe, ajústalos, `pnpm build` y prueba. ¡Los PR son bienvenidos!
@@ -171,7 +174,7 @@ MCP Events solo está disponible en chats Work de ChatGPT y en Dots, y ChatGPT p
 pnpm test
 ```
 
-Incluye pruebas de conformidad ACP por stdio (con `DOTS_ACP_FAKE=1`, sin navegador), del filtrado de mensajes y `/goal`, y del firmado y flujo de MCP Events.
+Incluye pruebas de conformidad ACP por stdio (con `DOTS_ACP_FAKE=1`, sin navegador), de aislamiento de sesiones y serialización del `agentLoop` (con navegador simulado), de herramientas y permisos, del filtrado de mensajes y `/goal`, y del firmado y flujo de MCP Events.
 
 ## Licencia
 

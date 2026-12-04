@@ -30,6 +30,13 @@ const chatgptSelectors = {
   assistantMarkdown: '.message-text, .markdown, .prose',
   /** Login markers (shown when logged out). */
   loginButton: 'button[data-testid="login-button"], a[href*="/auth/login"]',
+  /**
+   * Button/link to open a new isolated chat per ACP session.
+   * Empty for ChatGPT Dots: each Dot has a single continuous conversation (chatgpt.com/dots/home).
+   */
+  newChatButton: "",
+  /** Optional button to reveal the sidebar/menu if `newChatButton` lives inside it. */
+  sidebarToggle: 'button[aria-label*="Open sidebar" i]:visible, button[aria-label*="Toggle sidebar" i]:visible',
   /** Sidebar entry for the Dot, found by visible name. */
   sidebarEntry: (name: string) => {
     const q = quoteSelectorText(name);
@@ -37,7 +44,7 @@ const chatgptSelectors = {
   },
 };
 
-/** muse.ai (Meta). Checked against the live page on 2026-12-04. */
+/** muse.ai (Meta). Core selectors checked against the live page on 2026-12-04; new-chat selectors proposed. */
 const metaSelectors: typeof chatgptSelectors = {
   composer: 'textarea[aria-label="Message"]:visible, [contenteditable="true"][aria-label="Message"]:visible',
   sendButton: 'button[aria-label="Send" i], button[aria-label*="Send message" i]',
@@ -48,6 +55,27 @@ const metaSelectors: typeof chatgptSelectors = {
   // Plain-text copy of each message (screen-reader surrogate), prefixed with "Assistant message: ".
   assistantMarkdown: '[data-message-accessibility-surrogate="true"]',
   loginButton: 'a[href*="login" i]:visible, button:has-text("Log in"):visible',
+  // Proposed selectors for Muse's side chats / new chat control (falls back to shared chat if absent).
+  newChatButton: [
+    'button[aria-label*="New side chat" i]:visible',
+    'button[aria-label*="New chat" i]:visible',
+    'button[aria-label*="Side chat" i]:visible',
+    'button[aria-label*="New conversation" i]:visible',
+    'button[aria-label*="New thread" i]:visible',
+    'a[aria-label*="New side chat" i]:visible',
+    'a[aria-label*="New chat" i]:visible',
+    'button:has-text("New side chat"):visible',
+    'button:has-text("New chat"):visible',
+    'a:has-text("New side chat"):visible',
+    'a:has-text("New chat"):visible',
+  ].join(", "),
+  sidebarToggle: [
+    'button[aria-label*="Menu" i]:visible',
+    'button[aria-label*="Open sidebar" i]:visible',
+    'button[aria-label*="Toggle sidebar" i]:visible',
+    'button[aria-label*="Sidebar" i]:visible',
+    'button[aria-label*="Chats" i]:visible',
+  ].join(", "),
   sidebarEntry: chatgptSelectors.sidebarEntry,
 };
 

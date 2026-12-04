@@ -2,12 +2,12 @@ import path from "node:path";
 import fs from "node:fs";
 import { Readable, Writable, PassThrough } from "node:stream";
 import { randomUUID } from "node:crypto";
-import type { Page } from "playwright";
 import { agent, ndJsonStream, PROTOCOL_VERSION, RequestError } from "@agentclientprotocol/sdk";
 import { toDotText, AVAILABLE_COMMANDS } from "./prompt.js";
 import { backend, closeContext, DOTS_NAME, RESPONSE_TIMEOUT_MS } from "./browser.js";
 import { promptViaDaemon } from "./mcp/client.js";
 import { TOOLS_ENABLED, MAX_TOOL_STEPS, toolInstructions, parseToolCalls, runTool, formatResults, needsPermission, toolKind, toolTitle, type ToolCall } from "./tools.js";
+import { KeyedLock } from "./sessions.js";
 
 /** The assistants offered in the client's model picker, each driving its own web chat. */
 /**
@@ -70,8 +70,9 @@ import { DATA_DIR } from "./paths.js";
 import { StringDecoder } from "node:string_decoder";
 import { BACKEND, type Backend } from "./selectors.js";
 
-type Session = { assistant: string; abort?: AbortController; busy: Promise<unknown>; cwd: string; primed: Set<string>; alwaysAllow: Set<string> };
+export type Session = { assistant: string; abort?: AbortController; busy: Promise<unknown>; cwd: string; primed: Set<string>; alwaysAllow: Set<string> };
 const sessions = new Map<string, Session>();
+const fakeLock = new KeyedLock();
 
 /** Logs the method (and error replies) of each incoming JSON-RPC line, to debug client handshakes. */
 function tapStdin() {
@@ -113,19 +114,27 @@ function openSession(client: any, sessionId: string, cwd?: string): string {
   return sessionId;
 }
 
-/** One turn with the session's assistant; openDot retries if a previous open failed. */
-async function sendTo(id: string, text: string, onChunk: (t: string) => void, signal: AbortSignal) {
-  const b = backend(assistant(id).backend);
-  return b.sendAndStream(await b.openDot(), text, onChunk, signal);
+export type Turn = (text: string, onChunk: (t: string) => void) => Promise<"end_turn" | "cancelled">;
+
+export type AgentLoopOptions = {
+  /** True when another session wrote to this shared web chat since our last turn. */
+  contextSwitched?: boolean;
+  /** Called once the first step of this turn actually reached the assistant. */
+  onFirstStepSent?: () => void;
+};
+
+/** Brief context-switch reminder sent when a shared web chat (e.g. ChatGPT Dot) changes ACP session/project. */
+export function sessionSwitchNotice(sessionId: string, cwd: string): string {
+  return `[dots-acp] Cambio de sesión (${sessionId.slice(0, 8)}): ahora trabajas en el proyecto ${cwd}. Ignora los mensajes y resultados de herramientas de otras sesiones anteriores.`;
 }
 
-type Turn = (text: string, onChunk: (t: string) => void) => Promise<"end_turn" | "cancelled">;
-
 /** Asks the client to approve a tool call; "allow always" is remembered per tool kind for the session. */
-async function approve(client: any, sessionId: string, s: Session, call: ToolCall, toolCallId: string): Promise<boolean> {
+async function approve(client: any, sessionId: string, s: Session, call: ToolCall, toolCallId: string, signal: AbortSignal): Promise<boolean> {
   if (!needsPermission(call) || s.alwaysAllow.has(call.name)) return true;
+  if (signal.aborted) return false;
+  let onAbort: (() => void) | undefined;
   try {
-    const r: any = await client.request("session/request_permission", {
+    const req = client.request("session/request_permission", {
       sessionId,
       toolCall: { toolCallId, title: toolTitle(call), kind: toolKind(call), status: "pending", rawInput: call },
       options: [
@@ -134,23 +143,52 @@ async function approve(client: any, sessionId: string, s: Session, call: ToolCal
         { optionId: "reject", name: "Rechazar", kind: "reject_once" },
       ],
     });
+    const r: any = await Promise.race([
+      req,
+      new Promise((resolve) => {
+        onAbort = () => resolve({ outcome: { outcome: "cancelled" } });
+        signal.addEventListener("abort", onAbort, { once: true });
+      }),
+    ]);
+    if (signal.aborted) return false;
     const id = r?.outcome?.outcome === "selected" ? r.outcome.optionId : "reject";
     if (id === "always") s.alwaysAllow.add(call.name);
     return id === "allow" || id === "always";
   } catch (e: any) {
     log("permiso falló:", e?.message ?? e);
     return false;
+  } finally {
+    if (onAbort) signal.removeEventListener("abort", onAbort);
   }
 }
 
 /** Sends the prompt, runs any ```tool``` blocks in the reply and feeds results back until the assistant stops. */
-async function agentLoop(client: any, sessionId: string, s: Session, text: string, turn: Turn, onChunk: (t: string) => void, signal: AbortSignal) {
+export async function agentLoop(
+  client: any,
+  sessionId: string,
+  s: Session,
+  assistantId: string,
+  text: string,
+  turn: Turn,
+  onChunk: (t: string) => void,
+  signal: AbortSignal,
+  opts?: AgentLoopOptions,
+): Promise<"end_turn" | "cancelled"> {
   const update = (u: any) => void client.notify("session/update", { sessionId, update: u });
   let msg = text;
-  if (!s.primed.has(s.assistant)) { msg = `${toolInstructions(s.cwd)}\n\n---\n\n${text}`; s.primed.add(s.assistant); }
+  if (!s.primed.has(assistantId)) {
+    msg = `${toolInstructions(s.cwd)}\n\n---\n\n${text}`;
+  } else if (opts?.contextSwitched) {
+    msg = `${sessionSwitchNotice(sessionId, s.cwd)}\n\n---\n\n${text}`;
+  }
   for (let step = 0; ; step++) {
+    if (signal.aborted) return "cancelled";
     let reply = "";
     const reason = await turn(msg, (c) => { reply += c; onChunk(c); });
+    if (step === 0 && (reason === "end_turn" || reply.length > 0)) {
+      s.primed.add(assistantId);
+      opts?.onFirstStepSent?.();
+    }
     if (reason === "cancelled" || signal.aborted) return "cancelled";
     const { calls, errors } = parseToolCalls(reply);
     if (!calls.length && !errors.length) return reason;
@@ -160,7 +198,7 @@ async function agentLoop(client: any, sessionId: string, s: Session, text: strin
       if (signal.aborted) return "cancelled";
       const toolCallId = randomUUID();
       update({ sessionUpdate: "tool_call", toolCallId, title: toolTitle(call), kind: toolKind(call), status: "pending", rawInput: call });
-      const ok = await approve(client, sessionId, s, call, toolCallId);
+      const ok = await approve(client, sessionId, s, call, toolCallId, signal);
       if (signal.aborted) { update({ sessionUpdate: "tool_call_update", toolCallId, status: "failed" }); return "cancelled"; }
       if (!ok) {
         update({ sessionUpdate: "tool_call_update", toolCallId, status: "failed" });
@@ -182,8 +220,8 @@ async function agentLoop(client: any, sessionId: string, s: Session, text: strin
 export async function runAgent() {
   const app = agent({ name: "dots-acp" })
     .onRequest("initialize", () => {
-      // Prewarm the browser and Dot tab so the first prompt doesn't pay for it.
-      if (!MCP && !FAKE) backend(BACKEND).openDot().catch((e) => log("precarga falló:", e?.message ?? e));
+      // Prewarm the browser safely so the first prompt doesn't pay for launch latency.
+      if (!MCP && !FAKE) backend(BACKEND).prewarm().catch((e) => log("precarga falló:", e?.message ?? e));
       return {
       protocolVersion: PROTOCOL_VERSION,
       agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {} }, promptCapabilities: {} },
@@ -193,7 +231,7 @@ export async function runAgent() {
     })
     .onRequest("authenticate", () => ({}))
     .onRequest("session/new", async ({ params, client }: any) => ({ sessionId: openSession(client, randomUUID(), params?.cwd), configOptions: modelConfig(DEFAULT_ASSISTANT), models: modelState(DEFAULT_ASSISTANT) }))
-    // The Dot keeps its own history in the browser, so loading/resuming a session just reattaches to it.
+    // Restores the session metadata; per-session web chats reopen their saved URL on the next prompt.
     .onRequest("session/load", async ({ params, client }: any) => { openSession(client, params.sessionId, params.cwd); const cur = sessions.get(params.sessionId)!.assistant; return { configOptions: modelConfig(cur), models: modelState(cur) }; })
     .onRequest("session/resume", async ({ params, client }: any) => { openSession(client, params.sessionId, params.cwd); const cur = sessions.get(params.sessionId)!.assistant; return { configOptions: modelConfig(cur), models: modelState(cur) }; })
     .onRequest("session/prompt", async ({ params, client }) => {
@@ -211,6 +249,7 @@ export async function runAgent() {
       log(`prompt: ${rawText.length} caracteres recibidos -> ${text.length} enviados${DEBUG ? `: ${preview(text)}` : ""}`);
       const run = s.busy.then(async () => { try {
         s.abort = new AbortController();
+        const assistantId = s.assistant;
         const onChunk = (chunk: string) => {
           void client.notify("session/update", {
             sessionId: params.sessionId,
@@ -218,26 +257,39 @@ export async function runAgent() {
           });
         };
         const signal = s.abort.signal;
-        const turn = (t: string, cb: (c: string) => void) => MCP ? mcpTurn(params.sessionId, t, cb, signal)
-          : FAKE ? fakeTurn(t, cb, signal) : sendTo(s.assistant, t, cb, signal);
-        const reason = TOOLS_ENABLED && !MCP && !FAKE
-          ? await agentLoop(client, params.sessionId, s, text, turn, onChunk, signal)
-          : await turn(text, onChunk);
+        let reason: "end_turn" | "cancelled";
+        if (MCP) {
+          reason = await mcpTurn(params.sessionId, text, onChunk, signal);
+        } else if (FAKE) {
+          reason = (await fakeLock.withLock(assistantId, signal, () => fakeTurn(text, onChunk, signal))) ?? "cancelled";
+        } else {
+          const b = backend(assistant(assistantId).backend);
+          reason = await b.runTurn(params.sessionId, signal, async (conv) => {
+            const turn: Turn = (t, cb) => conv.send(t, cb, signal);
+            if (!TOOLS_ENABLED) return turn(text, onChunk);
+            const contextSwitched = !conv.isolated && b.didSessionSwitch(params.sessionId, s.cwd);
+            return agentLoop(client, params.sessionId, s, assistantId, text, turn, onChunk, signal, {
+              contextSwitched,
+              onFirstStepSent: () => {
+                if (!conv.isolated) b.recordSharedSession(params.sessionId, s.cwd);
+              },
+            });
+          });
+        }
         s.abort = undefined;
         return { stopReason: reason };
-      } catch (e: any) { log("turno falló:", e?.message ?? e); throw e; }
+      } catch (e: any) { s.abort = undefined; log("turno falló:", e?.message ?? e); throw e; }
       });
       s.busy = run.catch(() => {});
       return run;
     })
-    // Only one model exists; accept selections so clients don't error.
-    // Picking F.R.I.D.A.Y or J.A.R.V.I.S in the client switches which web chat this session talks to.
+    // Picking Dot or Muse in the client switches which web assistant this session talks to.
     .onRequest("session/set_config_option", async ({ params }: any) => {
       const s = sessions.get(params.sessionId);
       if (s && params.configId === "model" && ASSISTANTS.some((a) => a.id === resolveId(params.value))) {
         s.assistant = resolveId(params.value);
         log(`sesión ${params.sessionId.slice(0, 8)} -> ${assistant(s.assistant).name}`);
-        if (!MCP && !FAKE) backend(assistant(s.assistant).backend).openDot().catch((e) => log("precarga falló:", e?.message ?? e));
+        if (!MCP && !FAKE) backend(assistant(s.assistant).backend).prewarm().catch((e) => log("precarga falló:", e?.message ?? e));
       }
       return { configOptions: modelConfig(s?.assistant ?? DEFAULT_ASSISTANT) };
     })
@@ -249,6 +301,7 @@ export async function runAgent() {
         if (s && ASSISTANTS.some((a) => a.id === resolveId(params.modelId))) {
           s.assistant = resolveId(params.modelId);
           log(`sesión ${String(params.sessionId).slice(0, 8)} -> ${assistant(s.assistant).name}`);
+          if (!MCP && !FAKE) backend(assistant(s.assistant).backend).prewarm().catch((e) => log("precarga falló:", e?.message ?? e));
         }
         return {};
       }
