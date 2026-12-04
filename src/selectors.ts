@@ -1,6 +1,6 @@
 // All ChatGPT DOM selectors live here. ChatGPT's UI changes often: fix them here.
 // See notes/selectors.md (researched separately) if present.
-/** Which web chat to drive: "chatgpt" (Dots, F.R.I.D.A.Y) or "meta" (muse.ai, J.A.R.V.I.S). */
+/** Which web chat to drive: "chatgpt" (ChatGPT Dots) or "meta" (muse.ai). */
 export type Backend = "chatgpt" | "meta";
 /** Default backend for this process (DOTS_BACKEND); the agent can switch per session. */
 export const BACKEND: Backend = process.env.DOTS_BACKEND === "meta" ? "meta" : "chatgpt";

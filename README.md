@@ -2,18 +2,18 @@
 
 Lleva tus asistentes personales de la web a [T3 Code](https://t3.codes) o a cualquier cliente [ACP (Agent Client Protocol)](https://agentclientprotocol.com):
 
-- **F.R.I.D.A.Y**: tu **Dot de ChatGPT** (chatgpt.com/dots).
-- **J.A.R.V.I.S**: tu asistente de **Muse** (muse.ai, de Meta).
+- **Dot**: tu **Dot de ChatGPT** (chatgpt.com/dots).
+- **Muse**: tu asistente de **Muse** (muse.ai, de Meta).
 
-Los dos viven en un solo agente y se eligen en el selector de modelos, igual que eliges modelo con Claude. Puedes cambiar de uno a otro en el mismo chat.
+Los dos viven en un solo agente y se eligen en el selector de modelos, igual que eliges modelo con Claude. Puedes cambiar de uno a otro en el mismo chat y ponerles el nombre que quieras (ver [Nombres](#nombres)).
 
-*English summary: one ACP agent that brings your ChatGPT Dot (F.R.I.D.A.Y) and your muse.ai assistant (J.A.R.V.I.S) into T3 Code or any ACP client, selectable from the model picker. Neither has a public API, so it drives your own logged-in browser sessions with Playwright. For Dots there is also an official mode through OpenAI's MCP Events.*
+*English summary: one ACP agent that brings your ChatGPT Dot and your muse.ai assistant into T3 Code or any ACP client, selectable from the model picker. Neither has a public API, so it drives your own logged-in browser sessions with Playwright. For Dots there is also an official mode through OpenAI's MCP Events.*
 
 > ⚠️ **No oficial.** Ni Dots ni Muse tienen API pública. El modo navegador automatiza tus propias sesiones de chatgpt.com y muse.ai, lo que puede incumplir sus términos de uso y poner en riesgo tus cuentas. Úsalo bajo tu responsabilidad. El modo **MCP Events** (solo Dots) usa únicamente la vía oficial.
 
 ## Qué hace
 
-- **Dos asistentes, un agente:** F.R.I.D.A.Y y J.A.R.V.I.S aparecen como modelos del mismo proveedor. Cada uno usa su propio navegador y perfil, y solo se abre cuando lo eliges.
+- **Dos asistentes, un agente:** Dot y Muse aparecen como modelos del mismo proveedor. Cada uno usa su propio navegador y perfil, y solo se abre cuando lo eliges.
 - **Respuestas completas:** los asistentes suelen mandar varios mensajes seguidos ("voy a mirarlo…" y luego la respuesta). El agente los recoge todos y da el turno por terminado cuando la propia página deja de mostrar que está escribiendo.
 - **Solo lo nuevo:** te devuelve únicamente lo que el asistente escribe después de tu mensaje, aunque el chat tenga historial.
 - **Retoma sesiones:** T3 Code puede volver a abrir un chat anterior; el agente se reengancha a la misma conversación.
@@ -47,8 +47,8 @@ pnpm build
 ## 1. Iniciar sesión (una vez por asistente)
 
 ```bash
-node bin/dots-acp.js login                     # F.R.I.D.A.Y: chatgpt.com
-DOTS_BACKEND=meta node bin/dots-acp.js login   # J.A.R.V.I.S: muse.ai
+node bin/dots-acp.js login                     # Dot: chatgpt.com
+DOTS_BACKEND=meta node bin/dots-acp.js login   # Muse: muse.ai
 ```
 
 Se abre Chromium. Inicia sesión a mano y **cierra la ventana** cuando veas tus chats. Las sesiones quedan en `~/.config/dots-acp/profile` (ChatGPT) y `~/.config/dots-acp/meta-profile` (Muse). El programa nunca ve tus contraseñas.
@@ -64,9 +64,9 @@ Se abre Chromium. Inicia sesión a mano y **cierra la ventana** cuando veas tus 
 **O editando** `~/.t3/userdata/settings.json`, dentro de `providerInstances`:
 
 ```json
-"iron": {
+"dotmuse": {
   "driver": "acpRegistry",
-  "displayName": "IRON",
+  "displayName": "DotMuse",
   "enabled": true,
   "config": {
     "source": "local",
@@ -75,20 +75,20 @@ Se abre Chromium. Inicia sesión a mano y **cierra la ventana** cuando veas tus 
 }
 ```
 
-En el selector de modelos aparecerán **F.R.I.D.A.Y** y **J.A.R.V.I.S**. T3 Code muestra en la chapa las iniciales del `displayName` del proveedor y un solo color para todos sus modelos.
+En el selector de modelos aparecerán **Dot** y **Muse** (o los nombres que configures). T3 Code muestra en la chapa las iniciales del `displayName` del proveedor y un solo color para todos sus modelos.
 
-`bin/jarvis-acp.js` es el mismo agente con J.A.R.V.I.S como asistente por defecto, por si prefieres tenerlo como proveedor aparte.
+`bin/muse-acp.js` es el mismo agente con Muse como asistente por defecto, por si prefieres tenerlo como proveedor aparte.
 
 Otros clientes ACP (Zed, etc.): usa `node /ruta/a/dotmuse-acp/bin/dots-acp.js` como comando del agente.
 
 ## Configuración
 
-Por defecto F.R.I.D.A.Y abre **tu Dot principal** (`chatgpt.com/dots/home`) y J.A.R.V.I.S abre `muse.ai`. Variables de entorno opcionales:
+Por defecto Dot abre **tu Dot principal** (`chatgpt.com/dots/home`) y Muse abre `muse.ai`. Variables de entorno opcionales:
 
 | Variable | Por defecto | Uso |
 |---|---|---|
-| `DOTS_BACKEND` | `chatgpt` | Asistente por defecto: `chatgpt` (F.R.I.D.A.Y) o `meta` (J.A.R.V.I.S) |
-| `DOTS_FRIDAY_NAME` / `DOTS_JARVIS_NAME` | `F.R.I.D.A.Y` / `J.A.R.V.I.S` | Nombres en el selector de modelos |
+| `DOTS_BACKEND` | `chatgpt` | Asistente por defecto: `chatgpt` (Dot) o `meta` (Muse) |
+| `DOTS_DOT_NAME` / `DOTS_MUSE_NAME` | `Dot` / `Muse` | Nombres en el selector de modelos (también en `config.json`) |
 | `DOTS_NAME` | — | Nombre del Dot en la barra lateral, si tienes varios |
 | `DOTS_CONVERSATION_URL` | — | URL directa del chat (asistente por defecto) |
 | `DOTS_SETTLE_MS` | `4000` | Espera tras apagarse el indicador de "escribiendo" antes de cerrar el turno |
@@ -100,23 +100,33 @@ Por defecto F.R.I.D.A.Y abre **tu Dot principal** (`chatgpt.com/dots/home`) y J.
 | `DOTS_LOG_FILE` | `~/.config/dots-acp/dots-acp.log` | Log de depuración (`0` lo desactiva) |
 | `DOTS_DEBUG` | `0` | `1` registra prompts y parámetros completos (solo para depurar) |
 
+### Nombres
+
+Ponles el nombre que quieras en el selector de modelos con `config.json` dentro de la carpeta de datos (`~/.config/dots-acp/config.json` o `%LOCALAPPDATA%\dots-acp\config.json`):
+
+```json
+{ "names": { "dot": "F.R.I.D.A.Y", "muse": "J.A.R.V.I.S" } }
+```
+
+O con `DOTS_DOT_NAME` y `DOTS_MUSE_NAME`. Los identificadores de modelo son siempre `dot` y `muse`.
+
 ### Ocultar las ventanas del navegador
 
-Cada asistente abre una ventana real con su propia clase: `dots-acp` (F.R.I.D.A.Y) y `jarvis-acp` (J.A.R.V.I.S). La de `login` no la lleva, para que la veas. Mándalas a un sitio oculto con una regla de tu gestor de ventanas. En **Hyprland** (Lua, por ejemplo Omarchy):
+Cada asistente abre una ventana real con su propia clase: `dots-acp` (Dot) y `muse-acp` (Muse). La de `login` no la lleva, para que la veas. Mándalas a un sitio oculto con una regla de tu gestor de ventanas. En **Hyprland** (Lua, por ejemplo Omarchy):
 
 ```lua
 o.window("^dots-acp$", { workspace = "special:dots silent", no_initial_focus = true })
-o.window("^jarvis-acp$", { workspace = "special:dots silent", no_initial_focus = true })
+o.window("^muse-acp$", { workspace = "special:dots silent", no_initial_focus = true })
 ```
 
-En sintaxis clásica de `hyprland.conf`: `windowrule = workspace special:dots silent, class:^(dots-acp|jarvis-acp)$`. En i3/Sway: `for_window [class="dots-acp|jarvis-acp"] move scratchpad`.
+En sintaxis clásica de `hyprland.conf`: `windowrule = workspace special:dots silent, class:^(dots-acp|muse-acp)$`. En i3/Sway: `for_window [class="dots-acp|muse-acp"] move scratchpad`.
 
 Para reglas endurecidas (con `no_screen_share`, bloqueo de foco/activación e instalador automático para Omarchy), ver [`integrations/omarchy/README.md`](integrations/omarchy/README.md).
 
 ## Cómo funciona (modo navegador)
 
 - `initialize` precarga el navegador del asistente por defecto.
-- `session/new`, `session/load` y `session/resume` anuncian F.R.I.D.A.Y y J.A.R.V.I.S como modelos; `session/set_config_option` (o `session/set_model`) cambia el asistente de esa sesión.
+- `session/new`, `session/load` y `session/resume` anuncian Dot y Muse como modelos; `session/set_config_option` (o `session/set_model`) cambia el asistente de esa sesión.
 - `session/prompt` limpia el texto, apunta los mensajes que ya hay en pantalla, escribe y envía, y emite como `agent_message_chunk` solo los mensajes nuevos. Termina cuando el indicador de "escribiendo" de la página se apaga y pasa `DOTS_SETTLE_MS` sin cambios.
 - Varios procesos del agente comparten el navegador de cada asistente por un puerto local, así que los turnos van de uno en uno por asistente.
 - `session/cancel` pulsa el botón de parar si existe.
@@ -128,7 +138,7 @@ Las webs cambian su HTML a menudo. Todos los selectores están en [`src/selector
 
 ## Modo oficial para Dots: MCP Events (`DOTS_TRANSPORT=mcp-events`)
 
-Solo para F.R.I.D.A.Y y sin automatizar el navegador. `dots-acp serve` es un servidor MCP que anuncia la capacidad `events` de [OpenAI MCP Events](https://developers.openai.com/plugins/build/mcp-events). Tu Dot se suscribe al evento `t3.prompt`; cuando escribes en T3 Code, el daemon le envía el evento firmado (Standard Webhooks) y el Dot responde llamando a la herramienta `t3_reply`.
+Solo para Dots y sin automatizar el navegador. `dots-acp serve` es un servidor MCP que anuncia la capacidad `events` de [OpenAI MCP Events](https://developers.openai.com/plugins/build/mcp-events). Tu Dot se suscribe al evento `t3.prompt`; cuando escribes en T3 Code, el daemon le envía el evento firmado (Standard Webhooks) y el Dot responde llamando a la herramienta `t3_reply`.
 
 ```
 T3 Code ──ACP──▶ dots-acp (DOTS_TRANSPORT=mcp-events) ──IPC 127.0.0.1:8788──▶ dots-acp serve

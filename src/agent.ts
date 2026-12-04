@@ -1,3 +1,5 @@
+import path from "node:path";
+import fs from "node:fs";
 import { Readable, Writable, PassThrough } from "node:stream";
 import { randomUUID } from "node:crypto";
 import type { Page } from "playwright";
@@ -7,12 +9,23 @@ import { backend, closeContext, DOTS_NAME, RESPONSE_TIMEOUT_MS } from "./browser
 import { promptViaDaemon } from "./mcp/client.js";
 
 /** The assistants offered in the client's model picker, each driving its own web chat. */
+/**
+ * Display names come from env or from config.json in the data dir, e.g.
+ * {"names": {"dot": "F.R.I.D.A.Y", "muse": "J.A.R.V.I.S"}}.
+ */
+function userNames(): Record<string, string> {
+  try { return JSON.parse(fs.readFileSync(path.join(DATA_DIR, "config.json"), "utf8"))?.names ?? {}; } catch { return {}; }
+}
+const NAMES = userNames();
 const ASSISTANTS: { id: string; name: string; backend: Backend }[] = [
-  { id: "friday", name: process.env.DOTS_FRIDAY_NAME?.trim() || "F.R.I.D.A.Y", backend: "chatgpt" },
-  { id: "jarvis", name: process.env.DOTS_JARVIS_NAME?.trim() || "J.A.R.V.I.S", backend: "meta" },
+  { id: "dot", name: process.env.DOTS_DOT_NAME?.trim() || NAMES.dot || "Dot", backend: "chatgpt" },
+  { id: "muse", name: process.env.DOTS_MUSE_NAME?.trim() || NAMES.muse || "Muse", backend: "meta" },
 ];
+/** Older model ids still accepted from clients that remember them. */
+const ALIASES: Record<string, string> = { friday: "dot", jarvis: "muse" };
+const resolveId = (id: unknown) => (typeof id === "string" ? ALIASES[id] ?? id : "");
 const DEFAULT_ASSISTANT = ASSISTANTS.find((a) => a.backend === BACKEND)!.id;
-const assistant = (id: string) => ASSISTANTS.find((a) => a.id === id) ?? ASSISTANTS[0];
+const assistant = (id: string) => ASSISTANTS.find((a) => a.id === resolveId(id)) ?? ASSISTANTS[0];
 /** Unstable ACP `models` field: some clients (T3 Code) build their model list from it. */
 const modelState = (current: string) => ({ currentModelId: current, availableModels: ASSISTANTS.map((a) => ({ modelId: a.id, name: a.name })) });
 const modelConfig = (current: string) => [{
@@ -104,7 +117,7 @@ export async function runAgent() {
       return {
       protocolVersion: PROTOCOL_VERSION,
       agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {} }, promptCapabilities: {} },
-      agentInfo: { name: "dots-acp", title: `F.R.I.D.A.Y / J.A.R.V.I.S${DOTS_NAME ? ` (${DOTS_NAME})` : ""}${MCP ? " via MCP Events" : ""}`, version: "0.1.0" },
+      agentInfo: { name: "dots-acp", title: `${ASSISTANTS.map((a) => a.name).join(" / ")}${DOTS_NAME ? ` (${DOTS_NAME})` : ""}${MCP ? " via MCP Events" : ""}`, version: "0.1.0" },
       authMethods: [],
       };
     })
@@ -150,8 +163,8 @@ export async function runAgent() {
     // Picking F.R.I.D.A.Y or J.A.R.V.I.S in the client switches which web chat this session talks to.
     .onRequest("session/set_config_option", async ({ params }: any) => {
       const s = sessions.get(params.sessionId);
-      if (s && params.configId === "model" && ASSISTANTS.some((a) => a.id === params.value)) {
-        s.assistant = params.value;
+      if (s && params.configId === "model" && ASSISTANTS.some((a) => a.id === resolveId(params.value))) {
+        s.assistant = resolveId(params.value);
         log(`sesión ${params.sessionId.slice(0, 8)} -> ${assistant(s.assistant).name}`);
         if (!MCP && !FAKE) backend(assistant(s.assistant).backend).openDot().catch((e) => log("precarga falló:", e?.message ?? e));
       }
@@ -162,8 +175,8 @@ export async function runAgent() {
       const method = ctx?.method ?? ctx?.request?.method; const params = ctx?.params ?? {};
       if (method === "session/set_model") {
         const s = sessions.get(params.sessionId);
-        if (s && ASSISTANTS.some((a) => a.id === params.modelId)) {
-          s.assistant = params.modelId;
+        if (s && ASSISTANTS.some((a) => a.id === resolveId(params.modelId))) {
+          s.assistant = resolveId(params.modelId);
           log(`sesión ${String(params.sessionId).slice(0, 8)} -> ${assistant(s.assistant).name}`);
         }
         return {};

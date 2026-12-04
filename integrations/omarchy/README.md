@@ -1,6 +1,6 @@
 # Integración con Omarchy (Hyprland)
 
-Esta carpeta contiene reglas endurecidas y scripts de instalación para ocultar y aislar visualmente las ventanas de Chromium que abre `dotmuse-acp` (clases `dots-acp` y `jarvis-acp`) en **Omarchy** (Hyprland con configuración en Lua) o en **Hyprland clásico**.
+Esta carpeta contiene reglas endurecidas y scripts de instalación para ocultar y aislar visualmente las ventanas de Chromium que abre `dotmuse-acp` (clases `dots-acp` y `muse-acp`) en **Omarchy** (Hyprland con configuración en Lua) o en **Hyprland clásico**.
 
 ## Archivos
 
@@ -25,7 +25,7 @@ No requiere `sudo`. Si tu archivo está en otra ruta, puedes pasar `HYPR_CONFIG=
 
 ## Qué hacen las reglas
 
-- **Coincidencia estricta por clase (`^dots-acp$`, `^jarvis-acp$`):** nunca se usa `title`, ya que el título de la ventana lo controla la página web cargada.
+- **Coincidencia estricta por clase (`^dots-acp$`, `^muse-acp$`):** nunca se usa `title`, ya que el título de la ventana lo controla la página web cargada.
 - **`workspace = "special:dots silent"`:** envía las ventanas al workspace especial `special:dots` sin cambiar tu workspace actual.
 - **`no_initial_focus = true` y `focus_on_activate = false`:** evita que las ventanas roben el foco al abrirse o al solicitar activación.
 - **`suppress_event = "activate activatefocus maximize fullscreen"`:** ignora peticiones de activación, foco, maximizado o pantalla completa emitidas por la ventana/página.
@@ -46,7 +46,7 @@ No requiere `sudo`. Si tu archivo está en otra ruta, puedes pasar `HYPR_CONFIG=
 - **Perfiles en disco (`~/.config/dots-acp/profile`, `~/.config/dots-acp/meta-profile`):** las cookies y tokens de sesión viven en disco. Su protección depende de los permisos del sistema de archivos (recomendado `chmod 700 ~/.config/dots-acp`) y del cifrado de disco.
 - **Logs (`~/.config/dots-acp/dots-acp.log`, `DOTS_LOG_FILE`):** pueden registrar metadatos o información de depuración. Puedes desactivarlos con `DOTS_LOG_FILE=0`.
 - **Acceso manual al workspace especial:** si alternas el workspace `special:dots` manualmente (p. ej. `hyprctl dispatch togglespecialworkspace dots`), las ventanas serán visibles en tu monitor local.
-- **Ventana de `login`:** `dots-acp login` abre Chromium sin la clase `dots-acp`/`jarvis-acp` para que puedas iniciar sesión a mano; esa ventana no queda oculta ni protegida por `no_screen_share`.
+- **Ventana de `login`:** `dots-acp login` abre Chromium sin la clase `dots-acp`/`muse-acp` para que puedas iniciar sesión a mano; esa ventana no queda oculta ni protegida por `no_screen_share`.
 
 ## Cómo verificar
 
@@ -65,11 +65,11 @@ hyprctl configerrors
 hyprctl clients
 ```
 
-Busca los bloques con `class: dots-acp` o `class: jarvis-acp` y verifica que muestran:
+Busca los bloques con `class: dots-acp` o `class: muse-acp` y verifica que muestran:
 - `workspace: ... (special:dots)`
 
 También puedes filtrarlo directamente con `jq`:
 
 ```bash
-hyprctl clients -j | jq '.[] | select(.class == "dots-acp" or .class == "jarvis-acp") | {class, workspace: .workspace.name, initialTitle}'
+hyprctl clients -j | jq '.[] | select(.class == "dots-acp" or .class == "muse-acp") | {class, workspace: .workspace.name, initialTitle}'
 ```

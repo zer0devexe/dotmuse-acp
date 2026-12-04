@@ -53,7 +53,7 @@ const PROFILE_DIR =
   (kind === BACKEND && process.env.DOTS_PROFILE_DIR) || path.join(DATA_DIR, IS_META ? "meta-profile" : "profile");
 
 const CDP_PORT = (kind === BACKEND && Number(process.env.DOTS_CDP_PORT)) || (IS_META ? 9334 : 9333);
-const WINDOW_CLASS = IS_META ? "jarvis-acp" : "dots-acp";
+const WINDOW_CLASS = IS_META ? "muse-acp" : "dots-acp";
 let ctxPromise: Promise<BrowserContext> | null = null;
 /** True when attached to another process's browser: use our own tab and never close it. */
 let sharedBrowser = false;

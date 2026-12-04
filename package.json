@@ -5,7 +5,7 @@
   "type": "module",
   "bin": {
     "dots-acp": "bin/dots-acp.js",
-    "jarvis-acp": "bin/jarvis-acp.js"
+    "muse-acp": "bin/muse-acp.js"
   },
   "main": "dist/index.js",
   "scripts": {

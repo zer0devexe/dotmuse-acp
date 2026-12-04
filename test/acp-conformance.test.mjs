@@ -103,15 +103,15 @@ describe("dots-acp ACP stdio conformance (DOTS_ACP_FAKE=1)", () => {
     if (process.platform !== "win32") fs.accessSync(BIN_PATH, fs.constants.X_OK);
   });
 
-  test("jarvis launcher defaults to the Muse assistant", async () => {
+  test("muse launcher defaults to the Muse assistant", async () => {
     const client = spawnAcpAgent({
-      binPath: join(REPO_ROOT, "bin", "jarvis-acp.js"),
+      binPath: join(REPO_ROOT, "bin", "muse-acp.js"),
       env: { DOTS_BACKEND: undefined },
     });
     try {
       await initializeAgent(client);
       const session = await client.call("session/new", { cwd: tmpdir(), mcpServers: [] });
-      assert.equal(session.configOptions.find((option) => option.id === "model")?.currentValue, "jarvis");
+      assert.equal(session.configOptions.find((option) => option.id === "model")?.currentValue, "muse");
     } finally {
       await client.close();
     }

@@ -11,7 +11,7 @@ o.window("^dots-acp$", {
   no_screen_share = true,
 })
 
-o.window("^jarvis-acp$", {
+o.window("^muse-acp$", {
   workspace = "special:dots silent",
   no_initial_focus = true,
   focus_on_activate = false,
