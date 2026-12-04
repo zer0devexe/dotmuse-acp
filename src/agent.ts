@@ -337,6 +337,11 @@ function startToolBridge(client: AgentContext, sessionId: string, s: Session, ip
 }
 
 /** Sends the prompt, runs any ```tool``` blocks in the reply and feeds results back until the assistant stops. */
+/** True if text still looks like a tool call block that parseToolCalls did not pick up. */
+export function unexecutedToolCall(text: string): boolean {
+  return /```tool\b/.test(text) || /^\s*\[?\s*\{\s*"name"\s*:/m.test(text);
+}
+
 export async function agentLoop(
   client: any,
   sessionId: string,
@@ -355,6 +360,7 @@ export async function agentLoop(
   } else if (opts?.contextSwitched) {
     msg = `${sessionSwitchNotice(sessionId, s.cwd)}\n\n---\n\n${text}`;
   }
+  let prevReply = "";
   for (let step = 0; ; step++) {
     if (signal.aborted) return "cancelled";
     let reply = "";
@@ -365,8 +371,22 @@ export async function agentLoop(
       opts?.onFirstStepSent?.();
     }
     if (reason === "cancelled" || signal.aborted) return "cancelled";
+    if (step > 0 && reply.trim() && reply.trim() === prevReply) {
+      // The page handed back the previous message again (no new reply): don't re-run its tools.
+      onChunk("\n\n[dots-acp] Error: el asistente no respondió a los resultados de las herramientas (se recibió de nuevo el mensaje anterior). Vuelve a intentarlo.");
+      log("respuesta repetida tras enviar resultados de herramientas");
+      return "end_turn";
+    }
+    prevReply = reply.trim();
     const { calls, errors } = parseToolCalls(reply);
-    if (!calls.length && !errors.length) return reason;
+    if (!calls.length && !errors.length) {
+      if (step > 0 && unexecutedToolCall(reply)) {
+        onChunk("\n\n[dots-acp] Error: el asistente no respondió a los resultados de las herramientas; " +
+          "la última respuesta era una llamada a herramienta sin ejecutar. Vuelve a intentarlo.");
+        log("respuesta final con llamada a herramienta sin ejecutar");
+      }
+      return reason;
+    }
     if (step >= MAX_TOOL_STEPS) { onChunk(`\n\n[dots-acp] Límite de ${MAX_TOOL_STEPS} pasos con herramientas alcanzado.`); return "end_turn"; }
     const results: { call: ToolCall; output: string }[] = [];
     for (const call of calls) {

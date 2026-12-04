@@ -609,3 +609,20 @@ test("Cancellation while queued and while awaiting tool permission releases lock
   assert.equal(await turnA, "cancelled");
   assert.equal(await turnC, "end_turn");
 });
+
+test("agentLoop does not present a stale, unexecuted tool call as the final answer", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dots-stale-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(dir, "a.txt"), "hola");
+  const s = makeSession(dir);
+  s.primed.add("dot");
+  const toolReply = 'Leo el archivo:\n\n```tool\n{"name":"read_file","path":"a.txt"}\n```';
+  let sends = 0;
+  let out = "";
+  const reason = await agentLoop(makeFakeClient(), "sess-stale", s, "dot", "lee a.txt",
+    async (_msg, cb) => { sends++; cb(toolReply); return "end_turn"; },
+    (c) => { out += c; }, new AbortController().signal);
+  assert.equal(reason, "end_turn");
+  assert.equal(sends, 2, "the repeated tool call must not be executed again");
+  assert.match(out, /\[dots-acp\] Error: el asistente no respondió a los resultados de las herramientas/);
+});

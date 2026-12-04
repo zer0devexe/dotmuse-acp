@@ -33,6 +33,8 @@ function createStreamableFakeBrowser() {
   let stopVisible = false;
   let closed = false;
   let onUserSent: ((text: string) => void) | undefined;
+  let composerClickFails = 0;
+  let composerClicks = 0;
 
   const norm = (t: string) => t.replace(/\s+/g, " ").trim();
 
@@ -78,7 +80,11 @@ function createStreamableFakeBrowser() {
           if (selector === sel.sendButton) return composerText.trim().length > 0;
           return true;
         },
-        click: async () => {
+        click: async (o?: any) => {
+          if (selector === sel.composer) {
+            composerClicks++;
+            if (composerClickFails > 0 && !o?.force) { composerClickFails--; throw new Error("locator.click: Timeout 30000ms exceeded."); }
+          }
           if (selector === sel.sendButton && composerText.trim()) {
             const sent = composerText;
             composerText = "";
@@ -150,6 +156,9 @@ function createStreamableFakeBrowser() {
       else messages.push({ role: "assistant", id, text });
     },
     onSent: (fn: (text: string) => void) => { onUserSent = fn; },
+    failComposerClicks: (n: number) => { composerClickFails = n; },
+    composerClicks: () => composerClicks,
+    userCount: () => messages.filter((m) => m.role === "user").length,
   };
 }
 
@@ -551,4 +560,63 @@ test("live /tools/status confirmation prevents closing when an MCP call starts b
 
   assert.equal(reason, "end_turn");
   assert.equal(received, "Ok.\n\nCambio aplicado en race.txt.");
+});
+
+function quickBackend(fake: ReturnType<typeof createStreamableFakeBrowser>, root: string, responseTimeoutMs = 5_000) {
+  return createBackend("chatgpt", {
+    dataDir: root,
+    profileDir: path.join(root, "profile"),
+    getContext: async () => fake.ctx,
+    responseTimeoutMs,
+    settleMs: 40,
+    continuationMs: 60,
+    quietMs: 60,
+    pollIntervalMs: 10,
+  });
+}
+
+test("composer click blocked by an overlay falls back to a forced click and still sends", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-click-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const fake = createStreamableFakeBrowser();
+  fake.failComposerClicks(1);
+  const dot = quickBackend(fake, root);
+  fake.onSent(() => setTimeout(() => fake.pushAssistant("c1", "Hecho."), 10));
+  let received = "";
+  const reason = await dot.runTurn("sess-click", new AbortController().signal, (conv) =>
+    conv.send("Hola overlay", (c) => { received += c; }, new AbortController().signal),
+  );
+  assert.equal(reason, "end_turn");
+  assert.equal(received, "Hecho.");
+  assert.ok(fake.composerClicks() >= 2);
+});
+
+test("on response timeout the message is resent once and the late reply is used", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-resend-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const fake = createStreamableFakeBrowser();
+  const dot = quickBackend(fake, root, 300);
+  let sends = 0;
+  fake.onSent(() => { if (++sends === 2) setTimeout(() => fake.pushAssistant("r1", "Respuesta tras reenvío."), 10); });
+  let received = "";
+  const reason = await dot.runTurn("sess-resend", new AbortController().signal, (conv) =>
+    conv.send("Resultados de herramientas", (c) => { received += c; }, new AbortController().signal),
+  );
+  assert.equal(reason, "end_turn");
+  assert.equal(sends, 2);
+  assert.equal(received, "Respuesta tras reenvío.");
+});
+
+test("on response timeout with no reply even after resending, the turn fails with a clear error", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-resend-fail-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const fake = createStreamableFakeBrowser();
+  const dot = quickBackend(fake, root, 200);
+  await assert.rejects(
+    dot.runTurn("sess-resend-fail", new AbortController().signal, (conv) =>
+      conv.send("Nadie contesta", () => {}, new AbortController().signal),
+    ),
+    /timeout esperando respuesta/,
+  );
+  assert.equal(fake.userCount(), 2);
 });

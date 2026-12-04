@@ -437,6 +437,31 @@ export function extractRepliesInPage({
     return false;
   };
 
+  // Link cards ("GI github.com github.com") lose their URL in innerText: put the href back as markdown.
+  const keepLinks = (el: Element, text: string): string => {
+    const seenHref = new Set<string>();
+    const extra: string[] = [];
+    for (const a of Array.from(el.querySelectorAll("a[href]"))) {
+      if (a.closest?.("pre, code")) continue;
+      const href = (a as HTMLAnchorElement).href || a.getAttribute("href") || "";
+      if (!/^https?:\/\//i.test(href) || seenHref.has(href)) continue;
+      seenHref.add(href);
+      if (text.includes(href)) continue;
+      const raw = ((a as HTMLElement).innerText ?? a.textContent ?? "").trim();
+      let host = "";
+      try { host = new URL(href).hostname.replace(/^www\./, ""); } catch {}
+      const words = raw.split(/\s+/).filter(Boolean);
+      const isCard = !raw || (host !== "" && raw.includes(host) && words.length > 1) || /\n/.test(raw);
+      const repl = isCard ? href : `[${raw}](${href})`;
+      if (raw) {
+        const re = new RegExp(words.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("\\s+"));
+        if (re.test(text)) { text = text.replace(re, () => repl); continue; }
+      }
+      extra.push(raw && raw !== href && !isCard ? `[${raw}](${href})` : href);
+    }
+    return extra.length ? `${text.trimEnd()}\n\n${extra.join("\n")}` : text;
+  };
+
   return Array.from(document.querySelectorAll(msg))
     .filter((el) => anchor.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING)
     .map((el, i) => {
@@ -456,7 +481,7 @@ export function extractRepliesInPage({
       }
       return {
         id: el.getAttribute("data-message-id") || `r${i}`,
-        text: text.replace(/^\s*Assistant message:\s*/, ""),
+        text: keepLinks(el, text.replace(/^\s*Assistant message:\s*/, "")),
       };
     });
 }
@@ -843,6 +868,20 @@ async function openDotFresh(): Promise<Page> {
   return page;
 }
 
+/**
+ * Focuses the composer. A plain click can time out when something (an overlay, a toast) covers it,
+ * so fall back to a forced click and finally to DOM focus().
+ */
+async function focusComposer(page: Page, composer: ReturnType<Page["locator"]>): Promise<void> {
+  try { await composer.click({ timeout: 5_000 }); return; } catch (e: any) {
+    log(`click en el composer falló (${String(e?.message ?? e).split("\n")[0]}); uso fallback`);
+  }
+  try { await page.keyboard.press("Escape"); } catch {}
+  try { await composer.click({ timeout: 3_000, force: true }); return; } catch {}
+  await composer.focus({ timeout: 3_000 }).catch(() => {});
+  await composer.evaluate((e: any) => e.focus?.()).catch(() => {});
+}
+
 /** How many of the user's own messages contain `sent`. */
 async function countMine(page: Page, sent: string): Promise<number> {
   return page.evaluate(
@@ -931,8 +970,9 @@ async function sendAndStreamNow(
   // Type, making sure the text actually landed (the page may still be hydrating).
   const composer = page.locator(selectors.composer).first();
   const send = page.locator(selectors.sendButton).first();
+  const typeAndSend = async () => {
   for (let attempt = 0; ; attempt++) {
-    await composer.click();
+    await focusComposer(page, composer);
     await page.keyboard.press("ControlOrMeta+a");
     await page.keyboard.press("Delete");
     await page.keyboard.insertText(text);
@@ -945,7 +985,15 @@ async function sendAndStreamNow(
     if (attempt >= 20) throw new Error("No pude escribir en el chat del Dot.");
     await page.waitForTimeout(250);
   }
-  if (await send.isEnabled({ timeout: 0 }).catch(() => false)) await send.click();
+  if (await send.isEnabled({ timeout: 0 }).catch(() => false)) {
+    await send.click({ timeout: 5_000 }).catch(async (e) => {
+      log(`click en enviar falló (${String(e?.message ?? e).split("\n")[0]}); pulso Enter`);
+      await focusComposer(page, composer);
+      await page.keyboard.press("Enter");
+    });
+  }
+  };
+  await typeAndSend();
   // Confirm our message shows up; otherwise fail fast instead of waiting minutes.
   const sentDeadline = Date.now() + 10_000;
   // Wait for a NEW copy of our message, so an identical earlier one isn't used as the anchor.
@@ -955,7 +1003,8 @@ async function sendAndStreamNow(
   }
 
   const responseTimeoutMs = opts?.responseTimeoutMs ?? parseMs(process.env.DOTS_TIMEOUT_MS, RESPONSE_TIMEOUT_MS);
-  const deadline = Date.now() + responseTimeoutMs;
+  let deadline = Date.now() + responseTimeoutMs;
+  let resent = false;
   // Dots often send a short "on it" message, run tools with no visible streaming, then send
   // the real answer. So after a message we wait a long quiet period before ending the turn.
   const quietMs = opts?.quietMs ?? parseMs(process.env.DOTS_QUIET_MS, DEFAULT_QUIET_MS);
@@ -1011,6 +1060,7 @@ async function sendAndStreamNow(
     }
   };
 
+  for (;;) {
   while (Date.now() < deadline) {
     if (signal.aborted) {
       await page.locator(selectors.stopButton).first().click({ timeout: 2000 }).catch(() => {});
@@ -1084,8 +1134,34 @@ async function sendAndStreamNow(
     }
   }
   flushPending();
-  log("timeout esperando respuesta");
-  return "end_turn";
+  if (latest.size > 0) {
+    log("timeout esperando respuesta (devuelvo lo recibido)");
+    return "end_turn";
+  }
+  // Nothing detected after our message: maybe the anchor failed. Look for any new assistant message.
+  const loose = (await repliesAfter(page, "")).filter((m) => !seen.has(m.id) && m.text.trim());
+  if (loose.length) {
+    log(`timeout esperando respuesta; recupero ${loose.length} mensaje(s) nuevo(s) del asistente`);
+    for (const m of loose) { messageOrder.push(m.id); latest.set(m.id, m.text); }
+    flushPending();
+    return "end_turn";
+  }
+  if (resent || signal.aborted) {
+    log("timeout esperando respuesta");
+    throw new Error(`timeout esperando respuesta del asistente (${Math.round(responseTimeoutMs / 1000)} s, reenviado una vez)`);
+  }
+  resent = true;
+  log("timeout esperando respuesta; reenvío el mensaje una vez");
+  const mineBeforeResend = await countMine(page, text);
+  await typeAndSend();
+  const resendDeadline = Date.now() + 10_000;
+  while ((await countMine(page, text)) <= mineBeforeResend) {
+    if (Date.now() > resendDeadline) throw new Error("timeout esperando respuesta y el reenvío no apareció en el chat.");
+    await page.waitForTimeout(Math.min(150, pollIntervalMs));
+  }
+  sawBusy = false; wasStreaming = false; busyEndedAt = 0;
+  deadline = Date.now() + responseTimeoutMs;
+  }
 }
 
 async function runWithSharedLock(

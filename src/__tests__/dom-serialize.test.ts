@@ -322,6 +322,7 @@ function createDomFakeBrowser(kind: Backend) {
         document,
         Node: FAKE_NODE,
         getComputedStyle,
+        URL,
       });
       return compiled(arg);
     },
@@ -780,4 +781,37 @@ test("safeStreamingPrefix holds back trailing fences while streaming earlier pro
     safeStreamingPrefix("A\n\n```python\n1\n```\n\nB\n\n```tool\n{}\n```"),
     "A\n\n```python\n1\n```\n\nB",
   );
+});
+
+test("Muse link cards keep their URL instead of only the card text", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-dom-links-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const fake = createDomFakeBrowser("meta");
+  const muse = makeBackend("meta", root, fake);
+  fake.onSent(() => {
+    setTimeout(() => {
+      fake.setAssistant("m-links", [
+        el("p", {
+          children: [
+            "Mira ",
+            el("a", { attrs: { href: "https://github.com/x/y" }, children: [
+              el("div", { innerText: "GI\n", children: ["GI"] }),
+              el("div", { innerText: "github.com\n", children: ["github.com"] }),
+              el("div", { children: ["github.com"] }),
+            ] }),
+            " y ",
+            el("a", { attrs: { href: "https://docs.example.com/a" }, children: ["la doc"] }),
+            " y ",
+            el("a", { attrs: { href: "https://example.org/ya" }, children: ["https://example.org/ya"] }),
+          ],
+        }),
+      ]);
+    }, 15);
+  });
+  let received = "";
+  const reason = await muse.runTurn("sess-links", new AbortController().signal, (conv) =>
+    conv.send("Dame enlaces", (chunk) => { received += chunk; }, new AbortController().signal),
+  );
+  assert.equal(reason, "end_turn");
+  assert.equal(received, "Mira https://github.com/x/y y [la doc](https://docs.example.com/a) y https://example.org/ya");
 });
