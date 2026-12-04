@@ -61,7 +61,13 @@ test("MCP project tools validate credentials, schemas and session working direct
   assert.deepEqual(updates.events.map((event) => event.type), ["started", "running", "finished"]);
   assert.equal(updates.events[0].permissionDeadline, undefined);
   assert.equal(updates.events[2].failed, false);
+  assert.equal(updates.activity.activeCalls, 0);
+  assert.equal(typeof updates.activity.lastCallAt, "number");
+  const status = await ipc("status", { sessionId: args.sessionId, registrationId });
+  assert.equal(status.activeCalls, 0);
+  assert.equal(status.lastCallAt, updates.activity.lastCallAt);
   await ipc("unregister", { ...registered, cursor: updates.cursor });
+  assert.equal(await ipc("status", { sessionId: args.sessionId, registrationId }), 409);
   assert.equal((await call("read_file", args)).isError, true);
 });
 
@@ -166,5 +172,60 @@ test("the ACP agent relays MCP tools, skips text tool execution and cleans up on
   assert.equal((await abandonedWrite).isError, true);
   assert.equal((await list()).isError, true);
   assert.equal(fs.existsSync(join(cwd, "abandoned.txt")), false);
+  client.assertStdoutPure();
+});
+
+test("the ACP agent waits for active MCP tool calls and post-tool cooldown before ending a turn", async (t) => {
+  const { daemon, cwd, stateDir, ipcPort, call } = await fixture(t);
+  const client = spawnAcpAgent({ env: {
+    DOTS_ACP_FAKE_DELAY_MS: "80", DOTS_MCP_TOOL_QUIET_MS: "220", DOTS_BACKEND: "chatgpt",
+    DOTS_TRANSPORT: "browser", DOTS_TOOLS: "1", DOTS_MCP_TOOLS: "1",
+    DOTS_IPC_PORT: String(ipcPort), DOTS_IPC_TOKEN: daemon.ipcToken, DOTS_CONFIG_DIR: stateDir,
+  } });
+  t.after(() => client.close());
+  await client.call("initialize", { protocolVersion: 1, clientCapabilities: {} });
+  const { sessionId } = await client.call("session/new", { cwd, mcpServers: [] });
+  const list = () => call("list_dir", { sessionId });
+  async function waitForRegistration() {
+    const end = Date.now() + 1000;
+    while ((await list()).isError) {
+      assert.ok(Date.now() < end, "The agent did not register the session");
+      await delay(10);
+    }
+  }
+
+  let turnResolved = false;
+  const turn = client.call("session/prompt", {
+    sessionId,
+    prompt: [{ type: "text", text: "Voy a comprobar el archivo." }],
+  }).then((res) => {
+    turnResolved = true;
+    return res;
+  });
+
+  await waitForRegistration();
+  const permissionAsked = client.waitForRequest("session/request_permission");
+  const writeCall = call("write_file", { sessionId, path: "held.txt", content: "waited" });
+  const req = await permissionAsked;
+
+  // Hold the MCP tool call active past DOTS_ACP_FAKE_DELAY_MS (80ms) -> turn MUST stay open.
+  await delay(180);
+  assert.equal(turnResolved, false, "ACP turn must not end while MCP tool call is active");
+
+  client.respond(req.id, { outcome: { outcome: "selected", optionId: "allow" } });
+  const writeRes = await writeCall;
+  assert.equal(writeRes.isError, undefined);
+  const finishedAt = Date.now();
+
+  // Turn must still wait DOTS_MCP_TOOL_QUIET_MS (220ms) after the tool finished.
+  await delay(100);
+  assert.equal(turnResolved, false, "ACP turn must wait for DOTS_MCP_TOOL_QUIET_MS after tool completion");
+
+  const result = await turn;
+  const waitedAfterTool = Date.now() - finishedAt;
+  assert.equal(result.stopReason, "end_turn");
+  assert.ok(waitedAfterTool >= 190, `Expected >=190ms post-tool wait, got ${waitedAfterTool}ms`);
+  assert.equal(fs.readFileSync(join(cwd, "held.txt"), "utf8"), "waited");
+  assert.equal((await client.close()).code, 0);
   client.assertStdoutPure();
 });

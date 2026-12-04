@@ -1,0 +1,554 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type { BrowserContext, Page } from "playwright";
+import { createBackend, looksLikePendingReply, parseMs } from "../browser.js";
+import { selectorsFor } from "../selectors.js";
+import { Daemon } from "../mcp/daemon.js";
+import { ToolSessionClient } from "../mcp/client.js";
+import type { ToolActivity } from "../mcp/tool-sessions.js";
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+type MockDomMessage = {
+  role: "user" | "assistant";
+  id: string;
+  text: string;
+};
+
+/**
+ * Lightweight mocked Playwright Page that supports the DOM queries used by `sendAndStreamNow`
+ * (history settle, composer typing/sending, countMine, repliesAfter, busyAfter, stopButton).
+ */
+function createStreamableFakeBrowser() {
+  const sel = selectorsFor("chatgpt");
+  const messages: MockDomMessage[] = [
+    { role: "assistant", id: "old-0", text: "Historial previo" },
+  ];
+  let url = "https://chatgpt.com/dots/home";
+  let composerText = "";
+  let busyVisible = false;
+  let stopVisible = false;
+  let closed = false;
+  let onUserSent: ((text: string) => void) | undefined;
+
+  const norm = (t: string) => t.replace(/\s+/g, " ").trim();
+
+  const pageMock: any = {
+    url: () => url,
+    isClosed: () => closed,
+    on: () => {},
+    close: async () => { closed = true; },
+    goto: async (target: string) => { url = target; },
+    waitForTimeout: (ms: number) => sleep(ms),
+    waitForSelector: async (selector: string) => {
+      if (selector === sel.loginButton) return new Promise(() => {});
+      return {};
+    },
+    keyboard: {
+      press: async (key: string) => {
+        if (key === "Delete") composerText = "";
+        if (key === "Enter" && composerText.trim()) {
+          const sent = composerText;
+          composerText = "";
+          messages.push({ role: "user", id: `u-${messages.length}`, text: sent });
+          onUserSent?.(sent);
+        }
+      },
+      insertText: async (text: string) => {
+        composerText += text;
+      },
+    },
+    locator: (selector: string) => {
+      const loc: any = {
+        first: () => loc,
+        count: async () => {
+          if (selector === sel.assistantMessage) return messages.filter((m) => m.role === "assistant").length;
+          if (selector === sel.userMessage) return messages.filter((m) => m.role === "user").length;
+          return 0;
+        },
+        isVisible: async () => {
+          if (selector === sel.composer) return true;
+          if (selector === sel.stopButton) return stopVisible;
+          return false;
+        },
+        isEnabled: async () => {
+          if (selector === sel.sendButton) return composerText.trim().length > 0;
+          return true;
+        },
+        click: async () => {
+          if (selector === sel.sendButton && composerText.trim()) {
+            const sent = composerText;
+            composerText = "";
+            messages.push({ role: "user", id: `u-${messages.length}`, text: sent });
+            onUserSent?.(sent);
+          }
+          if (selector === sel.stopButton) {
+            stopVisible = false;
+            busyVisible = false;
+          }
+        },
+        evaluate: async () => {
+          if (selector === sel.composer) return composerText;
+          return "";
+        },
+      };
+      return loc;
+    },
+    evaluate: async (_fn: unknown, arg: any) => {
+      // 1) Initial `seen` list of assistant message ids.
+      if (arg === sel.assistantMessage) {
+        return messages
+          .filter((m) => m.role === "assistant")
+          .map((m, i) => m.id || `old${i}`);
+      }
+      // 2) `repliesAfter(page, sent)`
+      if (arg && typeof arg === "object" && "msg" in arg && "self" in arg && "sent" in arg) {
+        const want = norm(arg.sent).slice(0, 200);
+        let anchorIdx = -1;
+        for (let i = 0; i < messages.length; i++) {
+          if (messages[i].role === "user" && norm(messages[i].text).includes(want)) anchorIdx = i;
+        }
+        if (anchorIdx < 0) return [];
+        return messages
+          .slice(anchorIdx + 1)
+          .filter((m) => m.role === "assistant")
+          .map((m) => ({ id: m.id, text: m.text }));
+      }
+      // 3) `busyAfter(page, sent)`
+      if (arg && typeof arg === "object" && "busy" in arg && "self" in arg && "sent" in arg) {
+        const want = norm(arg.sent).slice(0, 200);
+        const hasAnchor = messages.some((m) => m.role === "user" && norm(m.text).includes(want));
+        return hasAnchor && busyVisible;
+      }
+      // 4) `countMine(page, sent)`
+      if (arg && typeof arg === "object" && "self" in arg && "sent" in arg) {
+        const want = norm(arg.sent).slice(0, 200);
+        return messages.filter((m) => m.role === "user" && norm(m.text).includes(want)).length;
+      }
+      return [];
+    },
+  };
+
+  const ctxMock: any = {
+    pages: () => (closed ? [] : [pageMock]),
+    newPage: async () => pageMock,
+    on: () => {},
+    close: async () => { closed = true; },
+  };
+
+  return {
+    ctx: ctxMock as BrowserContext,
+    page: pageMock as Page,
+    setBusy: (v: boolean) => { busyVisible = v; },
+    setStop: (v: boolean) => { stopVisible = v; },
+    pushAssistant: (id: string, text: string) => {
+      const existing = messages.find((m) => m.role === "assistant" && m.id === id);
+      if (existing) existing.text = text;
+      else messages.push({ role: "assistant", id, text });
+    },
+    onSent: (fn: (text: string) => void) => { onUserSent = fn; },
+  };
+}
+
+test("looksLikePendingReply matches preambles and trailing colons without false positives", () => {
+  const pending = [
+    "Voy a comprobar si el conector ya permite leer el README en esa sesión.",
+    "Voy a comprobar…",
+    "Perfecto, voy a revisar el repositorio ahora.",
+    "Compruebo el README en un segundo.",
+    "Lo compruebo ahora mismo.",
+    "Déjame comprobar el archivo.",
+    "Dejame ver qué contiene el directorio.",
+    "Permíteme revisar los logs.",
+    "Aquí tienes lo que voy a mirar:",
+    "Revisando el repositorio:\n",
+    "Un momento.",
+    "Revisando los archivos del proyecto...",
+    "He leído package.json. Ahora voy a ejecutar los tests.",
+    "Let me check the README in this session.",
+    "I'll check that right now.",
+    "Checking the file now...",
+    "Hold on.",
+  ];
+  for (const sample of pending) {
+    assert.equal(looksLikePendingReply(sample), true, `Expected pending=true for: ${JSON.stringify(sample)}`);
+  }
+
+  const complete = [
+    "",
+    "   ",
+    "Sí, el conector ya permite leer el README. Aquí está el resumen.",
+    "El archivo README.md tiene 212 líneas y explica cómo configurar dots-acp.",
+    "Listo, ya he comprobado el archivo y todo está correcto.",
+    "Ya lo comprobé y funciona bien.",
+    "Si quieres, puedo comprobar también los tests.",
+    "He terminado de revisar el código.",
+    "Listo, el README dice:\n- punto 1\n- punto 2",
+    "Done! All 40 tests passed.",
+  ];
+  for (const sample of complete) {
+    assert.equal(looksLikePendingReply(sample), false, `Expected pending=false for: ${JSON.stringify(sample)}`);
+  }
+});
+
+test("parseMs parses non-negative numbers and falls back on missing or invalid values", () => {
+  assert.equal(parseMs("1500", 4000), 1500);
+  assert.equal(parseMs("0", 4000), 0);
+  assert.equal(parseMs(undefined, 4000), 4000);
+  assert.equal(parseMs("", 4000), 4000);
+  assert.equal(parseMs("  ", 4000), 4000);
+  assert.equal(parseMs("-50", 4000), 4000);
+  assert.equal(parseMs("abc", 4000), 4000);
+});
+
+test("post-indicator grace period keeps turn open when a new message or indicator arrives before settleMs", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-grace-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const fake = createStreamableFakeBrowser();
+  const dot = createBackend("chatgpt", {
+    dataDir: root,
+    profileDir: path.join(root, "profile"),
+    getContext: async () => fake.ctx,
+    responseTimeoutMs: 5_000,
+    settleMs: 120,
+    continuationMs: 300,
+    quietMs: 300,
+    pollIntervalMs: 15,
+  });
+
+  fake.onSent(() => {
+    fake.setBusy(true);
+    setTimeout(() => {
+      fake.pushAssistant("m1", "Primera parte.");
+      fake.setBusy(false);
+    }, 25);
+    // Within the 120ms grace period, the indicator briefly returns and a second message arrives.
+    setTimeout(() => {
+      fake.setBusy(true);
+    }, 85);
+    setTimeout(() => {
+      fake.pushAssistant("m2", "Segunda parte completa.");
+      fake.setBusy(false);
+    }, 135);
+  });
+
+  let received = "";
+  const reason = await dot.runTurn("sess-grace", new AbortController().signal, (conv) =>
+    conv.send("Hola", (chunk) => { received += chunk; }, new AbortController().signal),
+  );
+
+  assert.equal(reason, "end_turn");
+  assert.equal(received, "Primera parte.\n\nSegunda parte completa.");
+});
+
+test("continuation heuristic extends wait after 'Voy a comprobar…' and trailing ':' even after indicator disappears", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-cont-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const fake = createStreamableFakeBrowser();
+  const dot = createBackend("chatgpt", {
+    dataDir: root,
+    profileDir: path.join(root, "profile"),
+    getContext: async () => fake.ctx,
+    responseTimeoutMs: 5_000,
+    settleMs: 70,
+    continuationMs: 320,
+    quietMs: 320,
+    pollIntervalMs: 15,
+  });
+
+  // Case 1: Real log scenario — Dot says "Voy a comprobar..." and indicator vanishes,
+  // then the real answer arrives after > settleMs (160ms > 70ms) without any indicator.
+  let finalReplyAt = 0;
+  fake.onSent(() => {
+    fake.setBusy(true);
+    setTimeout(() => {
+      fake.pushAssistant("m1", "Voy a comprobar si el conector ya permite leer el README en esa sesión.");
+      fake.setBusy(false);
+    }, 20);
+    setTimeout(() => {
+      finalReplyAt = Date.now();
+      fake.pushAssistant("m2", "Sí, el conector funciona y pude leer el README.");
+    }, 180);
+  });
+
+  let received1 = "";
+  const reason1 = await dot.runTurn("sess-cont-1", new AbortController().signal, (conv) =>
+    conv.send("Comprueba el README", (chunk) => { received1 += chunk; }, new AbortController().signal),
+  );
+  const elapsedAfterFinal = Date.now() - finalReplyAt;
+
+  assert.equal(reason1, "end_turn");
+  assert.equal(
+    received1,
+    "Voy a comprobar si el conector ya permite leer el README en esa sesión.\n\nSí, el conector funciona y pude leer el README.",
+  );
+  // Once the non-pending final message arrived, it should settle in ~settleMs (not another full continuationMs).
+  assert.ok(elapsedAfterFinal < 260, `Expected turn to settle promptly after final reply, took ${elapsedAfterFinal}ms`);
+
+  // Case 2: Trailing colon ":" extends wait past settleMs.
+  fake.onSent(() => {
+    fake.setBusy(true);
+    setTimeout(() => {
+      fake.pushAssistant("m3", "Revisando estos archivos:");
+      fake.setBusy(false);
+    }, 20);
+    setTimeout(() => {
+      fake.pushAssistant("m4", "Encontré README.md y package.json.");
+    }, 170);
+  });
+
+  let received2 = "";
+  const reason2 = await dot.runTurn("sess-cont-2", new AbortController().signal, (conv) =>
+    conv.send("Lista los archivos", (chunk) => { received2 += chunk; }, new AbortController().signal),
+  );
+  assert.equal(reason2, "end_turn");
+  assert.equal(received2, "Revisando estos archivos:\n\nEncontré README.md y package.json.");
+});
+
+test("MCP tool activity from daemon holds turn open while active and for mcpToolQuietMs after completion", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-mcp-hold-"));
+  const cwd = path.join(root, "proj");
+  const stateDir = path.join(root, "state");
+  fs.mkdirSync(cwd);
+  fs.mkdirSync(stateDir);
+  const daemon = new Daemon({
+    token: "pub-tok",
+    ipcToken: "ipc-tok",
+    stateDir,
+    mcpPort: 0,
+    ipcPort: 0,
+    permissionTimeoutMs: 5000,
+  });
+  const { mcpPort, ipcPort } = await daemon.start();
+  t.after(async () => {
+    await daemon.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  const rpc = async (method: string, params: object) => {
+    const res = await fetch(`http://127.0.0.1:${mcpPort}/mcp/pub-tok`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      signal: AbortSignal.timeout(5000),
+    });
+    return (await res.json()).result;
+  };
+  const register = async (sessionId: string) => {
+    const res = await fetch(`http://127.0.0.1:${ipcPort}/tools/register`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer ipc-tok" },
+      body: JSON.stringify({ sessionId, cwd }),
+      signal: AbortSignal.timeout(5000),
+    });
+    const { registrationId } = (await res.json()) as { registrationId: string };
+    return new ToolSessionClient("ipc-tok", { sessionId, registrationId }, ipcPort);
+  };
+
+  const fake = createStreamableFakeBrowser();
+  // Set continuationMs = settleMs = 60ms so ONLY the MCP activity signal keeps the turn open.
+  const dot = createBackend("chatgpt", {
+    dataDir: root,
+    profileDir: path.join(root, "profile"),
+    getContext: async () => fake.ctx,
+    responseTimeoutMs: 5_000,
+    settleMs: 60,
+    continuationMs: 60,
+    quietMs: 60,
+    mcpToolQuietMs: 220,
+    pollIntervalMs: 15,
+  });
+
+  const sessionId = "sess-mcp-hold";
+  const client = await register(sessionId);
+  const pollStop = new AbortController();
+  let pendingToolId = "";
+  let toolStartedResolve!: () => void;
+  const toolStarted = new Promise<void>((r) => (toolStartedResolve = r));
+
+  const polling = (async () => {
+    while (!pollStop.signal.aborted) {
+      const events = await client.poll(pollStop.signal);
+      for (const ev of events) {
+        if (ev.type === "started") {
+          pendingToolId = ev.toolCallId;
+          toolStartedResolve();
+        }
+      }
+    }
+  })().catch(() => {});
+
+  const toolActivity = async (refresh = false): Promise<ToolActivity> =>
+    refresh ? client.status(pollStop.signal) : client.activity;
+
+  let mcpCallPromise!: Promise<any>;
+  let toolFinishedAt = 0;
+
+  fake.onSent(() => {
+    fake.setBusy(true);
+    setTimeout(() => {
+      // Non-pending text + indicator vanishes after being observed.
+      fake.pushAssistant("m1", "Ok.");
+      fake.setBusy(false);
+    }, 30);
+    // Start an MCP tool call (requires permission, so it stays active until we approve).
+    setTimeout(() => {
+      mcpCallPromise = rpc("tools/call", {
+        name: "write_file",
+        arguments: { sessionId, path: "result.txt", content: "ok" },
+      });
+    }, 45);
+  });
+
+  let received = "";
+  let turnDone = false;
+  const turnPromise = dot.runTurn(sessionId, new AbortController().signal, (conv) =>
+    conv.send("Escribe result.txt", (chunk) => { received += chunk; }, new AbortController().signal, { toolActivity }),
+  ).then((res) => {
+    turnDone = true;
+    return res;
+  });
+
+  await toolStarted;
+  // Wait 180ms (3x settleMs) while tool is still waiting for permission -> turn MUST remain open.
+  await sleep(180);
+  assert.equal(turnDone, false, "Turn must not finish while an MCP tool call is active");
+
+  // Approve the tool call so it completes.
+  assert.equal(await client.decide(pendingToolId, true, new AbortController().signal), true);
+  const toolRes = await mcpCallPromise;
+  assert.equal(toolRes.isError, undefined);
+  toolFinishedAt = Date.now();
+
+  // Wait 110ms after tool finished (> settleMs, < mcpToolQuietMs) -> turn MUST still remain open!
+  await sleep(110);
+  assert.equal(turnDone, false, "Turn must remain open during post-tool mcpToolQuietMs window");
+
+  // Now the Dot posts its real final response after receiving the tool result.
+  fake.pushAssistant("m2", "He escrito result.txt correctamente.");
+
+  const reason = await turnPromise;
+  const afterToolMs = Date.now() - toolFinishedAt;
+  pollStop.abort();
+  await polling;
+  await client.unregister();
+
+  assert.equal(reason, "end_turn");
+  assert.ok(afterToolMs >= 200, `Expected turn to wait at least mcpToolQuietMs after tool finish, waited ${afterToolMs}ms`);
+  assert.equal(received, "Ok.\n\nHe escrito result.txt correctamente.");
+  assert.equal(fs.readFileSync(path.join(cwd, "result.txt"), "utf8"), "ok");
+});
+
+test("live /tools/status confirmation prevents closing when an MCP call starts before poll delivers it", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-mcp-race-"));
+  const cwd = path.join(root, "proj");
+  const stateDir = path.join(root, "state");
+  fs.mkdirSync(cwd);
+  fs.mkdirSync(stateDir);
+  const daemon = new Daemon({
+    token: "pub-tok",
+    ipcToken: "ipc-tok",
+    stateDir,
+    mcpPort: 0,
+    ipcPort: 0,
+    permissionTimeoutMs: 5000,
+  });
+  const { mcpPort, ipcPort } = await daemon.start();
+  t.after(async () => {
+    await daemon.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  const rpc = async (method: string, params: object) => {
+    const res = await fetch(`http://127.0.0.1:${mcpPort}/mcp/pub-tok`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      signal: AbortSignal.timeout(5000),
+    });
+    return (await res.json()).result;
+  };
+  const register = async (sessionId: string) => {
+    const res = await fetch(`http://127.0.0.1:${ipcPort}/tools/register`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer ipc-tok" },
+      body: JSON.stringify({ sessionId, cwd }),
+      signal: AbortSignal.timeout(5000),
+    });
+    const { registrationId } = (await res.json()) as { registrationId: string };
+    return new ToolSessionClient("ipc-tok", { sessionId, registrationId }, ipcPort);
+  };
+
+  const fake = createStreamableFakeBrowser();
+  const dot = createBackend("chatgpt", {
+    dataDir: root,
+    profileDir: path.join(root, "profile"),
+    getContext: async () => fake.ctx,
+    responseTimeoutMs: 5_000,
+    settleMs: 70,
+    continuationMs: 70,
+    quietMs: 70,
+    mcpToolQuietMs: 120,
+    pollIntervalMs: 15,
+  });
+
+  const sessionId = "sess-mcp-race";
+  const client = await register(sessionId);
+
+  // Intentionally do NOT poll yet so `client.activity` stays stale ({ activeCalls: 0, lastCallAt: null }).
+  // Only `toolActivity(true)` (live `/tools/status`) reveals the active call!
+  let statusChecks = 0;
+  const toolActivity = async (refresh = false): Promise<ToolActivity> => {
+    if (!refresh) return client.activity;
+    statusChecks++;
+    return client.status();
+  };
+
+  let mcpCallPromise!: Promise<any>;
+  fake.onSent(() => {
+    fake.setBusy(true);
+    setTimeout(() => {
+      fake.pushAssistant("m1", "Ok.");
+      fake.setBusy(false);
+    }, 30);
+    setTimeout(() => {
+      mcpCallPromise = rpc("tools/call", {
+        name: "write_file",
+        arguments: { sessionId, path: "race.txt", content: "caught" },
+      });
+    }, 50);
+  });
+
+  let received = "";
+  let turnDone = false;
+  const turnPromise = dot.runTurn(sessionId, new AbortController().signal, (conv) =>
+    conv.send("Haz el cambio", (chunk) => { received += chunk; }, new AbortController().signal, { toolActivity }),
+  ).then((res) => {
+    turnDone = true;
+    return res;
+  });
+
+  // Wait past settleMs (140ms > 70ms): live /tools/status must have caught the active call and kept turn open!
+  await sleep(140);
+  assert.equal(turnDone, false, "Turn must stay open after live /tools/status detects active MCP call");
+  assert.ok(statusChecks >= 1, "Expected live /tools/status check before closing turn");
+
+  // Now drain the started event, approve it, and emit the Dot's final message.
+  const events = await client.poll(new AbortController().signal);
+  const started = events.find((e) => e.type === "started");
+  assert.ok(started, "Expected started event for write_file");
+  assert.equal(await client.decide(started.toolCallId, true, new AbortController().signal), true);
+  await mcpCallPromise;
+  fake.pushAssistant("m2", "Cambio aplicado en race.txt.");
+
+  const reason = await turnPromise;
+  await client.unregister();
+
+  assert.equal(reason, "end_turn");
+  assert.equal(received, "Ok.\n\nCambio aplicado en race.txt.");
+});
