@@ -2,16 +2,16 @@
 
 ## Instalar desde PowerShell
 
-Instala Git y Node.js 20 o posterior. Comprueba que `git` y `node` están en el `PATH` de la terminal y de T3 Code. Si acabas de instalar Node.js, reinicia T3 Code para que herede el `PATH` actualizado.
+Instala Git, Node.js 20 o posterior y pnpm (`corepack enable` o `npm install -g pnpm`). Comprueba que `git`, `node` y `pnpm` están en el `PATH` de la terminal y de T3 Code. Si acabas de instalar Node.js, reinicia T3 Code para que herede el `PATH` actualizado.
 
 ```powershell
 git clone https://github.com/zer0devexe/dotmuse-acp.git
 Set-Location .\dotmuse-acp
-npm.cmd ci
-npm.cmd run build
+pnpm install
+pnpm build
 ```
 
-El paso de instalación descarga Chromium a través de Playwright. Puedes ejecutar las pruebas con `npm.cmd test`.
+El paso de instalación descarga Chromium a través de Playwright. Puedes ejecutar las pruebas con `pnpm test`.
 
 ## Iniciar sesión en los dos asistentes
 

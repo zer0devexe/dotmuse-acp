@@ -13,7 +13,7 @@
     "login": "node bin/dots-acp.js login",
     "start": "node bin/dots-acp.js",
     "serve": "node bin/dots-acp.js serve",
-    "test": "npm run build && node test/run.mjs",
+    "test": "pnpm run build && node test/run.mjs",
     "postinstall": "playwright install chromium"
   },
   "engines": {
@@ -42,5 +42,6 @@
     "README.md",
     "docs/windows.md",
     "LICENSE"
-  ]
+  ],
+  "packageManager": "pnpm@12.26.0"
 }

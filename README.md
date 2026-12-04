@@ -31,7 +31,7 @@ Los dos viven en un solo agente y se eligen en el selector de modelos, igual que
 
 ## Requisitos
 
-- Node.js 20 o superior.
+- Node.js 20 o superior y [pnpm](https://pnpm.io) (`corepack enable` lo activa).
 - Una cuenta de ChatGPT con Dots activado y/o una cuenta de muse.ai.
 - Linux, macOS o Windows con entorno gráfico. Cloudflare bloquea el navegador oculto en chatgpt.com, así que se abre una ventana real de Chromium (puedes ocultarla, ver abajo).
 
@@ -40,8 +40,8 @@ Los dos viven en un solo agente y se eligen en el selector de modelos, igual que
 ```bash
 git clone https://github.com/zer0devexe/dotmuse-acp.git
 cd dotmuse-acp
-npm install      # dependencias + Chromium de Playwright
-npm run build
+pnpm install     # dependencias + Chromium de Playwright
+pnpm build
 ```
 
 ## 1. Iniciar sesión (una vez por asistente)
@@ -122,7 +122,7 @@ Para reglas endurecidas (con `no_screen_share`, bloqueo de foco/activación e in
 - `session/cancel` pulsa el botón de parar si existe.
 - Los logs van a stderr y al archivo de log; stdout es solo el canal ACP.
 
-Las webs cambian su HTML a menudo. Todos los selectores están en [`src/selectors.ts`](src/selectors.ts), separados para ChatGPT y Muse (notas en [`notes/selectors.md`](notes/selectors.md)). Si algo se rompe, ajústalos, `npm run build` y prueba. ¡Los PR son bienvenidos!
+Las webs cambian su HTML a menudo. Todos los selectores están en [`src/selectors.ts`](src/selectors.ts), separados para ChatGPT y Muse (notas en [`notes/selectors.md`](notes/selectors.md)). Si algo se rompe, ajústalos, `pnpm build` y prueba. ¡Los PR son bienvenidos!
 
 ---
 
@@ -158,7 +158,7 @@ MCP Events solo está disponible en chats Work de ChatGPT y en Dots, y ChatGPT p
 ## Tests
 
 ```bash
-npm test
+pnpm test
 ```
 
 Incluye pruebas de conformidad ACP por stdio (con `DOTS_ACP_FAKE=1`, sin navegador), del filtrado de mensajes y `/goal`, y del firmado y flujo de MCP Events.
