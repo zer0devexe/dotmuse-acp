@@ -521,7 +521,7 @@ test("upgrades untagged or json-tagged code blocks starting with a known tool na
   const dot = makeBackend("chatgpt", root, fake);
 
   const call1 = '{"name": "read_file", "path": "src/browser.ts"}';
-  const call2 = '{"name": "delegate", "assistant": "jarvis", "task": "revisa"}';
+  const call2 = '{"assistant": "jarvis", "name": "delegate", "task": "revisa"}';
 
   fake.onSent(() => {
     setTimeout(() => {
@@ -650,7 +650,7 @@ test("Muse surrogate containing <pre><code> strips Assistant message prefix and 
   assert.equal(parseToolCalls(received).calls[0].path, "src");
 });
 
-test("streaming a growing <pre><code> tool block does not emit a premature closing fence", async (t) => {
+test("streaming a growing tool block with following prose does not emit a premature closing fence", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-dom-stream-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
 
@@ -671,6 +671,7 @@ test("streaming a growing <pre><code> tool block does not emit a premature closi
             el("pre", {
               children: [el("code", { className: "language-tool", children: [part1] })],
             }),
+            el("p", { children: ["Después del bloque."] }),
           ],
         }),
       ]);
@@ -684,6 +685,7 @@ test("streaming a growing <pre><code> tool block does not emit a premature closi
             el("pre", {
               children: [el("code", { className: "language-tool", children: [full] })],
             }),
+            el("p", { children: ["Después del bloque."] }),
           ],
         }),
       ]);
@@ -697,7 +699,7 @@ test("streaming a growing <pre><code> tool block does not emit a premature closi
   );
 
   assert.equal(reason, "end_turn");
-  assert.equal(received, `Escribiendo:\n\n\`\`\`tool\n${full}\n\`\`\``);
+  assert.equal(received, `Escribiendo:\n\n\`\`\`tool\n${full}\n\`\`\`\n\nDespués del bloque.`);
   const parsed = parseToolCalls(received);
   assert.equal(parsed.errors.length, 0);
   assert.equal(parsed.calls.length, 1);
@@ -768,18 +770,18 @@ test("when Muse renders a tool block as Markdown (no code element), BROKEN_CALL 
   assert.match(parsed.errors[0], /write_file.*edit_file/);
 });
 
-test("safeStreamingPrefix holds back trailing fences while streaming earlier prose and completed blocks", () => {
+test("safeStreamingPrefix holds back fenced suffixes while streaming earlier prose", () => {
   assert.equal(safeStreamingPrefix("Hola mundo"), "Hola mundo");
   assert.equal(safeStreamingPrefix("Hola:\n\n```python\nprint(1)\n```"), "Hola:");
   assert.equal(safeStreamingPrefix("Hola:\n\n```python\nprint(1)"), "Hola:");
   assert.equal(safeStreamingPrefix('```tool\n{"name":"list_dir"}\n```'), "");
   assert.equal(
     safeStreamingPrefix("Hola:\n\n```python\nprint(1)\n```\n\nListo."),
-    "Hola:\n\n```python\nprint(1)\n```\n\nListo.",
+    "Hola:",
   );
   assert.equal(
     safeStreamingPrefix("A\n\n```python\n1\n```\n\nB\n\n```tool\n{}\n```"),
-    "A\n\n```python\n1\n```\n\nB",
+    "A",
   );
 });
 
@@ -814,4 +816,28 @@ test("Muse link cards keep their URL instead of only the card text", async (t) =
   );
   assert.equal(reason, "end_turn");
   assert.equal(received, "Mira https://github.com/x/y y [la doc](https://docs.example.com/a) y https://example.org/ya");
+});
+
+test("Muse links leave a matching label in tool JSON intact and preserve nested Markdown fences", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-dom-link-tool-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const fake = createDomFakeBrowser("meta");
+  const muse = makeBackend("meta", root, fake);
+  fake.onSent(() => fake.setAssistant("m-code-link", [
+    el("pre", { children: [el("code", { className: "language-tool", children: [
+      '{"name":"read_file","path":"documento"}',
+    ] })] }),
+    el("p", { children: [el("a", { attrs: { href: "https://example.org/doc" }, children: ["documento"] })] }),
+    el("pre", { children: [el("code", { className: "language-markdown", children: [
+      '```tool\n{"name":"read_file","path":"ejemplo"}\n```',
+    ] })] }),
+  ]));
+  let received = "";
+  const signal = new AbortController().signal;
+  await muse.runTurn("sess-code-link", signal, (conv) =>
+    conv.send("Lee el documento", (chunk) => { received += chunk; }, signal),
+  );
+  assert.match(received, /\[documento\]\(https:\/\/example.org\/doc\)/);
+  assert.ok(received.includes('````markdown\n```tool\n'));
+  assert.deepEqual(parseToolCalls(received), { calls: [{ name: "read_file", path: "documento" }], errors: [] });
 });
