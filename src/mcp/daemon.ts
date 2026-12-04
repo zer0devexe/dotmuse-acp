@@ -262,7 +262,7 @@ export class Daemon {
     };
     switch (url) {
       case "/tools/register": {
-        const credentials = this.tools.register(p.sessionId, p.cwd, p.delegate === true);
+        const credentials = this.tools.register(p.sessionId, p.cwd, p.delegate);
         if (!credentials) return send({ error: "Sesión en uso o sessionId/cwd no válidos." }, 409);
         return send(credentials);
       }

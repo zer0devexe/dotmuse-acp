@@ -78,6 +78,7 @@ function result(text: string, failed = false): ToolResult {
   return { content: [{ type: "text", text }], ...(failed ? { isError: true } : {}) };
 }
 
+export type DelegateMode = "yes" | "nested" | "no";
 export type ToolCredentials = { registrationId: string; toolToken: string };
 export type ToolRegistration = { sessionId: string; registrationId: string };
 export type ToolActivity = { activeCalls: number; lastCallAt: number | null };
@@ -95,8 +96,8 @@ type ToolSession = ToolCredentials & {
   active: Set<string>;
   lastCallAt: number | null;
   permissions: Map<string, (allowed: boolean) => boolean>;
-  /** The ACP process runs delegate tools for this session. */
-  delegate: boolean;
+  /** Whether the ACP process runs delegate tools for this session ("nested": a delegated task, which cannot delegate). */
+  delegate: DelegateMode;
   results: Map<string, (output: string, failed: boolean) => boolean>;
   events: ToolEvent[];
   cursor: number;
@@ -109,7 +110,7 @@ export class ToolSessions {
 
   constructor(private permissionTimeoutMs: number) {}
 
-  register(sessionId: unknown, cwd: unknown, delegate = false): ToolCredentials | undefined {
+  register(sessionId: unknown, cwd: unknown, delegate: unknown = false): ToolCredentials | undefined {
     if (!validSessionId(sessionId) || typeof cwd !== "string" || !path.isAbsolute(cwd)) return;
     if (this.sessions.has(sessionId)) return;
     let realCwd: string;
@@ -120,7 +121,7 @@ export class ToolSessions {
     const registrationId = randomUUID();
     const toolToken = randomBytes(24).toString("base64url");
     const session: ToolSession = { registrationId, toolToken, cwd: realCwd, abort: new AbortController(),
-      active: new Set(), lastCallAt: null, permissions: new Map(), delegate: delegate === true, results: new Map(), events: [], cursor: 0 };
+      active: new Set(), lastCallAt: null, permissions: new Map(), delegate: delegate === true ? "yes" : delegate === "nested" ? "nested" : "no", results: new Map(), events: [], cursor: 0 };
     this.sessions.set(sessionId, session);
     this.renew(sessionId, session);
     return { registrationId, toolToken };
@@ -277,7 +278,11 @@ export class ToolSessions {
       Object.entries(input).some(([key, value]) => !Object.hasOwn(fields, key) || !validField(fields[key], value))) {
       return result(`Argumentos no válidos para ${name}. Consulta su esquema en tools/list.`, true);
     }
-    if (isDelegateTool({ name }) && !session.delegate) return result("delegate no está disponible en esta sesión (actualiza dots-acp).", true);
+    if (isDelegateTool({ name }) && session.delegate !== "yes") {
+      return result(session.delegate === "nested"
+        ? "Estás haciendo un encargo de otro asistente y un encargado no puede delegar (profundidad máxima 1). Hazlo tú o explica en tu respuesta qué falta."
+        : "delegate no está disponible en esta sesión (actualiza dots-acp).", true);
+    }
     // Each active call may still queue running, execute and finished; this one adds started too.
     if (session.events.length + session.active.size * 3 + 4 > MAX_QUEUED_EVENTS) return result("Hay demasiadas llamadas MCP pendientes en esta sesión.", true);
     const signal = requestSignal ? AbortSignal.any([requestSignal, session.abort.signal]) : session.abort.signal;

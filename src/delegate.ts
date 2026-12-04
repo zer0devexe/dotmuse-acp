@@ -169,6 +169,8 @@ async function delegate(host: DelegationHost, call: ToolCall, signal: AbortSigna
     return `Encargo ${d.id} enviado a ${d.name}. Sigue con lo tuyo y recoge el resultado con delegate_status {"id": "${d.id}"} (añade "wait": true para esperar a que termine).`;
   }
   await waitFor(d, signal);
+  // Cancelled along with this turn: let it settle so the answer says so.
+  if (isActive(d) && d.abort.signal.aborted) await Promise.race([d.done, new Promise((r) => setTimeout(r, 2000).unref())]);
   return isActive(d)
     ? `error: dejaste de esperar al encargo ${d.id}, pero ${d.name} sigue trabajando. Recógelo con delegate_status {"id": "${d.id}", "wait": true}.`
     : describe(d, deps.timeoutMs);

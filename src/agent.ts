@@ -53,11 +53,12 @@ const FAKE = process.env.DOTS_ACP_FAKE === "1";
 const FAKE_AGENT = FAKE && process.env.DOTS_ACP_FAKE_AGENT === "1";
 /** Test mode: backends whose fake chat is shared by every session (like the real Dot). Default: all. */
 const FAKE_SHARED = new Set((process.env.DOTS_ACP_FAKE_SHARED ?? "chatgpt,meta").split(",").map((b) => b.trim()));
-type FakeStep = string | { reply: string; delay?: number };
+type FakeStep = string | { reply: string; delay?: number; echo?: boolean };
 const fakeScripts = new Map<string, FakeStep[]>();
 /**
  * Scripted fake assistant: the first message of a session may carry a line `SCRIPT:[step, ...]`; each
- * later send answers with the next step ("$ECHO" inside a step is replaced by the message received).
+ * send answers with the next step: a string, "$ECHO" (the message received) or {reply, delay?, echo?}
+ * (echo: append the message received).
  */
 function fakeScriptReply(sessionId: string, msg: string): { reply: string; delay?: number } {
   let steps = fakeScripts.get(sessionId);
@@ -69,8 +70,9 @@ function fakeScriptReply(sessionId: string, msg: string): { reply: string; delay
   }
   const step = steps.shift();
   if (step === undefined) return { reply: "(fin del guion)" };
-  const { reply, delay } = typeof step === "string" ? { reply: step, delay: 0 } : step;
-  return { reply: reply.split("$ECHO").join(msg), delay };
+  if (step === "$ECHO") return { reply: msg };
+  const { reply, delay, echo } = typeof step === "string" ? { reply: step, delay: 0, echo: false } : step;
+  return { reply: echo ? reply + msg : reply, delay };
 }
 async function fakeTurn(
   text: string | { reply: string; delay?: number },
@@ -371,7 +373,9 @@ export async function agentLoop(
       if (signal.aborted) return "cancelled";
       const toolCallId = randomUUID();
       update({ sessionUpdate: "tool_call", toolCallId, title: toolTitle(call), kind: toolKind(call), status: "pending", rawInput: call });
-      const decision = await approve(client, sessionId, s, call, toolCallId, signal);
+      // A delegate call this session cannot make fails right away: no point asking the user first.
+      const refused = isDelegateTool(call) && typeof opts?.team !== "object";
+      const decision = refused ? "allow" : await approve(client, sessionId, s, call, toolCallId, signal);
       if (signal.aborted) { update({ sessionUpdate: "tool_call_update", toolCallId, status: "failed" }); return "cancelled"; }
       if (decision === "reject") {
         update({ sessionUpdate: "tool_call_update", toolCallId, status: "failed" });
@@ -497,7 +501,8 @@ async function runAssistantTurn(
   };
   const assistantTurn = async (turn: Turn, opts?: AgentLoopOptions) => {
     if (TOOLS_ENABLED && assistantBackend === "chatgpt" && MCP_TOOLS !== "0" && (!FAKE || MCP_TOOLS === "1")) {
-      const pending = registerToolSession(sessionId, path.resolve(s.cwd), MCP_TOOLS === "1", true);
+      const pending = registerToolSession(sessionId, path.resolve(s.cwd), MCP_TOOLS === "1",
+        (s.depth ?? 0) >= MAX_DELEGATE_DEPTH ? "nested" : true);
       registering.add(pending);
       let ipc: ToolSessionClient | undefined;
       try { ipc = await pending; }

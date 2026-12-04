@@ -79,7 +79,7 @@ export class ToolSessionClient {
 }
 
 /** Probe using an existing credential, so seeing whether a daemon is running never creates a token. */
-export async function registerToolSession(sessionId: string, cwd: string, required: boolean, delegate = false): Promise<ToolSessionClient | undefined> {
+export async function registerToolSession(sessionId: string, cwd: string, required: boolean, delegate: boolean | "nested" = false): Promise<ToolSessionClient | undefined> {
   let token = process.env.DOTS_IPC_TOKEN;
   if (!token) {
     try { token = readFileSync(join(CONFIG_DIR, "ipc-token"), "utf8").trim(); } catch {}
