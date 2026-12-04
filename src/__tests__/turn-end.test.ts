@@ -35,6 +35,8 @@ function createStreamableFakeBrowser() {
   let onUserSent: ((text: string) => void) | undefined;
   let composerClickFails = 0;
   let composerClicks = 0;
+  let focused = false;
+  let onComposerClick: (() => void) | undefined;
 
   const norm = (t: string) => t.replace(/\s+/g, " ").trim();
 
@@ -60,6 +62,7 @@ function createStreamableFakeBrowser() {
         }
       },
       insertText: async (text: string) => {
+        assert.ok(focused);
         composerText += text;
       },
     },
@@ -80,10 +83,13 @@ function createStreamableFakeBrowser() {
           if (selector === sel.sendButton) return composerText.trim().length > 0;
           return true;
         },
+        focus: async () => { if (selector === sel.composer) focused = true; },
         click: async (o?: any) => {
           if (selector === sel.composer) {
             composerClicks++;
+            onComposerClick?.();
             if (composerClickFails > 0 && !o?.force) { composerClickFails--; throw new Error("locator.click: Timeout 30000ms exceeded."); }
+            if (!o?.force) focused = true;
           }
           if (selector === sel.sendButton && composerText.trim()) {
             const sent = composerText;
@@ -158,6 +164,7 @@ function createStreamableFakeBrowser() {
     onSent: (fn: (text: string) => void) => { onUserSent = fn; },
     failComposerClicks: (n: number) => { composerClickFails = n; },
     composerClicks: () => composerClicks,
+    onComposerClick: (fn: () => void) => { onComposerClick = fn; },
     userCount: () => messages.filter((m) => m.role === "user").length,
   };
 }
@@ -575,7 +582,7 @@ function quickBackend(fake: ReturnType<typeof createStreamableFakeBrowser>, root
   });
 }
 
-test("composer click blocked by an overlay falls back to a forced click and still sends", async (t) => {
+test("composer click blocked by an overlay focuses the editor directly and still sends", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-click-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const fake = createStreamableFakeBrowser();
@@ -588,7 +595,7 @@ test("composer click blocked by an overlay falls back to a forced click and stil
   );
   assert.equal(reason, "end_turn");
   assert.equal(received, "Hecho.");
-  assert.ok(fake.composerClicks() >= 2);
+  assert.equal(fake.composerClicks(), 1);
 });
 
 test("on response timeout the message is resent once and the late reply is used", async (t) => {
@@ -619,4 +626,56 @@ test("on response timeout with no reply even after resending, the turn fails wit
     /timeout esperando respuesta/,
   );
   assert.equal(fake.userCount(), 2);
+});
+
+test("a reply arriving while the resend is being prepared prevents a second send", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-resend-race-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const fake = createStreamableFakeBrowser();
+  const dot = quickBackend(fake, root, 120);
+  fake.onComposerClick(() => {
+    if (fake.composerClicks() === 2) fake.pushAssistant("late", "Llegó la primera respuesta.");
+  });
+  const signal = new AbortController().signal;
+  let received = "";
+  assert.equal(await dot.runTurn("sess-late", signal, (conv) =>
+    conv.send("Una sola vez", (chunk) => { received += chunk; }, signal),
+  ), "end_turn");
+  assert.equal(fake.userCount(), 1);
+  assert.equal(received, "Llegó la primera respuesta.");
+});
+
+test("response timeout during generation does not resend or flush a partial tool block", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-resend-busy-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  for (const partial of ["", '```tool\n{"name":"read_file","path":"partial"}\n```']) {
+    const fake = createStreamableFakeBrowser();
+    const dot = quickBackend(fake, root, 120);
+    fake.onSent(() => {
+      fake.setBusy(true);
+      if (partial) fake.pushAssistant("partial", partial);
+    });
+    const signal = new AbortController().signal;
+    let received = "";
+    await assert.rejects(dot.runTurn("sess-busy", signal, (conv) =>
+      conv.send("Espera la respuesta", (chunk) => { received += chunk; }, signal),
+    ), /timeout esperando respuesta/);
+    assert.equal(fake.userCount(), 1);
+    assert.equal(received, "");
+  }
+});
+
+test("cancellation during resend preparation leaves the original send as the only send", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-resend-cancel-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const fake = createStreamableFakeBrowser();
+  const dot = quickBackend(fake, root, 120);
+  const controller = new AbortController();
+  fake.onComposerClick(() => {
+    if (fake.composerClicks() === 2) controller.abort();
+  });
+  assert.equal(await dot.runTurn("sess-cancel-resend", controller.signal, (conv) =>
+    conv.send("Cancela antes del reenvío", () => {}, controller.signal),
+  ), "cancelled");
+  assert.equal(fake.userCount(), 1);
 });

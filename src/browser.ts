@@ -89,39 +89,12 @@ const KNOWN_TOOL_NAMES = [
 ];
 
 /**
- * Returns the prefix of `text` that can be streamed incrementally right now.
- * Holds back a trailing fenced code block (closed or still open) because subsequent DOM polls
- * may append code inside the `<pre>` before its closing ``` fence, which would otherwise make
- * the next serialized snapshot non-incremental.
+ * A rendered code block can grow before its synthetic closing fence, even if a link card
+ * or another block already follows it. Hold the fenced suffix until the reply settles.
  */
 export function safeStreamingPrefix(text: string): string {
-  const lines = text.split("\n");
-  let inFence = false;
-  let lastFenceStart = -1;
-  let lastFenceEnd = -1;
-  for (let i = 0; i < lines.length; i++) {
-    const trimmed = lines[i].trimStart();
-    if (!inFence) {
-      if (/^`{3,}[^`]*$/.test(trimmed)) {
-        inFence = true;
-        lastFenceStart = i;
-        lastFenceEnd = -1;
-      }
-    } else if (/^`{3,}\s*$/.test(trimmed)) {
-      inFence = false;
-      lastFenceEnd = i;
-    }
-  }
-  if (inFence && lastFenceStart >= 0) {
-    return lines.slice(0, lastFenceStart).join("\n").replace(/\n+$/, "");
-  }
-  if (lastFenceStart >= 0 && lastFenceEnd >= 0) {
-    const after = lines.slice(lastFenceEnd + 1).join("\n").trim();
-    if (after === "") {
-      return lines.slice(0, lastFenceStart).join("\n").replace(/\n+$/, "");
-    }
-  }
-  return text;
+  const opening = /^[ \t]*(?:`{3,}[^`\n]*|~{3,}[^\n]*)$/m.exec(text);
+  return opening ? text.slice(0, opening.index).trimEnd() : text;
 }
 
 export type ExtractRepliesArgs = {
@@ -158,6 +131,17 @@ export function extractRepliesInPage({
   const toolNameRe = new RegExp(
     '^\\s*(?:\\[\\s*)?\\{\\s*"name"\\s*:\\s*"(?:' + toolNames.join("|") + ')"',
   );
+  const looksLikeToolPayload = (raw: string): boolean => {
+    if (toolNameRe.test(raw)) return true;
+    if (!/^\s*[{\[]/.test(raw) || !/"name"\s*:/.test(raw)) return false;
+    try {
+      const value = JSON.parse(raw);
+      const first = Array.isArray(value) ? value[0] : value;
+      return toolNames.includes(first?.name);
+    } catch {
+      return false;
+    }
+  };
   const SKIP_TAGS = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "SVG"]);
   const INLINE_TAGS = new Set([
     "SPAN", "STRONG", "EM", "B", "I", "U", "S", "DEL", "INS", "A", "CODE",
@@ -176,7 +160,7 @@ export function extractRepliesInPage({
     const m = cls.match(/(?:^|\s)(?:language|lang)-([a-z0-9_+-]+)/i);
     if (m) return m[1].toLowerCase();
     const attr = el.getAttribute?.("data-language") || el.getAttribute?.("data-lang") || "";
-    if (attr.trim()) return attr.trim().toLowerCase();
+    if (LANG_TOKEN_RE.test(attr.trim())) return attr.trim().toLowerCase();
     return "";
   };
 
@@ -208,7 +192,7 @@ export function extractRepliesInPage({
         if (display === "block" || display === "grid" || display === "flex") return true;
       } catch {}
     }
-    if (toolNameRe.test(raw) && isSoleContentChild(el)) return true;
+    if (looksLikeToolPayload(raw) && isSoleContentChild(el)) return true;
     return false;
   };
 
@@ -240,8 +224,13 @@ export function extractRepliesInPage({
       }
     }
     if (!lang && fallbackLang) lang = fallbackLang;
-    if (lang === "tool" || toolNameRe.test(raw)) lang = "tool";
-    return "```" + lang + "\n" + raw + "\n```";
+    if (lang === "tool" || ((!lang || lang === "json") && looksLikeToolPayload(raw))) lang = "tool";
+    let fence = "```";
+    for (const line of raw.split("\n")) {
+      const closing = /^\s*(`{3,})\s*$/.exec(line);
+      if (closing && closing[1].length >= fence.length) fence = "`".repeat(closing[1].length + 1);
+    }
+    return fence + lang + "\n" + raw + "\n" + fence;
   };
 
   const nonButtonText = (el: Element): string => {
@@ -439,14 +428,17 @@ export function extractRepliesInPage({
 
   // Link cards ("GI github.com github.com") lose their URL in innerText: put the href back as markdown.
   const keepLinks = (el: Element, text: string): string => {
+    // Keep replacements confined to prose, even when a link label also appears in a tool payload.
+    const parts = text.split(/(^ {0,3}(`{3,})[^`\n]*\n[\s\S]*?\n {0,3}\2`*[ \t]*(?=\n|$))/m);
+    const prose = parts.filter((_, i) => i % 3 === 0);
     const seenHref = new Set<string>();
     const extra: string[] = [];
     for (const a of Array.from(el.querySelectorAll("a[href]"))) {
-      if (a.closest?.("pre, code")) continue;
+      if (a.closest?.("pre, code, button, [role='toolbar'], [role='menu']")) continue;
       const href = (a as HTMLAnchorElement).href || a.getAttribute("href") || "";
       if (!/^https?:\/\//i.test(href) || seenHref.has(href)) continue;
       seenHref.add(href);
-      if (text.includes(href)) continue;
+      if (prose.some((part) => part.includes(href))) continue;
       const raw = ((a as HTMLElement).innerText ?? a.textContent ?? "").trim();
       let host = "";
       try { host = new URL(href).hostname.replace(/^www\./, ""); } catch {}
@@ -455,10 +447,12 @@ export function extractRepliesInPage({
       const repl = isCard ? href : `[${raw}](${href})`;
       if (raw) {
         const re = new RegExp(words.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("\\s+"));
-        if (re.test(text)) { text = text.replace(re, () => repl); continue; }
+        const i = prose.findIndex((part) => re.test(part));
+        if (i !== -1) { prose[i] = prose[i].replace(re, () => repl); continue; }
       }
       extra.push(raw && raw !== href && !isCard ? `[${raw}](${href})` : href);
     }
+    text = parts.map((part, i) => i % 3 === 0 ? prose[i / 3] : i % 3 === 1 ? part : "").join("");
     return extra.length ? `${text.trimEnd()}\n\n${extra.join("\n")}` : text;
   };
 
@@ -902,16 +896,14 @@ async function openDotFresh(): Promise<Page> {
 
 /**
  * Focuses the composer. A plain click can time out when something (an overlay, a toast) covers it,
- * so fall back to a forced click and finally to DOM focus().
+ * so dismiss the overlay and focus the editor directly.
  */
 async function focusComposer(page: Page, composer: ReturnType<Page["locator"]>): Promise<void> {
   try { await composer.click({ timeout: 5_000 }); return; } catch (e: any) {
     log(`click en el composer falló (${String(e?.message ?? e).split("\n")[0]}); uso fallback`);
   }
   try { await page.keyboard.press("Escape"); } catch {}
-  try { await composer.click({ timeout: 3_000, force: true }); return; } catch {}
-  await composer.focus({ timeout: 3_000 }).catch(() => {});
-  await composer.evaluate((e: any) => e.focus?.()).catch(() => {});
+  await composer.focus({ timeout: 3_000 });
 }
 
 /** How many of the user's own messages contain `sent`. */
@@ -984,7 +976,6 @@ async function sendAndStreamNow(
   sendOpts?: SendOptions,
 ): Promise<"end_turn" | "cancelled"> {
   const pollIntervalMs = opts?.pollIntervalMs ?? 400;
-  // Let lazily-loaded history settle, then remember every message already on screen.
   // Wait for history to stop loading, then remember every Dot message already on screen:
   // only messages that appear after we send are part of this turn.
   let prevCount = -1;
@@ -1002,41 +993,59 @@ async function sendAndStreamNow(
   // Type, making sure the text actually landed (the page may still be hydrating).
   const composer = page.locator(selectors.composer).first();
   const send = page.locator(selectors.sendButton).first();
-  const typeAndSend = async () => {
-  for (let attempt = 0; ; attempt++) {
-    await focusComposer(page, composer);
-    await page.keyboard.press("ControlOrMeta+a");
-    await page.keyboard.press("Delete");
-    await page.keyboard.insertText(text);
-    const ok = await send.isEnabled({ timeout: 0 }).catch(() => false);
-    // Textareas keep their text in .value, contenteditables in innerText.
-    const typed = ((await composer.evaluate((e: any) => e.value ?? e.innerText ?? "").catch(() => "")) as string).trim();
-    if (ok && typed.length > 0) break;
-    if (typed.length > 0 && attempt >= 3) { await page.keyboard.press("Enter"); break; }
-    if (attempt % 5 === 4) log(`escribiendo: intento ${attempt} enviado=${ok} texto=${JSON.stringify(typed.slice(0, 40))}`);
-    if (attempt >= 20) throw new Error("No pude escribir en el chat del Dot.");
-    await page.waitForTimeout(250);
-  }
-  if (await send.isEnabled({ timeout: 0 }).catch(() => false)) {
-    await send.click({ timeout: 5_000 }).catch(async (e) => {
-      log(`click en enviar falló (${String(e?.message ?? e).split("\n")[0]}); pulso Enter`);
+  const typeAndSend = async (before: number, canSend?: () => Promise<boolean>): Promise<boolean> => {
+    const ready = async () => !signal.aborted && (!canSend || await canSend()) && !signal.aborted;
+    for (let attempt = 0; attempt <= 20; attempt++) {
+      if (signal.aborted) return false;
       await focusComposer(page, composer);
-      await page.keyboard.press("Enter");
-    });
-  }
+      if (signal.aborted) return false;
+      await page.keyboard.press("ControlOrMeta+a");
+      await page.keyboard.press("Delete");
+      await page.keyboard.insertText(text);
+      const enabled = await send.isEnabled({ timeout: 0 }).catch(() => false);
+      const typed = await composer.evaluate((e) => {
+        const editor = e as HTMLElement & { value?: string };
+        return editor.value ?? editor.innerText ?? "";
+      }).catch(() => "");
+      const matches = typed.replace(/\r\n/g, "\n").trim() === text.replace(/\r\n/g, "\n").trim();
+      if (matches && (enabled || attempt >= 3)) {
+        if (!(await ready())) return false;
+        if (enabled) {
+          try {
+            await send.click({ timeout: 5_000 });
+            return true;
+          } catch (e: any) {
+            if ((await countMine(page, text)) > before) return true;
+            if (signal.aborted) return false;
+            log(`click en enviar falló (${String(e?.message ?? e).split("\n")[0]}); pulso Enter`);
+            await focusComposer(page, composer);
+          }
+        }
+        if (enabled && !(await ready())) return false;
+        await page.keyboard.press("Enter");
+        return true;
+      }
+      await page.waitForTimeout(250);
+    }
+    throw new Error("No pude escribir en el chat del Dot.");
   };
-  await typeAndSend();
-  // Confirm our message shows up; otherwise fail fast instead of waiting minutes.
-  const sentDeadline = Date.now() + 10_000;
-  // Wait for a NEW copy of our message, so an identical earlier one isn't used as the anchor.
-  while ((await countMine(page, text)) <= mineBefore) {
-    if (Date.now() > sentDeadline) throw new Error("El mensaje no apareció en el chat del Dot.");
-    await page.waitForTimeout(Math.min(150, pollIntervalMs));
+  const waitForSent = async (before: number, error: string): Promise<boolean> => {
+    const sentDeadline = Date.now() + 10_000;
+    while (!signal.aborted) {
+      if ((await countMine(page, text)) > before) return !signal.aborted;
+      if (Date.now() > sentDeadline) throw new Error(error);
+      await page.waitForTimeout(Math.min(150, pollIntervalMs));
+    }
+    return false;
+  };
+  if (!(await typeAndSend(mineBefore)) || !(await waitForSent(mineBefore, "El mensaje no apareció en el chat del Dot."))) {
+    return "cancelled";
   }
 
   const responseTimeoutMs = opts?.responseTimeoutMs ?? parseMs(process.env.DOTS_TIMEOUT_MS, RESPONSE_TIMEOUT_MS);
   let deadline = Date.now() + responseTimeoutMs;
   let resent = false;
+  let retryChecked = false;
   // Dots often send a short "on it" message, run tools with no visible streaming, then send
   // the real answer. So after a message we wait a long quiet period before ending the turn.
   const quietMs = opts?.quietMs ?? parseMs(process.env.DOTS_QUIET_MS, DEFAULT_QUIET_MS);
@@ -1058,70 +1067,45 @@ async function sendAndStreamNow(
   let sawMcpTool = false;
   let lastToolRefreshAt = 0;
   const toolRefreshIntervalMs = Math.min(2_000, Math.max(50, mcpToolQuietMs));
-  const emitted = new Map<string, string>(); // message id -> text already sent
-  const latest = new Map<string, string>(); // message id -> latest serialized DOM text
-  const messageOrder: string[] = [];
-  let hasEmittedAny = false;
+  const latest = new Map<string, string>();
+  let emitted = "";
   let stableSince = 0;
 
-  const emitMessageUpTo = (id: string, target: string) => {
-    const prev = emitted.get(id);
-    if (prev === undefined) {
-      if (!target) return;
-      if (hasEmittedAny) onDelta("\n\n");
-      onDelta(target);
-      emitted.set(id, target);
-      hasEmittedAny = true;
-    } else if (target !== prev) {
-      if (target.startsWith(prev)) {
-        onDelta(target.slice(prev.length));
-        emitted.set(id, target);
-      } else if (prev.startsWith(target)) {
-        // Safe prefix shrank only because trailing whitespace/fence was held back; wait for full flush.
-      } else {
-        log("re-render detectado; texto no incremental");
-        emitted.set(id, target);
-      }
+  const emit = (flush: boolean) => {
+    const reply = [...latest.values()].join("\n\n");
+    const target = flush ? reply : safeStreamingPrefix(reply);
+    if (target.startsWith(emitted)) {
+      if (target.length > emitted.length) onDelta(target.slice(emitted.length));
+      emitted = target;
+    } else if (flush) {
+      throw new Error("La respuesta cambió después de empezar a enviarse.");
     }
   };
 
-  const flushPending = () => {
-    for (const id of messageOrder) {
-      const full = latest.get(id);
-      if (full !== undefined) emitMessageUpTo(id, full);
-    }
-  };
-
+  const newReplies = async () => (await repliesAfter(page, text)).filter((m) => !seen.has(m.id) && m.text.trim());
+  const isStreaming = async () =>
+    (await page.locator(selectors.stopButton).first().isVisible().catch(() => false)) || (await busyAfter(page, text));
   for (;;) {
-  while (Date.now() < deadline) {
     if (signal.aborted) {
       await page.locator(selectors.stopButton).first().click({ timeout: 2000 }).catch(() => {});
       return "cancelled";
     }
-    await page.waitForTimeout(pollIntervalMs);
+    const remaining = deadline - Date.now();
+    if (remaining > 0) await page.waitForTimeout(Math.min(remaining, pollIntervalMs));
     if (signal.aborted) {
       await page.locator(selectors.stopButton).first().click({ timeout: 2000 }).catch(() => {});
       return "cancelled";
     }
-    const fresh = (await repliesAfter(page, text)).filter((m) => !seen.has(m.id) && m.text.trim());
+    const fresh = await newReplies();
     for (const m of fresh) {
-      const prevLatest = latest.get(m.id);
-      if (prevLatest === undefined) {
-        flushPending();
-        messageOrder.push(m.id);
-        latest.set(m.id, m.text);
-        stableSince = Date.now();
-      } else if (m.text !== prevLatest) {
+      if (latest.get(m.id) !== m.text) {
         latest.set(m.id, m.text);
         stableSince = Date.now();
       }
-      const isLatestMessage = messageOrder[messageOrder.length - 1] === m.id;
-      const target = isLatestMessage ? safeStreamingPrefix(m.text) : m.text;
-      emitMessageUpTo(m.id, target);
       lastMessageText = m.text;
     }
-    const streaming = (await page.locator(selectors.stopButton).first().isVisible().catch(() => false))
-      || (await busyAfter(page, text));
+    emit(false);
+    const streaming = await isStreaming();
     const now = Date.now();
     if (streaming) {
       stableSince = now;
@@ -1152,47 +1136,54 @@ async function sendAndStreamNow(
           lastToolRefreshAt = Date.now();
           const confirmed = await sendOpts.toolActivity(true);
           if (confirmed.activeCalls > 0 || confirmed.lastCallAt !== null) sawMcpTool = true;
-          if (isMcpBusy(confirmed, Date.now())) continue;
+          if (isMcpBusy(confirmed, Date.now()) && Date.now() < deadline) continue;
+          mcpBusy = isMcpBusy(confirmed, Date.now());
         }
-        flushPending();
-        log(
-          `fin de turno: ${latest.size} mensaje(s) del Dot ` +
-          `(indicador ${sawBusy ? "visto" : "no visto"}` +
-          `${looksPending ? ", espera extendida" : ""}` +
-          `${sawMcpTool ? ", MCP usado" : ""})`,
-        );
-        return "end_turn";
+        if (signal.aborted) continue;
+        if (!mcpBusy) {
+          emit(true);
+          log(
+            `fin de turno: ${latest.size} mensaje(s) del Dot ` +
+            `(indicador ${sawBusy ? "visto" : "no visto"}` +
+            `${looksPending ? ", espera extendida" : ""}` +
+            `${sawMcpTool ? ", MCP usado" : ""})`,
+          );
+          return "end_turn";
+        }
       }
     }
-  }
-  flushPending();
-  if (latest.size > 0) {
-    log("timeout esperando respuesta (devuelvo lo recibido)");
-    return "end_turn";
-  }
-  // Nothing detected after our message: maybe the anchor failed. Look for any new assistant message.
-  const loose = (await repliesAfter(page, "")).filter((m) => !seen.has(m.id) && m.text.trim());
-  if (loose.length) {
-    log(`timeout esperando respuesta; recupero ${loose.length} mensaje(s) nuevo(s) del asistente`);
-    for (const m of loose) { messageOrder.push(m.id); latest.set(m.id, m.text); }
-    flushPending();
-    return "end_turn";
-  }
-  if (resent || signal.aborted) {
-    log("timeout esperando respuesta");
-    throw new Error(`timeout esperando respuesta del asistente (${Math.round(responseTimeoutMs / 1000)} s, reenviado una vez)`);
-  }
-  resent = true;
-  log("timeout esperando respuesta; reenvío el mensaje una vez");
-  const mineBeforeResend = await countMine(page, text);
-  await typeAndSend();
-  const resendDeadline = Date.now() + 10_000;
-  while ((await countMine(page, text)) <= mineBeforeResend) {
-    if (Date.now() > resendDeadline) throw new Error("timeout esperando respuesta y el reenvío no apareció en el chat.");
-    await page.waitForTimeout(Math.min(150, pollIntervalMs));
-  }
-  sawBusy = false; wasStreaming = false; busyEndedAt = 0;
-  deadline = Date.now() + responseTimeoutMs;
+
+    if (signal.aborted) continue;
+    if (Date.now() < deadline) continue;
+    const timeoutError = `timeout esperando respuesta del asistente (${Math.round(responseTimeoutMs / 1000)} s${resent ? ", reenviado una vez" : ""})`;
+    const activityAtDeadline = await sendOpts?.toolActivity?.(true);
+    if (signal.aborted) continue;
+    if (streaming || (activityAtDeadline && isMcpBusy(activityAtDeadline, Date.now()))) throw new Error(timeoutError);
+    if (latest.size > 0) {
+      log("timeout esperando respuesta (devuelvo lo recibido)");
+      emit(true);
+      return "end_turn";
+    }
+    if (retryChecked) throw new Error(timeoutError);
+    retryChecked = true;
+
+    const mineBeforeResend = await countMine(page, text);
+    const sent = await typeAndSend(mineBeforeResend, async () => {
+      const activity = await sendOpts?.toolActivity?.(true);
+      return !(activity && isMcpBusy(activity, Date.now())) &&
+        !(await isStreaming()) && !(await newReplies()).length;
+    });
+    if (signal.aborted) return "cancelled";
+    if (sent) {
+      resent = true;
+      log("timeout esperando respuesta; reenvié el mensaje una vez");
+      if (!(await waitForSent(mineBeforeResend, "timeout esperando respuesta y el reenvío no apareció en el chat."))) return "cancelled";
+      sawBusy = false;
+      wasStreaming = false;
+      busyEndedAt = 0;
+    }
+    // A reply may have appeared while preparing the resend. Collect it under the original anchor.
+    deadline = Date.now() + responseTimeoutMs;
   }
 }
 

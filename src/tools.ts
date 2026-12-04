@@ -112,39 +112,47 @@ const BROKEN_CALL = /"name"\s*:\s*"(list_dir|read_file|search|write_file|edit_fi
 const BROKEN_HINT = `parecía una llamada a herramienta pero no se pudo leer (la web pudo renderizar su contenido). Repítela dentro de un bloque \`\`\`tool con JSON válido. Para archivos largos o con Markdown (tablas, imágenes, \`\`\`), escríbelos en varias partes: write_file con la primera y edit_file para añadir el resto.`;
 
 export function parseToolCalls(text: string): { calls: ToolCall[]; errors: string[] } {
-  const r = parseToolCallsRaw(text);
-  if (!r.calls.length && !r.errors.length && BROKEN_CALL.test(text)) r.errors.push(BROKEN_HINT);
-  return r;
-}
-
-function parseToolCallsRaw(text: string): { calls: ToolCall[]; errors: string[] } {
   const calls: ToolCall[] = [];
   const errors: string[] = [];
-  if (!/^```tool/m.test(text)) {
-    for (const body of unfencedBlocks(text)) {
-      if (calls.length >= MAX_CALLS_PER_STEP) { errors.push(`máximo ${MAX_CALLS_PER_STEP} llamadas por mensaje; el resto se ignoró`); break; }
-      try {
-        const v = JSON.parse(body);
-        for (const c of Array.isArray(v) ? v : [v])
-          if (c && typeof c.name === "string") calls.push(c); else errors.push(`bloque sin "name": ${body.slice(0, 200)}`);
-      } catch (e: any) { errors.push(`JSON inválido (${e.message}): ${body.slice(0, 200)}`); }
+  const framed: string[] = [];
+  const plain: string[] = [];
+  const lines = text.split(/\r?\n/);
+  let fence: { marker: string; tool: boolean; start: number } | undefined;
+  for (const [i, line] of lines.entries()) {
+    const match = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fence) {
+      if (match && match[1][0] === fence.marker[0] &&
+          match[1].length >= fence.marker.length && !match[2].trim()) {
+        if (fence.tool) framed.push(lines.slice(fence.start, i).join("\n"));
+        fence = undefined;
+      }
+    } else if (match && (match[1][0] === "~" || !match[2].includes("`"))) {
+      fence = { marker: match[1], tool: match[1][0] === "`" && match[2].trimEnd() === "tool", start: i + 1 };
+      plain.push("");
+    } else {
+      plain.push(line);
     }
-    return { calls, errors };
   }
-  // Only fences that open and close at line start with the exact "tool" tag.
-  const re = /^```tool[ \t]*\n([\s\S]*?)\n```[ \t]*$/gm;
-  let m;
-  while ((m = re.exec(text))) {
-    if (calls.length >= MAX_CALLS_PER_STEP) { errors.push(`máximo ${MAX_CALLS_PER_STEP} llamadas por mensaje; el resto se ignoró`); break; }
-    const body = m[1].trim();
+  if (fence?.tool) errors.push("bloque tool sin cierre");
+  const prose = plain.join("\n");
+  const bodies = framed.length || errors.length ? framed : unfencedBlocks(prose);
+  for (const raw of bodies) {
+    const body = raw.trim();
     try {
-      const v = JSON.parse(body);
-      for (const c of Array.isArray(v) ? v : [v])
-        if (c && typeof c.name === "string") calls.push(c); else errors.push(`bloque sin "name": ${body.slice(0, 200)}`);
+      const value = JSON.parse(body);
+      for (const call of Array.isArray(value) ? value : [value]) {
+        if (calls.length >= MAX_CALLS_PER_STEP) {
+          errors.push(`máximo ${MAX_CALLS_PER_STEP} llamadas por mensaje; el resto se ignoró`);
+          return { calls, errors };
+        }
+        if (call && typeof call.name === "string") calls.push(call);
+        else errors.push(`bloque sin "name": ${body.slice(0, 200)}`);
+      }
     } catch (e: any) {
       errors.push(`JSON inválido (${e.message}): ${body.slice(0, 200)}`);
     }
   }
+  if (!calls.length && !errors.length && BROKEN_CALL.test(prose)) errors.push(BROKEN_HINT);
   return { calls, errors };
 }
 

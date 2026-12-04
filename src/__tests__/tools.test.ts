@@ -115,3 +115,24 @@ test("toolInstructions documents chunked writes and JSON escaping for long or Ma
   assert.match(prompt, /JSON-escapado/);
   assert.match(prompt, /```tool/);
 });
+
+test("ignores tool examples within longer backtick and tilde fences", () => {
+  const example = '```tool\n{"name":"read_file","path":"example"}\n```';
+  for (const fence of ["````", "~~~"]) {
+    assert.deepEqual(parseToolCalls(`${fence}markdown\n${example}\n${fence}`), { calls: [], errors: [] });
+  }
+  assert.deepEqual(parseToolCalls('```toolish\n{}\n```\ntool\n{"name":"read_file"}').calls, [{ name: "read_file" }]);
+});
+
+test("supports longer tool fences and enforces the limit inside JSON arrays", () => {
+  const calls = Array.from({ length: 10 }, (_, i) => ({ name: "read_file", path: String(i) }));
+  for (const input of [
+    `  \`\`\`\`tool\r\n${JSON.stringify(calls)}\r\n  \`\`\`\`\r\n`,
+    `tool\n${JSON.stringify(calls)}`,
+  ]) {
+    const parsed = parseToolCalls(input);
+    assert.deepEqual(parsed.calls, calls.slice(0, 8));
+    assert.match(parsed.errors[0], /máximo 8/);
+  }
+  assert.deepEqual(parseToolCalls('```tool\n{"name":"read_file"}'), { calls: [], errors: ["bloque tool sin cierre"] });
+});

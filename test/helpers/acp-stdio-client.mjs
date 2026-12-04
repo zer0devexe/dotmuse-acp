@@ -113,13 +113,22 @@ export function spawnAcpAgent(options = {}) {
     );
   }
 
+  const fakeDefaults = options.fake === false
+    ? {}
+    : {
+        DOTS_ACP_FAKE: "1",
+        DOTS_DATA_DIR: join(tmpdir(), "dots-acp-test-data"),
+        DOTS_LOG_FILE: "0",
+      };
+
   const env = {
     ...process.env,
-    DOTS_ACP_FAKE: "1",
-    DOTS_DATA_DIR: join(tmpdir(), "dots-acp-test-data"),
-    DOTS_LOG_FILE: "0",
+    ...fakeDefaults,
     ...(options.env ?? {}),
   };
+  for (const [key, value] of Object.entries(env)) {
+    if (value === undefined) delete env[key];
+  }
 
   const child = spawn(process.execPath, [options.binPath ?? BIN_PATH], {
     cwd: options.cwd ?? REPO_ROOT,
@@ -188,6 +197,7 @@ export function spawnAcpAgent(options = {}) {
     if (!hasId && hasMethod) {
       notifications.push(msg);
     }
+    options.onMessage?.(msg);
     for (const waiter of messageWaiters) {
       if (waiter.predicate(msg)) {
         messageWaiters.delete(waiter);
@@ -218,7 +228,9 @@ export function spawnAcpAgent(options = {}) {
   });
 
   child.stderr.on("data", (chunk) => {
-    stderrText += chunk.toString("utf8");
+    const text = chunk.toString("utf8");
+    stderrText += text;
+    options.onStderr?.(text);
   });
 
   child.on("exit", (code, signal) => {
