@@ -112,7 +112,7 @@ function observeRegistrations(t, daemon) {
   const register = daemon.tools.register.bind(daemon.tools);
   t.mock.method(daemon.tools, "register", (sessionId, cwd) => {
     const result = register(sessionId, cwd);
-    if (result) tokens.set(sessionId, result.toolToken);
+    if ("toolToken" in result) tokens.set(sessionId, result.toolToken);
     return result;
   });
   return async (sessionId, previous) => {

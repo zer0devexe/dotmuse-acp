@@ -8,7 +8,8 @@ const MAX_ARGUMENT_BYTES = 64 * 1024;
 const MAX_SESSION_ID_LENGTH = 256;
 const MAX_QUEUED_EVENTS = 48;
 export const TOOL_POLL_MS = 15_000;
-const LEASE_MS = 2 * TOOL_POLL_MS + 5_000;
+const POLL_GRACE_MS = 5_000;
+const LEASE_MS = 2 * TOOL_POLL_MS + POLL_GRACE_MS;
 
 type Field = { type: "string" } | { type: "integer"; minimum: number } | { type: "array"; items: { type: "string" } };
 const string: Field = { type: "string" };
@@ -71,6 +72,7 @@ type ToolSession = ToolCredentials & {
   permissions: Map<string, (allowed: boolean) => boolean>;
   events: ToolEvent[];
   cursor: number;
+  pollFreshUntil: number;
   wake?: () => void;
   lease?: NodeJS.Timeout;
 };
@@ -80,18 +82,25 @@ export class ToolSessions {
 
   constructor(private permissionTimeoutMs: number) {}
 
-  register(sessionId: unknown, cwd: unknown): ToolCredentials | undefined {
-    if (!validSessionId(sessionId) || typeof cwd !== "string" || !path.isAbsolute(cwd)) return;
-    if (this.sessions.has(sessionId)) return;
+  register(sessionId: unknown, cwd: unknown): ToolCredentials | { error: string } {
+    if (!validSessionId(sessionId) || typeof cwd !== "string" || !path.isAbsolute(cwd)) {
+      return { error: "Se requieren un sessionId válido y un cwd absoluto." };
+    }
+    const previous = this.sessions.get(sessionId);
+    if (previous && Date.now() < previous.pollFreshUntil) {
+      return { error: "Sesión en uso: otro agente ACP mantiene activo el registro." };
+    }
     let realCwd: string;
     try {
       realCwd = fs.realpathSync(cwd);
-      if (!fs.statSync(realCwd).isDirectory()) return;
-    } catch { return; }
+      if (!fs.statSync(realCwd).isDirectory()) return { error: "El cwd no es un directorio." };
+    } catch { return { error: "No se puede acceder al cwd de la sesión." }; }
     const registrationId = randomUUID();
     const toolToken = randomBytes(24).toString("base64url");
     const session: ToolSession = { registrationId, toolToken, cwd: realCwd, abort: new AbortController(),
-      active: new Set(), lastCallAt: null, permissions: new Map(), events: [], cursor: 0 };
+      active: new Set(), lastCallAt: null, permissions: new Map(), events: [], cursor: 0,
+      pollFreshUntil: Date.now() + POLL_GRACE_MS };
+    if (previous) this.remove(sessionId, previous);
     this.sessions.set(sessionId, session);
     this.renew(sessionId, session);
     return { registrationId, toolToken };
@@ -103,6 +112,7 @@ export class ToolSessions {
   }
 
   private remove(sessionId: string, session: ToolSession) {
+    if (this.sessions.get(sessionId) !== session) return;
     this.sessions.delete(sessionId);
     clearTimeout(session.lease);
     session.abort.abort();
@@ -120,8 +130,9 @@ export class ToolSessions {
   }
 
   private findByToolToken(toolToken: string): ToolSession | undefined {
+    const now = Date.now();
     for (const session of this.sessions.values()) {
-      if (safeEqual(toolToken, session.toolToken)) return session;
+      if (now < session.pollFreshUntil && safeEqual(toolToken, session.toolToken)) return session;
     }
   }
 
@@ -148,16 +159,15 @@ export class ToolSessions {
 
   activity(registration: ToolRegistration): ToolActivity | undefined {
     const session = this.get(registration);
-    if (!session) return;
-    this.renew(registration.sessionId, session);
-    return this.snapshotActivity(session);
+    return session && this.snapshotActivity(session);
   }
 
   async poll(registration: ToolRegistration, cursor: number, signal: AbortSignal): Promise<ToolEvents | undefined> {
     const session = this.get(registration);
-    if (!session || session.wake || !this.acknowledge(session, cursor)) return;
+    if (!session || session.wake || signal.aborted || !this.acknowledge(session, cursor)) return;
     this.renew(registration.sessionId, session);
-    if (!session.events.length && !signal.aborted) {
+    if (!session.events.length) {
+      session.pollFreshUntil = Date.now() + TOOL_POLL_MS + POLL_GRACE_MS;
       await new Promise<void>((resolve) => {
         const timer = setTimeout(wake, TOOL_POLL_MS);
         function wake() {
@@ -170,6 +180,8 @@ export class ToolSessions {
       });
       session.wake = undefined;
     }
+    // A disconnected poll may belong to a dead ACP process. A successful poll gets time to reconnect.
+    session.pollFreshUntil = signal.aborted ? 0 : Date.now() + POLL_GRACE_MS;
     return this.events(session);
   }
 
