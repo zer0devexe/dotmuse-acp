@@ -2,10 +2,11 @@ import path from "node:path";
 import fs from "node:fs";
 import { Readable, Writable, PassThrough } from "node:stream";
 import { randomUUID } from "node:crypto";
-import { agent, ndJsonStream, PROTOCOL_VERSION, RequestError } from "@agentclientprotocol/sdk";
+import { agent, ndJsonStream, PROTOCOL_VERSION, RequestError, type AgentContext, type SessionUpdate } from "@agentclientprotocol/sdk";
 import { toDotText, AVAILABLE_COMMANDS } from "./prompt.js";
 import { backend, closeContext, DOTS_NAME, RESPONSE_TIMEOUT_MS } from "./browser.js";
-import { promptViaDaemon } from "./mcp/client.js";
+import { promptViaDaemon, registerToolSession, type ToolSessionClient } from "./mcp/client.js";
+import { PROJECT_TOOLS, type ToolEvent } from "./mcp/tool-sessions.js";
 import { TOOLS_ENABLED, MAX_TOOL_STEPS, toolInstructions, parseToolCalls, runTool, formatResults, needsPermission, toolKind, toolTitle, type ToolCall } from "./tools.js";
 import { KeyedLock } from "./sessions.js";
 
@@ -40,6 +41,7 @@ const modelConfig = (current: string) => [{
   currentValue: current, options: ASSISTANTS.map((a) => ({ value: a.id, name: a.name })),
 }];
 const MCP = process.env.DOTS_TRANSPORT === "mcp-events";
+const MCP_TOOLS = process.env.DOTS_MCP_TOOLS;
 /** Test mode (see test/README.md): no browser, echo the prompt back. */
 const FAKE = process.env.DOTS_ACP_FAKE === "1";
 async function fakeTurn(text: string, onChunk: (t: string) => void, signal: AbortSignal): Promise<"end_turn" | "cancelled"> {
@@ -128,10 +130,10 @@ export function sessionSwitchNotice(sessionId: string, cwd: string): string {
   return `[dots-acp] Cambio de sesión (${sessionId.slice(0, 8)}): ahora trabajas en el proyecto ${cwd}. Ignora los mensajes y resultados de herramientas de otras sesiones anteriores.`;
 }
 
-/** Asks the client to approve a tool call; "allow always" is remembered per tool kind for the session. */
-async function approve(client: any, sessionId: string, s: Session, call: ToolCall, toolCallId: string, signal: AbortSignal): Promise<boolean> {
-  if (!needsPermission(call) || s.alwaysAllow.has(call.name)) return true;
-  if (signal.aborted) return false;
+/** Ask the client to approve a tool call, honoring approvals already granted in this session. */
+async function approve(client: any, sessionId: string, s: Session, call: ToolCall, toolCallId: string, signal: AbortSignal): Promise<"allow" | "always" | "reject"> {
+  if (signal.aborted) return "reject";
+  if (!needsPermission(call) || s.alwaysAllow.has(call.name)) return "allow";
   let onAbort: (() => void) | undefined;
   try {
     const req = client.request("session/request_permission", {
@@ -142,7 +144,7 @@ async function approve(client: any, sessionId: string, s: Session, call: ToolCal
         { optionId: "always", name: `Permitir siempre ${call.name} en este chat`, kind: "allow_always" },
         { optionId: "reject", name: "Rechazar", kind: "reject_once" },
       ],
-    });
+    }, { cancellationSignal: signal, stopWaitingOnCancel: true });
     const r: any = await Promise.race([
       req,
       new Promise((resolve) => {
@@ -150,16 +152,90 @@ async function approve(client: any, sessionId: string, s: Session, call: ToolCal
         signal.addEventListener("abort", onAbort, { once: true });
       }),
     ]);
-    if (signal.aborted) return false;
+    if (signal.aborted) return "reject";
     const id = r?.outcome?.outcome === "selected" ? r.outcome.optionId : "reject";
-    if (id === "always") s.alwaysAllow.add(call.name);
-    return id === "allow" || id === "always";
+    return id === "allow" || id === "always" ? id : "reject";
   } catch (e: any) {
-    log("permiso falló:", e?.message ?? e);
-    return false;
+    if (!signal.aborted) log("permiso falló:", e?.message ?? e);
+    return "reject";
   } finally {
     if (onAbort) signal.removeEventListener("abort", onAbort);
   }
+}
+
+/** Relay tool updates and permission decisions while the Dot uses its native MCP connector. */
+function startToolBridge(client: AgentContext, sessionId: string, s: Session, ipc: ToolSessionClient, signal: AbortSignal) {
+  const stop = new AbortController();
+  const active = new Map<string, AbortController>();
+  const update = (u: SessionUpdate) => {
+    void client.notify("session/update", { sessionId, update: u }).catch((e) => {
+      if (!signal.aborted) log("actualización MCP falló:", e?.message ?? e);
+    });
+  };
+
+  async function decide(call: ToolCall, toolCallId: string, deadline: number, done: AbortSignal) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0 || stop.signal.aborted) return;
+    const permissionSignal = AbortSignal.any([done, stop.signal, AbortSignal.timeout(remaining)]);
+    try {
+      const decision = await approve(client, sessionId, s, call, toolCallId, permissionSignal);
+      if (permissionSignal.aborted) return;
+      const accepted = await ipc.decide(toolCallId, decision !== "reject", stop.signal);
+      if (accepted && decision === "always") s.alwaysAllow.add(call.name);
+    } catch (e: any) {
+      if (!permissionSignal.aborted) log("decisión MCP falló:", e?.message ?? e);
+    }
+  }
+
+  function relay(events: ToolEvent[]) {
+    for (const event of events) {
+      const { toolCallId } = event;
+      switch (event.type) {
+        case "started": {
+          const { call, permissionDeadline } = event;
+          const done = new AbortController();
+          active.set(toolCallId, done);
+          update({ sessionUpdate: "tool_call", toolCallId, title: toolTitle(call), kind: toolKind(call), status: "pending", rawInput: call });
+          if (permissionDeadline !== undefined) void decide(call, toolCallId, permissionDeadline, done.signal);
+          break;
+        }
+        case "running":
+          update({ sessionUpdate: "tool_call_update", toolCallId, status: "in_progress" });
+          break;
+        case "finished":
+          active.get(toolCallId)?.abort();
+          active.delete(toolCallId);
+          update({ sessionUpdate: "tool_call_update", toolCallId, status: event.failed ? "failed" : "completed",
+            content: [{ type: "content", content: { type: "text", text: event.output } }] });
+          break;
+      }
+    }
+  }
+
+  const polling = (async () => {
+    while (!stop.signal.aborted) relay(await ipc.poll(stop.signal));
+  })().catch((e) => {
+    if (!stop.signal.aborted) {
+      log("seguimiento MCP falló:", e?.message ?? e);
+      void close();
+    }
+  });
+
+  let closing: Promise<void> | undefined;
+  function close() {
+    return closing ??= (async () => {
+      signal.removeEventListener("abort", close);
+      stop.abort();
+      await polling;
+      try { relay(await ipc.unregister()); }
+      catch (e: any) { log("baja MCP falló:", e?.message ?? e); }
+      for (const toolCallId of active.keys()) update({ sessionUpdate: "tool_call_update", toolCallId, status: "failed" });
+      active.clear();
+    })();
+  }
+  signal.addEventListener("abort", close, { once: true });
+  if (signal.aborted) void close();
+  return { close };
 }
 
 /** Sends the prompt, runs any ```tool``` blocks in the reply and feeds results back until the assistant stops. */
@@ -198,13 +274,14 @@ export async function agentLoop(
       if (signal.aborted) return "cancelled";
       const toolCallId = randomUUID();
       update({ sessionUpdate: "tool_call", toolCallId, title: toolTitle(call), kind: toolKind(call), status: "pending", rawInput: call });
-      const ok = await approve(client, sessionId, s, call, toolCallId, signal);
+      const decision = await approve(client, sessionId, s, call, toolCallId, signal);
       if (signal.aborted) { update({ sessionUpdate: "tool_call_update", toolCallId, status: "failed" }); return "cancelled"; }
-      if (!ok) {
+      if (decision === "reject") {
         update({ sessionUpdate: "tool_call_update", toolCallId, status: "failed" });
         results.push({ call, output: "rechazado por el usuario" });
         continue;
       }
+      if (decision === "always") s.alwaysAllow.add(call.name);
       update({ sessionUpdate: "tool_call_update", toolCallId, status: "in_progress" });
       const output = await runTool(call, s.cwd, signal);
       log(`herramienta ${call.name}: ${output.length} caracteres`);
@@ -217,7 +294,9 @@ export async function agentLoop(
   }
 }
 
-export async function runAgent() {
+export async function runAgent(shutdown = new AbortController().signal) {
+  const registering = new Set<Promise<ToolSessionClient | undefined>>();
+  const toolBridges = new Set<ReturnType<typeof startToolBridge>>();
   const app = agent({ name: "dots-acp" })
     .onRequest("initialize", () => {
       // Prewarm the browser safely so the first prompt doesn't pay for launch latency.
@@ -234,8 +313,9 @@ export async function runAgent() {
     // Restores the session metadata; per-session web chats reopen their saved URL on the next prompt.
     .onRequest("session/load", async ({ params, client }: any) => { openSession(client, params.sessionId, params.cwd); const cur = sessions.get(params.sessionId)!.assistant; return { configOptions: modelConfig(cur), models: modelState(cur) }; })
     .onRequest("session/resume", async ({ params, client }: any) => { openSession(client, params.sessionId, params.cwd); const cur = sessions.get(params.sessionId)!.assistant; return { configOptions: modelConfig(cur), models: modelState(cur) }; })
-    .onRequest("session/prompt", async ({ params, client }) => {
-      const s = sessions.get(params.sessionId);
+    .onRequest("session/prompt", async ({ params, client, signal: requestSignal }) => {
+      const { sessionId } = params;
+      const s = sessions.get(sessionId);
       if (!s) throw RequestError.invalidParams?.(undefined, "unknown session") ?? new Error("unknown session");
       const rawText = params.prompt
         .map((b: any) => (b.type === "text" ? b.text : b.type === "resource_link" ? b.uri : ""))
@@ -248,30 +328,57 @@ export async function runAgent() {
       } catch {}
       log(`prompt: ${rawText.length} caracteres recibidos -> ${text.length} enviados${DEBUG ? `: ${preview(text)}` : ""}`);
       const run = s.busy.then(async () => { try {
+        if (requestSignal.aborted || shutdown.aborted) return { stopReason: "cancelled" as const };
         s.abort = new AbortController();
         const assistantId = s.assistant;
+        const assistantBackend = assistant(assistantId).backend;
         const onChunk = (chunk: string) => {
           void client.notify("session/update", {
-            sessionId: params.sessionId,
+            sessionId,
             update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: chunk } },
           });
         };
-        const signal = s.abort.signal;
+        const signal = AbortSignal.any([s.abort.signal, requestSignal, shutdown]);
+        const browserTurn = async (turn: Turn, opts?: AgentLoopOptions) => {
+          if (TOOLS_ENABLED && assistantBackend === "chatgpt" && MCP_TOOLS !== "0" && (!FAKE || MCP_TOOLS === "1")) {
+            const pending = registerToolSession(sessionId, path.resolve(s.cwd), MCP_TOOLS === "1");
+            registering.add(pending);
+            let ipc: ToolSessionClient | undefined;
+            try { ipc = await pending; }
+            finally { registering.delete(pending); }
+            if (ipc) {
+              const bridge = startToolBridge(client, sessionId, s, ipc, signal);
+              toolBridges.add(bridge);
+              try {
+                if (signal.aborted) return "cancelled";
+                const names = PROJECT_TOOLS.map((tool) => tool.name).join(", ");
+                const notice = opts?.contextSwitched ? `${sessionSwitchNotice(sessionId, s.cwd)}\n\n` : "";
+                s.primed.delete(assistantId);
+                const reason = await turn(`${notice}[dots-acp] Usa las herramientas MCP de dots-acp (${names}) con sessionId=${sessionId}.\n\n${text}`, onChunk);
+                if (reason === "end_turn") opts?.onFirstStepSent?.();
+                return reason;
+              } finally {
+                await bridge.close();
+                toolBridges.delete(bridge);
+              }
+            }
+          }
+          return !TOOLS_ENABLED || FAKE ? turn(text, onChunk) : agentLoop(client, sessionId, s, assistantId, text, turn, onChunk, signal, opts);
+        };
         let reason: "end_turn" | "cancelled";
         if (MCP) {
-          reason = await mcpTurn(params.sessionId, text, onChunk, signal);
+          reason = await mcpTurn(sessionId, text, onChunk, signal);
         } else if (FAKE) {
-          reason = (await fakeLock.withLock(assistantId, signal, () => fakeTurn(text, onChunk, signal))) ?? "cancelled";
+          reason = (await fakeLock.withLock(assistantId, signal, () => browserTurn((t, cb) => fakeTurn(t, cb, signal)))) ?? "cancelled";
         } else {
-          const b = backend(assistant(assistantId).backend);
-          reason = await b.runTurn(params.sessionId, signal, async (conv) => {
+          const b = backend(assistantBackend);
+          reason = await b.runTurn(sessionId, signal, async (conv) => {
             const turn: Turn = (t, cb) => conv.send(t, cb, signal);
-            if (!TOOLS_ENABLED) return turn(text, onChunk);
-            const contextSwitched = !conv.isolated && b.didSessionSwitch(params.sessionId, s.cwd);
-            return agentLoop(client, params.sessionId, s, assistantId, text, turn, onChunk, signal, {
+            const contextSwitched = !conv.isolated && b.didSessionSwitch(sessionId, s.cwd);
+            return browserTurn(turn, {
               contextSwitched,
               onFirstStepSent: () => {
-                if (!conv.isolated) b.recordSharedSession(params.sessionId, s.cwd);
+                if (!conv.isolated) b.recordSharedSession(sessionId, s.cwd);
               },
             });
           });
@@ -317,7 +424,13 @@ export async function runAgent() {
     Readable.toWeb(tapStdin()) as unknown as ReadableStream<Uint8Array>,
   );
   const conn = app.connect(stream);
+  const stop = () => conn.close();
+  shutdown.addEventListener("abort", stop, { once: true });
+  if (shutdown.aborted) stop();
   log("ACP listo (stdio)");
   await conn.closed;
+  shutdown.removeEventListener("abort", stop);
+  await Promise.allSettled(registering);
+  await Promise.all([...toolBridges].map((bridge) => bridge.close()));
   await closeContext();
 }

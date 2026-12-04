@@ -13,12 +13,13 @@ function stop(signal: NodeJS.Signals) {
   if (shutdown.signal.aborted) return;
   process.exitCode = signal === "SIGINT" ? 130 : signal === "SIGTERM" ? 143 : 149;
   shutdown.abort();
-  if (cmd !== "serve") void closeContext().finally(() => process.exit());
+  if (cmd === "login") void closeContext().finally(() => process.exit());
 }
 
 for (const signal of signals) process.on(signal, stop);
 try {
-  await (cmd === "login" ? runLogin() : cmd === "serve" ? runServe(shutdown.signal) : runAgent());
+  await (cmd === "login" ? runLogin() : cmd === "serve" ? runServe(shutdown.signal) : runAgent(shutdown.signal));
+  if (shutdown.signal.aborted && cmd !== "serve") process.exit();
 } catch (e: any) {
   log("error fatal:", e?.stack ?? e);
   await closeContext();

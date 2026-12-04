@@ -137,7 +137,7 @@ export function spawnAcpAgent(options = {}) {
   const messages = [];
   const notifications = [];
   const pendingRequests = new Map();
-  const notificationWaiters = new Set();
+  const messageWaiters = new Set();
 
   let exitInfo = null;
   let exitResolve;
@@ -187,12 +187,12 @@ export function spawnAcpAgent(options = {}) {
 
     if (!hasId && hasMethod) {
       notifications.push(msg);
-      for (const waiter of notificationWaiters) {
-        if (waiter.predicate(msg)) {
-          notificationWaiters.delete(waiter);
-          clearTimeout(waiter.timer);
-          waiter.resolve(msg);
-        }
+    }
+    for (const waiter of messageWaiters) {
+      if (waiter.predicate(msg)) {
+        messageWaiters.delete(waiter);
+        clearTimeout(waiter.timer);
+        waiter.resolve(msg);
       }
     }
   }
@@ -235,15 +235,15 @@ export function spawnAcpAgent(options = {}) {
     }
     pendingRequests.clear();
 
-    for (const waiter of notificationWaiters) {
+    for (const waiter of messageWaiters) {
       clearTimeout(waiter.timer);
       waiter.reject(
         new Error(
-          `Agent exited (code=${code}, signal=${signal}) while awaiting notification.${formatDiagnostics()}`,
+          `Agent exited (code=${code}, signal=${signal}) while awaiting a message.${formatDiagnostics()}`,
         ),
       );
     }
-    notificationWaiters.clear();
+    messageWaiters.clear();
   });
 
   function writeJsonRpc(payload) {
@@ -291,13 +291,10 @@ export function spawnAcpAgent(options = {}) {
     writeJsonRpc({ jsonrpc: "2.0", method, params });
   }
 
-  /**
-   * Waits for the next notification matching `predicate` (after `fromIndex` in notifications).
-   */
-  function waitForNotification(predicate, { timeoutMs = 2000, fromIndex = notifications.length } = {}) {
-    for (let i = fromIndex; i < notifications.length; i++) {
-      if (predicate(notifications[i])) {
-        return Promise.resolve(notifications[i]);
+  function waitForMessage(source, predicate, timeoutMs, fromIndex) {
+    for (let i = fromIndex; i < source.length; i++) {
+      if (predicate(source[i])) {
+        return Promise.resolve(source[i]);
       }
     }
 
@@ -307,16 +304,28 @@ export function spawnAcpAgent(options = {}) {
         resolve,
         reject,
         timer: setTimeout(() => {
-          notificationWaiters.delete(waiter);
+          messageWaiters.delete(waiter);
           reject(
             new Error(
-              `Timed out after ${timeoutMs}ms waiting for matching notification.${formatDiagnostics()}`,
+              `Timed out after ${timeoutMs}ms waiting for a matching message.${formatDiagnostics()}`,
             ),
           );
         }, timeoutMs),
       };
-      notificationWaiters.add(waiter);
+      messageWaiters.add(waiter);
     });
+  }
+
+  function waitForNotification(predicate, { timeoutMs = 2000, fromIndex = notifications.length } = {}) {
+    return waitForMessage(notifications, (msg) => !Object.hasOwn(msg, "id") && predicate(msg), timeoutMs, fromIndex);
+  }
+
+  function waitForRequest(method, { timeoutMs = 2000, fromIndex = messages.length } = {}) {
+    return waitForMessage(messages, (msg) => Object.hasOwn(msg, "id") && msg.method === method, timeoutMs, fromIndex);
+  }
+
+  function respond(id, result) {
+    writeJsonRpc({ jsonrpc: "2.0", id, result });
   }
 
   function assertStdoutPure() {
@@ -368,7 +377,9 @@ export function spawnAcpAgent(options = {}) {
     request,
     call,
     notify,
+    respond,
     waitForNotification,
+    waitForRequest,
     assertStdoutPure,
     close,
     messages,
