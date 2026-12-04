@@ -44,9 +44,47 @@ Cuando termines, responde sin ningún bloque tool. No inventes resultados: esper
 }
 
 /** Extracts ```tool {json}``` blocks from an assistant reply. */
+/** Returns the balanced JSON object/array starting at text[i], or null. */
+function balancedJson(text: string, i: number): string | null {
+  const open = text[i], close = open === "{" ? "}" : open === "[" ? "]" : "";
+  if (!close) return null;
+  let depth = 0, inStr = false, esc = false;
+  for (let j = i; j < text.length; j++) {
+    const ch = text[j];
+    if (inStr) { if (esc) esc = false; else if (ch === "\\") esc = true; else if (ch === '"') inStr = false; continue; }
+    if (ch === '"') inStr = true;
+    else if (ch === "{" || ch === "[") depth++;
+    else if (ch === "}" || ch === "]") { if (--depth === 0) return text.slice(i, j + 1); }
+  }
+  return null;
+}
+
+/** Web chats may render the fence as a code block, so the page text loses the ```: "tool\n{...}". */
+function unfencedBlocks(text: string): string[] {
+  const out: string[] = [];
+  const re = /^tool[ \t]*\n[ \t]*(?=[{\[])/gm;
+  let m;
+  while ((m = re.exec(text))) {
+    const body = balancedJson(text, m.index + m[0].length);
+    if (body) { out.push(body); re.lastIndex = m.index + m[0].length + body.length; }
+  }
+  return out;
+}
+
 export function parseToolCalls(text: string): { calls: ToolCall[]; errors: string[] } {
   const calls: ToolCall[] = [];
   const errors: string[] = [];
+  if (!/^```tool/m.test(text)) {
+    for (const body of unfencedBlocks(text)) {
+      if (calls.length >= MAX_CALLS_PER_STEP) { errors.push(`máximo ${MAX_CALLS_PER_STEP} llamadas por mensaje; el resto se ignoró`); break; }
+      try {
+        const v = JSON.parse(body);
+        for (const c of Array.isArray(v) ? v : [v])
+          if (c && typeof c.name === "string") calls.push(c); else errors.push(`bloque sin "name": ${body.slice(0, 200)}`);
+      } catch (e: any) { errors.push(`JSON inválido (${e.message}): ${body.slice(0, 200)}`); }
+    }
+    return { calls, errors };
+  }
   // Only fences that open and close at line start with the exact "tool" tag.
   const re = /^```tool[ \t]*\n([\s\S]*?)\n```[ \t]*$/gm;
   let m;

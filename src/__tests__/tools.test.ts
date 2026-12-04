@@ -45,3 +45,9 @@ test("review fixes: exact tag, gh allowlist, secrets, symlinks", async () => {
   assert.match(await runTool({ name: "write_file", path: "link", content: "x" }, dir, new AbortController().signal), /enlace simbólico/);
   fs.rmSync(dir, { recursive: true });
 });
+
+test("parses blocks whose fences the web page stripped", () => {
+  const { calls } = parseToolCalls('tool\n{"name": "list_dir", "path": "."}\n\ntool\n{"name": "gh", "args": ["auth", "status"]}');
+  assert.deepEqual(calls.map((c) => c.name), ["list_dir", "gh"]);
+  assert.equal(parseToolCalls("uso la tool\nde lectura").calls.length, 0);
+});
