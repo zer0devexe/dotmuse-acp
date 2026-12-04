@@ -635,6 +635,8 @@ async function sendAndStreamNow(
   let busyEndedAt = 0;
   let lastMessageText = "";
   let sawMcpTool = false;
+  let lastToolRefreshAt = 0;
+  const toolRefreshIntervalMs = Math.min(2_000, Math.max(50, mcpToolQuietMs));
   const emitted = new Map<string, string>(); // message id -> text already sent
   let stableSince = 0;
   while (Date.now() < deadline) {
@@ -673,7 +675,11 @@ async function sendAndStreamNow(
 
     let mcpBusy = false;
     if (sendOpts?.toolActivity) {
-      const activity = await sendOpts.toolActivity(false);
+      let activity = await sendOpts.toolActivity(false);
+      if (activity.activeCalls > 0 && now - lastToolRefreshAt >= toolRefreshIntervalMs) {
+        lastToolRefreshAt = now;
+        activity = await sendOpts.toolActivity(true);
+      }
       if (activity.activeCalls > 0 || activity.lastCallAt !== null) sawMcpTool = true;
       mcpBusy = isMcpBusy(activity, now);
     }
@@ -685,6 +691,7 @@ async function sendAndStreamNow(
       const quietSince = Math.max(stableSince, busyEndedAt);
       if (now - quietSince >= requiredWaitMs) {
         if (sendOpts?.toolActivity) {
+          lastToolRefreshAt = Date.now();
           const confirmed = await sendOpts.toolActivity(true);
           if (confirmed.activeCalls > 0 || confirmed.lastCallAt !== null) sawMcpTool = true;
           if (isMcpBusy(confirmed, Date.now())) continue;
