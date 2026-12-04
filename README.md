@@ -178,7 +178,7 @@ Este modo usa el navegador para enviar el prompt a tu Dot de ChatGPT y el conect
 3. Añade el conector MCP en ChatGPT con `https://<tu-host>/mcp/<token>` y habilítalo para Friday.
 4. Define `DOTS_MCP_TOOLS=1` en el entorno del agente ACP en T3 Code, deja el transporte en modo navegador (valor por defecto) y selecciona Friday. El agente y el daemon deben compartir el token IPC, ya sea mediante la misma carpeta de configuración o `DOTS_IPC_TOKEN`.
 
-En cada turno, el agente envía a Friday el `sessionId` que debe usar con `list_dir`, `read_file`, `search`, `write_file`, `edit_file`, `run` y `gh`. El registro habilita el acceso a la carpeta activa durante ese turno. Los permisos pendientes caducan a los 5 minutos por defecto y se rechazan cuando termina o se cancela el turno. Cada llamada admite hasta 64 KiB de argumentos.
+En cada turno, el agente envía a Friday el `sessionId` que debe usar con `list_dir`, `read_file`, `search`, `write_file`, `edit_file`, `run` y `gh`, además de `delegate` y `delegate_status` (ver [Trabajo en equipo](#trabajo-en-equipo-delegate)). El registro habilita el acceso a la carpeta activa durante ese turno. Los permisos pendientes caducan a los 5 minutos por defecto y se rechazan cuando termina o se cancela el turno. Cada llamada admite hasta 64 KiB de argumentos.
 
 | Variable | Por defecto | Uso |
 |---|---|---|
@@ -192,7 +192,7 @@ En cada turno, el agente envía a Friday el `sessionId` que debe usar con `list_
 pnpm test
 ```
 
-Incluye pruebas de conformidad ACP por stdio (con `DOTS_ACP_FAKE=1`, sin navegador), de aislamiento de sesiones y serialización del `agentLoop` (con navegador simulado), de herramientas y permisos, del filtrado de mensajes y `/goal`, y de MCP Events y herramientas MCP con puertos locales aleatorios.
+Incluye pruebas de conformidad ACP por stdio (con `DOTS_ACP_FAKE=1`, sin navegador), de aislamiento de sesiones y serialización del `agentLoop` (con navegador simulado), de herramientas y permisos, del filtrado de mensajes y `/goal`, de MCP Events y herramientas MCP con puertos locales aleatorios, y de `delegate` de principio a fin con un asistente simulado con guion.
 
 ## Licencia
 
@@ -212,3 +212,29 @@ Dot y Muse pueden leer y editar el proyecto abierto en T3 Code, ejecutar comando
 | `DOTS_MAX_TOOL_STEPS` | `25` | Rondas máximas de herramientas por mensaje |
 | `DOTS_TOOL_OUTPUT_CHARS` | `12000` | Tamaño máximo de cada resultado |
 | `DOTS_TOOL_TIMEOUT_MS` | `120000` | Tiempo máximo de cada comando |
+
+## Trabajo en equipo: `delegate`
+
+Desde un chat con un solo asistente, Friday o Jarvis pueden encargarle una subtarea al otro, o a sí mismos en otra conversación, sin que tengas que abrir otro chat ni pasar por Claude. Por ejemplo, "Jarvis: escribe la API en `src/api` mientras yo hago los modelos" o "Friday: revisa mi cambio en `src/db.ts`".
+
+- **`delegate {"assistant": "friday" | "jarvis", "task": "...", "wait"?: true}`**: con `wait: true` (por defecto), el asistente espera y recibe la respuesta final del encargado. Con `wait: false` recibe un id (`d1`, `d2`…) y sigue trabajando.
+- **`delegate_status {"id"?, "wait"?}`**: devuelve el estado (en cola, trabajando, terminado, cancelado, tiempo agotado) o el resultado de un encargo. Con `"wait": true` espera a que termine. Sin `id`, lista los encargos del chat.
+
+**Cómo funciona.** El encargado trabaja en la misma carpeta que el chat que delega, en una sesión interna nueva y con su propia conversación web. Usa sus herramientas habituales: bloques ```` ```tool ```` en el caso de Jarvis y el conector MCP en el de Friday. Sus llamadas a herramientas y sus permisos aparecen en tu chat con su nombre delante, por ejemplo `J.A.R.V.I.S › run: pytest`. Su texto no se mezcla con la respuesta: el asistente que delega lo recibe como resultado de la herramienta.
+
+**Permisos.** `delegate` pide permiso (tipo *other*) y muestra la tarea. Si eliges "Permitir siempre delegate en este chat", no vuelve a preguntar. Las respuestas de "permitir siempre" que des en el chat también valen para sus encargados. `delegate_status` no pide permiso.
+
+**Límites.**
+
+- **Profundidad 1:** un encargado no puede delegar. Si lo intenta, recibe un error sin que se te pregunte nada.
+- **Simultaneidad:** como máximo 2 encargos en marcha o en cola por chat (`DOTS_DELEGATE_MAX_ACTIVE`).
+- **Tiempo:** cada encargo se cancela pasados 20 minutos (`DOTS_DELEGATE_TIMEOUT_MS`).
+- **Cancelación:** cancelar el chat (Stop en T3 Code) cancela también sus encargos, tanto los que estaba esperando como los lanzados con `wait: false`. Cerrar el agente también los cancela.
+- **Conversación compartida:** si el asistente encargado no puede abrir una conversación propia, como ocurre con el Dot de ChatGPT o con Muse cuando falla el chat nuevo, sus encargos esperan su turno y se ejecutan en serie. El resultado lo indica con una nota. Si el chat que delega está usando esa misma conversación, por ejemplo Friday encargándose algo a sí misma, `wait: true` se rechaza, porque esperaría para siempre. Con `wait: false` el encargo empieza cuando acaba el turno. En modo MCP Events, los turnos de Friday también se ejecutan de uno en uno dentro de cada proceso.
+
+**Friday por MCP.** El daemon publica `delegate` y `delegate_status` en `tools/list`, junto al resto de herramientas y con el mismo `toolToken`. El daemon pide el permiso como siempre y luego pasa la llamada por IPC al proceso ACP de la sesión, que es quien arranca la sesión interna. Si el conector de ChatGPT corta una llamada larga con `wait: true`, el encargo sigue en marcha y Friday puede recogerlo con `delegate_status`. Para tareas largas es mejor usar `wait: false`. El agente ACP y el daemon tienen que ser de esta versión. Con un daemon antiguo, `delegate` no aparece. Con un agente antiguo, el daemon responde que no está disponible.
+
+| Variable | Por defecto | |
+|---|---|---|
+| `DOTS_DELEGATE_TIMEOUT_MS` | `1200000` (20 min) | Tiempo máximo de cada encargo |
+| `DOTS_DELEGATE_MAX_ACTIVE` | `2` | Encargos simultáneos por chat |

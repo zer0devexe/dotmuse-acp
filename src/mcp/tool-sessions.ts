@@ -44,7 +44,7 @@ export const DELEGATE_TOOLS = [
     "It works in this same project folder with the same tools, and its actions and permission prompts show up in the user's T3 Code chat. " +
     "Use it to split work in parallel (e.g. jarvis writes the API while you write the models) or to ask your teammate for a review. " +
     "Write a self-contained task: the assistant does not see this conversation. With wait=true (default) you get its final answer; " +
-    "for long tasks prefer wait=false, keep working and collect the result with delegate_status. At most 2 tasks at once; a delegated assistant cannot delegate.",
+    "for long tasks prefer wait=false, keep working and collect the result with delegate_status. Only a couple of tasks may run at once (2 by default); a delegated assistant cannot delegate.",
     {
       assistant: { type: "string", description: "\"friday\" or \"jarvis\"" },
       task: { type: "string", description: "Self-contained instructions: what to do, which files, how to check it." },

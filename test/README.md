@@ -56,3 +56,10 @@ Cuando `DOTS_ACP_FAKE=1` y se define `DOTS_ACP_FAKE_DELAY_MS` (entero en miliseg
 
 - **`stdout` exclusivo para JSON-RPC 2.0**: ningún `console.log` ni salida de depuración puede tocar `stdout`. Todo diagnóstico debe ir a `stderr` (p. ej. `console.error`).
 - **Cierre al recibir EOF en `stdin`**: al cerrarse la conexión ACP, el proceso debe liberar recursos (sin fallar en modo fake) y salir con código `0`.
+
+## Asistente con guion (`DOTS_ACP_FAKE_AGENT=1`)
+
+Para probar `delegate` y el bucle de herramientas por texto sin navegador, `test/delegate.test.mjs` activa además:
+
+- **`DOTS_ACP_FAKE_AGENT=1`**: Jarvis usa el `agentLoop` real. El primer mensaje de una sesión puede llevar una línea `SCRIPT:[paso, …]` (JSON en una línea), y cada envío posterior de esa sesión responde con el siguiente paso: un texto (puede contener bloques ```` ```tool ````), `"$ECHO"` (devuelve el mensaje recibido) o `{"reply", "delay"?, "echo"?}`. Sin `SCRIPT:`, hace eco como siempre. Un encargo recibe su guion en el texto de `task`.
+- **`DOTS_ACP_FAKE_SHARED`** (por defecto `chatgpt,meta`): backends cuya conversación falsa comparten todas las sesiones, como el Dot real, y cuyos turnos se serializan. Con `chatgpt`, Muse tiene una conversación por sesión, como en el navegador.
