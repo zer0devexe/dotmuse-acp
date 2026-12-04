@@ -283,6 +283,65 @@ describe("dots-acp ACP stdio conformance (DOTS_ACP_FAKE=1)", () => {
       if (client.child.exitCode === null && client.child.signalCode === null) client.child.kill("SIGKILL");
     }
   });
+
+  test("multi-session turns serialize per assistant, cancel cleanly while queued, and isolate updates", async () => {
+    const client = spawnAcpAgent({
+      env: {
+        DOTS_ACP_FAKE: "1",
+        DOTS_ACP_FAKE_DELAY_MS: "180",
+      },
+    });
+    try {
+      await initializeAgent(client);
+
+      const { sessionId: s1 } = await client.call("session/new", { cwd: tmpdir(), mcpServers: [] });
+      const { sessionId: s2 } = await client.call("session/new", { cwd: tmpdir(), mcpServers: [] });
+      assert.notEqual(s1, s2);
+
+      // Both sessions start on the default assistant ("dot"): s2 queues behind s1 and can cancel while waiting.
+      const idx1 = client.notifications.length;
+      const p1 = client.call("session/prompt", {
+        sessionId: s1,
+        prompt: [{ type: "text", text: "Prompt de sesión 1" }],
+      });
+      await new Promise((r) => setTimeout(r, 25));
+      const p2 = client.call("session/prompt", {
+        sessionId: s2,
+        prompt: [{ type: "text", text: "Prompt cancelado en cola" }],
+      });
+      await new Promise((r) => setTimeout(r, 25));
+      client.notify("session/cancel", { sessionId: s2 });
+
+      const r2 = await p2;
+      assert.equal(r2.stopReason, "cancelled");
+      const r1 = await p1;
+      assert.equal(r1.stopReason, "end_turn");
+
+      const notes1 = client.notifications.slice(idx1);
+      assert.equal(extractAssistantText(notes1, s1).text, "Prompt de sesión 1");
+      assert.equal(extractAssistantText(notes1, s2).text, "");
+
+      // Switch s2 to Muse: s1 (Dot) and s2 (Muse) both complete cleanly with isolated session updates.
+      await client.call("session/set_config_option", { sessionId: s2, configId: "model", value: "muse" });
+      const idx2 = client.notifications.length;
+      const [resDot, resMuse] = await Promise.all([
+        client.call("session/prompt", { sessionId: s1, prompt: [{ type: "text", text: "Para Dot" }] }),
+        client.call("session/prompt", { sessionId: s2, prompt: [{ type: "text", text: "Para Muse" }] }),
+      ]);
+      assert.equal(resDot.stopReason, "end_turn");
+      assert.equal(resMuse.stopReason, "end_turn");
+
+      const notes2 = client.notifications.slice(idx2);
+      assert.equal(extractAssistantText(notes2, s1).text, "Para Dot");
+      assert.equal(extractAssistantText(notes2, s2).text, "Para Muse");
+
+      const exit = await client.close();
+      assert.equal(exit.code, 0, `Expected clean exit code 0, got ${exit.code}`);
+      client.assertStdoutPure();
+    } finally {
+      if (client.child.exitCode === null && client.child.signalCode === null) client.child.kill("SIGKILL");
+    }
+  });
 });
 
 describe("stdout JSON-RPC 2.0 validator", () => {

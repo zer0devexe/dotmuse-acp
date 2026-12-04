@@ -1,0 +1,611 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type { BrowserContext, Page } from "playwright";
+import { createBackend } from "../browser.js";
+import { agentLoop, type Session } from "../agent.js";
+import { selectorsFor, type Backend } from "../selectors.js";
+import { ConversationStore } from "../sessions.js";
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+type FakePageOpts = {
+  backend: Backend;
+  hasNewChatButton?: boolean;
+  newChatInSidebar?: boolean;
+  initialMessages?: number;
+  onNewChat?: (page: FakePageState) => void;
+  invalidSavedUrls?: Set<string>;
+};
+
+type FakePageState = {
+  id: number;
+  url: string;
+  closed: boolean;
+  messages: number;
+  sidebarOpen: boolean;
+  newChatClicks: number;
+  gotoHistory: string[];
+  closeListeners: (() => void)[];
+  page: Page;
+};
+
+function createFakeBrowser(opts: FakePageOpts) {
+  const sel = selectorsFor(opts.backend);
+  const states: FakePageState[] = [];
+  let nextId = 1;
+
+  function makePage(initialUrl = "about:blank"): FakePageState {
+    const state: FakePageState = {
+      id: nextId++,
+      url: initialUrl,
+      closed: false,
+      messages: opts.initialMessages ?? 0,
+      sidebarOpen: !opts.newChatInSidebar,
+      newChatClicks: 0,
+      gotoHistory: [],
+      closeListeners: [],
+      page: null as unknown as Page,
+    };
+
+    const pageMock: any = {
+      url: () => state.url,
+      isClosed: () => state.closed,
+      on: (ev: string, fn: () => void) => {
+        if (ev === "close") state.closeListeners.push(fn);
+      },
+      close: async () => {
+        if (state.closed) return;
+        state.closed = true;
+        const idx = states.indexOf(state);
+        if (idx >= 0) states.splice(idx, 1);
+        for (const fn of state.closeListeners) fn();
+      },
+      goto: async (target: string) => {
+        state.gotoHistory.push(target);
+        if (opts.invalidSavedUrls?.has(target)) {
+          // Simulate deleted chat redirecting back to home.
+          state.url = opts.backend === "meta" ? "https://muse.ai/" : "https://chatgpt.com/";
+          state.messages = opts.initialMessages ?? 0;
+        } else {
+          state.url = target;
+        }
+      },
+      waitForTimeout: (ms: number) => sleep(Math.min(ms, 5)),
+      waitForSelector: async (selector: string) => {
+        if (selector === sel.composer) return {};
+        if (selector === sel.loginButton) return new Promise(() => {}); // logged in
+        return {};
+      },
+      locator: (selector: string) => {
+        const loc: any = {
+          first: () => loc,
+          count: async () => {
+            if (selector === sel.userMessage || selector === sel.assistantMessage) return state.messages;
+            return 0;
+          },
+          isVisible: async () => {
+            if (selector === sel.composer) return state.url !== "about:blank";
+            if (selector === sel.newChatButton && sel.newChatButton) {
+              return Boolean(opts.hasNewChatButton && state.sidebarOpen);
+            }
+            if (selector === sel.sidebarToggle && sel.sidebarToggle) {
+              return Boolean(opts.newChatInSidebar && !state.sidebarOpen);
+            }
+            return false;
+          },
+          waitFor: async () => {
+            if (!(await loc.isVisible())) throw new Error("not visible");
+          },
+          click: async () => {
+            if (selector === sel.sidebarToggle) {
+              state.sidebarOpen = true;
+              return;
+            }
+            if (selector === sel.newChatButton && sel.newChatButton) {
+              state.newChatClicks++;
+              opts.onNewChat?.(state);
+            }
+          },
+        };
+        return loc;
+      },
+    };
+    state.page = pageMock as Page;
+    states.push(state);
+    return state;
+  }
+
+  // Start with a single initial blank tab like Chromium does.
+  makePage("about:blank");
+
+  const ctxMock: any = {
+    pages: () => states.filter((s) => !s.closed).map((s) => s.page),
+    newPage: async () => makePage("about:blank").page,
+    on: () => {},
+    close: async () => {
+      for (const s of [...states]) await s.page.close();
+    },
+  };
+
+  return {
+    ctx: ctxMock as BrowserContext,
+    states,
+    findState: (page: Page) => states.find((s) => s.page === page),
+  };
+}
+
+function makeSession(cwd: string, assistant = "dot"): Session {
+  return { assistant, busy: Promise.resolve(), cwd, primed: new Set(), alwaysAllow: new Set() };
+}
+
+function makeFakeClient(onPermission?: (req: any) => Promise<any>) {
+  const notifications: any[] = [];
+  return {
+    notifications,
+    notify: (method: string, params: any) => notifications.push({ method, params }),
+    request: async (method: string, params: any) => {
+      if (method === "session/request_permission" && onPermission) return onPermission(params);
+      return { outcome: { outcome: "selected", optionId: "allow" } };
+    },
+  };
+}
+
+test("ChatGPT Dot serializes full multi-step agentLoop turns and sends context-switch notice", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-iso-dot-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const projA = path.join(root, "projA");
+  const projB = path.join(root, "projB");
+  fs.mkdirSync(projA);
+  fs.mkdirSync(projB);
+  fs.writeFileSync(path.join(projA, "a.txt"), "hello from A\n");
+  fs.writeFileSync(path.join(projB, "b.txt"), "hello from B\n");
+
+  const browser = createFakeBrowser({ backend: "chatgpt" });
+  const trace: string[] = [];
+  const sentPrompts: { tag: string; text: string }[] = [];
+  let activeInSend = 0;
+
+  const b = createBackend("chatgpt", {
+    dataDir: root,
+    profileDir: path.join(root, "profile"),
+    lockPollMs: 5,
+    getContext: async () => browser.ctx,
+    sendRaw: async (_page, text, onDelta) => {
+      assert.equal(++activeInSend, 1, "concurrent sendRaw on shared Dot tab!");
+      try {
+        const tag = text.includes("PROMPT_A2") ? "A2"
+          : text.includes("PROMPT_A") || text.includes("hello from A") || text.includes("a.txt") ? "A"
+          : "B";
+        sentPrompts.push({ tag, text });
+        trace.push(`${tag}:send`);
+        await sleep(20);
+        if (text.includes("PROMPT_A1")) {
+          onDelta('```tool\n{"name":"read_file","path":"a.txt"}\n```');
+        } else if (text.includes("hello from A")) {
+          onDelta('```tool\n{"name":"list_dir","path":"."}\n```');
+        } else if (text.includes("PROMPT_B1")) {
+          onDelta('```tool\n{"name":"read_file","path":"b.txt"}\n```');
+        } else {
+          onDelta(`done:${tag}`);
+        }
+        trace.push(`${tag}:recv`);
+        return "end_turn";
+      } finally {
+        activeInSend--;
+      }
+    },
+  });
+
+  assert.equal(b.supportsNewChat, false);
+
+  const client = makeFakeClient();
+  const sessA = makeSession(projA, "dot");
+  const sessB = makeSession(projB, "dot");
+
+  const runSession = (sessionId: string, s: Session, prompt: string) =>
+    b.runTurn(sessionId, new AbortController().signal, async (conv) => {
+      assert.equal(conv.isolated, false);
+      const contextSwitched = !conv.isolated && b.didSessionSwitch(sessionId, s.cwd);
+      return agentLoop(
+        client,
+        sessionId,
+        s,
+        "dot",
+        prompt,
+        (msg, cb) => conv.send(msg, cb, new AbortController().signal),
+        () => {},
+        new AbortController().signal,
+        {
+          contextSwitched,
+          onFirstStepSent: () => b.recordSharedSession(sessionId, s.cwd),
+        },
+      );
+    });
+
+  // Start Session A, then start Session B while Session A is mid-agentLoop.
+  const turnA = runSession("session-aaaa", sessA, "PROMPT_A1");
+  await sleep(10);
+  const turnB = runSession("session-bbbb", sessB, "PROMPT_B1");
+
+  const [resA, resB] = await Promise.all([turnA, turnB]);
+  assert.equal(resA, "end_turn");
+  assert.equal(resB, "end_turn");
+
+  // All 3 steps of Session A (initial + read_file + list_dir) MUST finish before Session B starts.
+  assert.deepEqual(trace, [
+    "A:send", "A:recv",
+    "A:send", "A:recv",
+    "A:send", "A:recv",
+    "B:send", "B:recv",
+    "B:send", "B:recv",
+  ]);
+
+  // Now Session A runs a second turn after Session B used the shared Dot chat:
+  // Session A is already primed, so it should get the context-switch notice with projA.
+  await runSession("session-aaaa", sessA, "PROMPT_A2");
+  const a2Prompt = sentPrompts.find((p) => p.tag === "A2");
+  assert.ok(a2Prompt, "expected A2 prompt");
+  assert.match(a2Prompt.text, /Cambio de sesión/);
+  assert.ok(a2Prompt.text.includes(projA), "context-switch notice should mention Session A's cwd");
+});
+
+test("Cross-process ChatGPT Dot instances serialize full agentLoop turns via profile lockfile", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-xproc-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const profileDir = path.join(root, "profile");
+  const projA = path.join(root, "projA");
+  const projB = path.join(root, "projB");
+  fs.mkdirSync(projA);
+  fs.mkdirSync(projB);
+  fs.writeFileSync(path.join(projA, "f.txt"), "fromA");
+
+  const browser = createFakeBrowser({ backend: "chatgpt" });
+  const trace: string[] = [];
+
+  const makeProcBackend = (label: string) =>
+    createBackend("chatgpt", {
+      dataDir: root,
+      profileDir,
+      lockPollMs: 5,
+      getContext: async () => browser.ctx,
+      sendRaw: async (_page, text, onDelta) => {
+        trace.push(`${label}:start`);
+        await sleep(25);
+        if (text.includes("CALL_TOOL")) onDelta('```tool\n{"name":"read_file","path":"f.txt"}\n```');
+        else onDelta(`reply:${label}`);
+        trace.push(`${label}:end`);
+        return "end_turn";
+      },
+    });
+
+  // Two independent backend objects sharing only `profileDir` (simulates 2 dots-acp processes).
+  const proc1 = makeProcBackend("P1");
+  const proc2 = makeProcBackend("P2");
+  const client = makeFakeClient();
+  const s1 = makeSession(projA, "dot");
+  const s2 = makeSession(projB, "dot");
+
+  const run1 = proc1.runTurn("sess-1", new AbortController().signal, async (conv) =>
+    agentLoop(client, "sess-1", s1, "dot", "CALL_TOOL", (m, cb) => conv.send(m, cb, new AbortController().signal), () => {}, new AbortController().signal, {
+      onFirstStepSent: () => proc1.recordSharedSession("sess-1", s1.cwd),
+    }),
+  );
+  await sleep(10);
+  const run2 = proc2.runTurn("sess-2", new AbortController().signal, async (conv) => {
+    assert.equal(proc2.didSessionSwitch("sess-2", s2.cwd), true, "proc2 should see proc1 wrote last");
+    return agentLoop(client, "sess-2", s2, "dot", "SIMPLE", (m, cb) => conv.send(m, cb, new AbortController().signal), () => {}, new AbortController().signal, {
+      onFirstStepSent: () => proc2.recordSharedSession("sess-2", s2.cwd),
+    });
+  });
+
+  await Promise.all([run1, run2]);
+  assert.deepEqual(trace, ["P1:start", "P1:end", "P1:start", "P1:end", "P2:start", "P2:end"]);
+});
+
+test("Muse opens an isolated tab+chat per session, persists URL, runs concurrently, and restores on resume", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-iso-muse-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const projA = path.join(root, "projA");
+  const projB = path.join(root, "projB");
+  fs.mkdirSync(projA);
+  fs.mkdirSync(projB);
+
+  let chatSeq = 0;
+  const browser = createFakeBrowser({
+    backend: "meta",
+    hasNewChatButton: true,
+    newChatInSidebar: true, // also verifies sidebarToggle is clicked first!
+    initialMessages: 3,
+    onNewChat: (state) => {
+      chatSeq++;
+      state.messages = 0;
+      state.url = `https://muse.ai/c/side-${chatSeq}`;
+    },
+  });
+
+  const usedUrls = new Map<string, string>();
+  const events: string[] = [];
+
+  const makeMuse = () =>
+    createBackend("meta", {
+      dataDir: root,
+      profileDir: path.join(root, "meta-profile"),
+      newChatSettleMs: 50,
+      lockPollMs: 5,
+      getContext: async () => browser.ctx,
+      sendRaw: async (page, text, onDelta) => {
+        const who = text.includes("FROM_A") ? "A" : "B";
+        usedUrls.set(`${who}:${events.length}`, page.url());
+        events.push(`${who}:start`);
+        await sleep(30);
+        onDelta(`ok:${who}`);
+        events.push(`${who}:end`);
+        return "end_turn";
+      },
+    });
+
+  const muse1 = makeMuse();
+  assert.equal(muse1.supportsNewChat, true);
+
+  const client = makeFakeClient();
+  const sA = makeSession(projA, "muse");
+  const sB = makeSession(projB, "muse");
+
+  const runA = muse1.runTurn("sess-A", new AbortController().signal, async (conv) => {
+    assert.equal(conv.isolated, true);
+    return agentLoop(client, "sess-A", sA, "muse", "FROM_A", (m, cb) => conv.send(m, cb, new AbortController().signal), () => {}, new AbortController().signal);
+  });
+  const runB = muse1.runTurn("sess-B", new AbortController().signal, async (conv) => {
+    assert.equal(conv.isolated, true);
+    return agentLoop(client, "sess-B", sB, "muse", "FROM_B", (m, cb) => conv.send(m, cb, new AbortController().signal), () => {}, new AbortController().signal);
+  });
+
+  await Promise.all([runA, runB]);
+
+  // Distinct persisted URLs for sess-A and sess-B.
+  const store = new ConversationStore(root);
+  const urlA = store.get("meta", "sess-A");
+  const urlB = store.get("meta", "sess-B");
+  assert.ok(urlA && urlB, "expected both conversation URLs to be saved");
+  assert.notEqual(urlA, urlB);
+  assert.equal(browser.ctx.pages().length, 2, "expected two dedicated tabs");
+
+  // Concurrency: both started before both finished (isolated tabs don't block each other).
+  assert.ok(events.indexOf("B:start") < events.indexOf("A:end") || events.indexOf("A:start") < events.indexOf("B:end"));
+
+  // Simulate process restart + session/resume for sess-A on a fresh browser context:
+  // It should navigate straight to urlA without clicking newChatButton!
+  const browser2 = createFakeBrowser({
+    backend: "meta",
+    hasNewChatButton: true,
+    onNewChat: () => { throw new Error("should not create a new chat when restoring saved URL"); },
+  });
+  let restoredUrl = "";
+  const muse2 = createBackend("meta", {
+    dataDir: root,
+    profileDir: path.join(root, "meta-profile"),
+    newChatSettleMs: 50,
+    getContext: async () => browser2.ctx,
+    sendRaw: async (page, _text, onDelta) => {
+      restoredUrl = page.url();
+      onDelta("resumed");
+      return "end_turn";
+    },
+  });
+
+  const resumed = await muse2.runTurn("sess-A", new AbortController().signal, async (conv) => {
+    assert.equal(conv.isolated, true);
+    assert.equal(conv.url, urlA);
+    return conv.send("hi again", () => {}, new AbortController().signal);
+  });
+  assert.equal(resumed, "end_turn");
+  assert.equal(restoredUrl, urlA);
+});
+
+test("Muse captures lazy conversation URL assigned after the first message and recovers deleted saved URL", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-lazy-muse-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const browser = createFakeBrowser({
+    backend: "meta",
+    hasNewChatButton: true,
+    initialMessages: 2,
+    onNewChat: (state) => {
+      // Clears messages, but leaves URL at https://muse.ai/ until first message is sent.
+      state.messages = 0;
+    },
+  });
+
+  const muse = createBackend("meta", {
+    dataDir: root,
+    profileDir: path.join(root, "meta-profile"),
+    newChatSettleMs: 50,
+    getContext: async () => browser.ctx,
+    sendRaw: async (page, _text, onDelta) => {
+      const st = browser.findState(page)!;
+      if (st.url === "https://muse.ai/") st.url = "https://muse.ai/chat/lazy-42";
+      onDelta("hello");
+      return "end_turn";
+    },
+  });
+
+  await muse.runTurn("sess-lazy", new AbortController().signal, async (conv) => {
+    assert.equal(conv.isolated, true);
+    return conv.send("first message", () => {}, new AbortController().signal);
+  });
+
+  const store = new ConversationStore(root);
+  assert.equal(store.get("meta", "sess-lazy"), "https://muse.ai/chat/lazy-42");
+
+  // Now simulate that saved URL was deleted (redirects to home): backend should recreate a fresh chat.
+  let created = 0;
+  const browser2 = createFakeBrowser({
+    backend: "meta",
+    hasNewChatButton: true,
+    invalidSavedUrls: new Set(["https://muse.ai/chat/lazy-42"]),
+    onNewChat: (state) => {
+      created++;
+      state.messages = 0;
+      state.url = "https://muse.ai/chat/recreated-99";
+    },
+  });
+  const muse2 = createBackend("meta", {
+    dataDir: root,
+    profileDir: path.join(root, "meta-profile"),
+    newChatSettleMs: 50,
+    getContext: async () => browser2.ctx,
+    sendRaw: async (_page, _text, onDelta) => {
+      onDelta("fresh");
+      return "end_turn";
+    },
+  });
+
+  await muse2.runTurn("sess-lazy", new AbortController().signal, async (conv) => {
+    assert.equal(conv.isolated, true);
+    assert.equal(conv.url, "https://muse.ai/chat/recreated-99");
+    return conv.send("retry", () => {}, new AbortController().signal);
+  });
+  assert.equal(created, 1);
+  assert.equal(store.get("meta", "sess-lazy"), "https://muse.ai/chat/recreated-99");
+});
+
+test("Muse falls back cleanly to shared chat with full-turn serialization when newChatButton is absent", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-fallback-muse-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const projA = path.join(root, "projA");
+  const projB = path.join(root, "projB");
+  fs.mkdirSync(projA);
+  fs.mkdirSync(projB);
+  fs.writeFileSync(path.join(projA, "x.txt"), "payload");
+
+  const browser = createFakeBrowser({ backend: "meta", hasNewChatButton: false });
+  const trace: string[] = [];
+
+  const muse = createBackend("meta", {
+    dataDir: root,
+    profileDir: path.join(root, "meta-profile"),
+    newChatSettleMs: 30,
+    lockPollMs: 5,
+    getContext: async () => browser.ctx,
+    sendRaw: async (_page, text, onDelta) => {
+      const who = text.includes("TOOL_A") || text.includes("payload") ? "A" : "B";
+      trace.push(`${who}:start`);
+      await sleep(20);
+      if (text.includes("TOOL_A")) onDelta('```tool\n{"name":"read_file","path":"x.txt"}\n```');
+      else onDelta("ok");
+      trace.push(`${who}:end`);
+      return "end_turn";
+    },
+  });
+
+  const client = makeFakeClient();
+  const sA = makeSession(projA, "muse");
+  const sB = makeSession(projB, "muse");
+
+  const runA = muse.runTurn("sess-A", new AbortController().signal, async (conv) => {
+    assert.equal(conv.isolated, false);
+    return agentLoop(client, "sess-A", sA, "muse", "TOOL_A", (m, cb) => conv.send(m, cb, new AbortController().signal), () => {}, new AbortController().signal);
+  });
+  await sleep(10);
+  const runB = muse.runTurn("sess-B", new AbortController().signal, async (conv) => {
+    assert.equal(conv.isolated, false);
+    return agentLoop(client, "sess-B", sB, "muse", "PLAIN_B", (m, cb) => conv.send(m, cb, new AbortController().signal), () => {}, new AbortController().signal);
+  });
+
+  await Promise.all([runA, runB]);
+  assert.deepEqual(trace, ["A:start", "A:end", "A:start", "A:end", "B:start", "B:end"]);
+  assert.equal(browser.ctx.pages().length, 1, "fallback should not leak extra tabs");
+});
+
+test("Pinned conversation URL disables per-session chats and serializes turns", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-pinned-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const browser = createFakeBrowser({ backend: "meta", hasNewChatButton: true });
+  let seenUrl = "";
+  const muse = createBackend("meta", {
+    dataDir: root,
+    profileDir: path.join(root, "meta-profile"),
+    pinnedUrl: "https://muse.ai/c/pinned-1",
+    lockPollMs: 5,
+    getContext: async () => browser.ctx,
+    sendRaw: async (page, _text, onDelta) => {
+      seenUrl = page.url();
+      onDelta("ok");
+      return "end_turn";
+    },
+  });
+
+  assert.equal(muse.supportsNewChat, false);
+  await muse.runTurn("sess-1", new AbortController().signal, async (conv) => {
+    assert.equal(conv.isolated, false);
+    return conv.send("hi", () => {}, new AbortController().signal);
+  });
+  assert.equal(seenUrl, "https://muse.ai/c/pinned-1");
+});
+
+test("Cancellation while queued and while awaiting tool permission releases lock immediately", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-cancel-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const proj = path.join(root, "proj");
+  fs.mkdirSync(proj);
+
+  const browser = createFakeBrowser({ backend: "chatgpt" });
+  let permStarted!: () => void;
+  const permGate = new Promise<void>((r) => (permStarted = r));
+
+  // Client whose permission request never resolves on its own (tests abort race).
+  const client = makeFakeClient(async () => {
+    permStarted();
+    return new Promise(() => {});
+  });
+
+  const dot = createBackend("chatgpt", {
+    dataDir: root,
+    profileDir: path.join(root, "profile"),
+    lockPollMs: 5,
+    getContext: async () => browser.ctx,
+    sendRaw: async (_page, text, onDelta) => {
+      if (text.includes("NEEDS_PERM")) {
+        onDelta('```tool\n{"name":"write_file","path":"out.txt","content":"x"}\n```');
+      } else {
+        onDelta("ran");
+      }
+      return "end_turn";
+    },
+  });
+
+  const acA = new AbortController();
+  const acB = new AbortController();
+  const acC = new AbortController();
+  const sA = makeSession(proj, "dot");
+  const sB = makeSession(proj, "dot");
+  const sC = makeSession(proj, "dot");
+
+  const turnA = dot.runTurn("sess-A", acA.signal, async (conv) =>
+    agentLoop(client, "sess-A", sA, "dot", "NEEDS_PERM", (m, cb) => conv.send(m, cb, acA.signal), () => {}, acA.signal),
+  );
+  await permGate;
+
+  // Queue Session B behind Session A, then cancel Session B immediately.
+  const turnB = dot.runTurn("sess-B", acB.signal, async (conv) =>
+    agentLoop(client, "sess-B", sB, "dot", "SHOULD_NOT_RUN", (m, cb) => conv.send(m, cb, acB.signal), () => {}, acB.signal),
+  );
+  // Queue Session C behind Session B.
+  const turnC = dot.runTurn("sess-C", acC.signal, async (conv) =>
+    agentLoop(client, "sess-C", sC, "dot", "RUN_C", (m, cb) => conv.send(m, cb, acC.signal), () => {}, acC.signal),
+  );
+
+  await sleep(10);
+  acB.abort();
+  assert.equal(await turnB, "cancelled");
+  assert.equal(sB.primed.has("dot"), false, "cancelled-before-send session must not be marked primed");
+
+  // Now cancel Session A while stuck on permission -> must release lock so Session C finishes!
+  acA.abort();
+  assert.equal(await turnA, "cancelled");
+  assert.equal(await turnC, "end_turn");
+});

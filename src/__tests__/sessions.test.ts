@@ -1,0 +1,189 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+import {
+  KeyedLock,
+  acquireFileLock,
+  ConversationStore,
+  SharedSessionTracker,
+  isConversationUrl,
+} from "../sessions.js";
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+test("KeyedLock serializes same key FIFO and runs different keys concurrently", async () => {
+  const lock = new KeyedLock();
+  const events: string[] = [];
+
+  const a1 = lock.withLock("dot", undefined, async () => {
+    events.push("a1:start");
+    await sleep(30);
+    events.push("a1:end");
+    return "a1";
+  });
+  const a2 = lock.withLock("dot", undefined, async () => {
+    events.push("a2:start");
+    await sleep(10);
+    events.push("a2:end");
+    return "a2";
+  });
+  const b1 = lock.withLock("muse", undefined, async () => {
+    events.push("b1:start");
+    await sleep(10);
+    events.push("b1:end");
+    return "b1";
+  });
+
+  const results = await Promise.all([a1, a2, b1]);
+  assert.deepEqual(results, ["a1", "a2", "b1"]);
+  // a2 must never start before a1 ends
+  assert.ok(events.indexOf("a1:end") < events.indexOf("a2:start"), `unexpected order: ${events.join(",")}`);
+  // b1 (different key) starts while a1 is still running
+  assert.ok(events.indexOf("b1:start") < events.indexOf("a1:end"), `expected concurrency across keys: ${events.join(",")}`);
+});
+
+test("KeyedLock aborts a queued waiter immediately without blocking subsequent waiters", async () => {
+  const lock = new KeyedLock();
+  const events: string[] = [];
+  let releaseFirst!: () => void;
+  const firstGate = new Promise<void>((r) => (releaseFirst = r));
+
+  const p1 = lock.withLock("k", undefined, async () => {
+    events.push("p1:start");
+    await firstGate;
+    events.push("p1:end");
+  });
+
+  const ac2 = new AbortController();
+  const p2 = lock.withLock("k", ac2.signal, async () => {
+    events.push("p2:should-not-run");
+  });
+
+  const p3 = lock.withLock("k", undefined, async () => {
+    events.push("p3:ran");
+    return "ok";
+  });
+
+  await sleep(10);
+  ac2.abort();
+  assert.equal(await p2, null);
+
+  releaseFirst();
+  await p1;
+  assert.equal(await p3, "ok");
+  assert.deepEqual(events, ["p1:start", "p1:end", "p3:ran"]);
+});
+
+test("KeyedLock releases on error", async () => {
+  const lock = new KeyedLock();
+  await assert.rejects(
+    () => lock.withLock("k", undefined, async () => { throw new Error("boom"); }),
+    /boom/,
+  );
+  const next = await lock.withLock("k", undefined, async () => 42);
+  assert.equal(next, 42);
+});
+
+test("acquireFileLock serializes, respects AbortSignal, and recovers dead-PID stale locks", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dots-lock-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const lockPath = path.join(dir, "dotmuse-turn.lock");
+
+  const rel1 = await acquireFileLock(lockPath, undefined, { pollMs: 10 });
+  assert.ok(rel1);
+  if (process.platform !== "win32") assert.equal(fs.statSync(lockPath).mode & 0o777, 0o600);
+
+  // Aborting a second waiter returns null promptly without stealing the lock.
+  const ac = new AbortController();
+  const waiting = acquireFileLock(lockPath, ac.signal, { pollMs: 10 });
+  setTimeout(() => ac.abort(), 25);
+  assert.equal(await waiting, null);
+  assert.ok(fs.existsSync(lockPath));
+
+  // A third waiter acquires once rel1 releases.
+  let acquired2 = false;
+  const p2 = acquireFileLock(lockPath, undefined, { pollMs: 10 }).then((r) => {
+    acquired2 = true;
+    return r;
+  });
+  await sleep(25);
+  assert.equal(acquired2, false);
+  rel1();
+  const rel2 = await p2;
+  assert.ok(rel2);
+  rel2();
+  assert.equal(fs.existsSync(lockPath), false);
+
+  // Dead PID stale lock recovery: spawn a child that exits immediately to get a guaranteed-dead PID.
+  const child = spawnSync(process.execPath, ["-e", ""]);
+  const deadPid = child.pid!;
+  fs.writeFileSync(lockPath, JSON.stringify({ pid: deadPid, token: "stale-tok", ts: Date.now() }), { mode: 0o600 });
+  const rel3 = await acquireFileLock(lockPath, undefined, { pollMs: 10 });
+  assert.ok(rel3, "should recover stale lock from dead PID");
+  rel3();
+  assert.equal(fs.existsSync(lockPath), false);
+});
+
+test("isConversationUrl identifies distinct same-origin conversation URLs", () => {
+  assert.equal(isConversationUrl("https://muse.ai/c/abc123", "https://muse.ai/"), true);
+  assert.equal(isConversationUrl("https://muse.ai/chat/thread-9", "https://muse.ai/"), true);
+  assert.equal(isConversationUrl("https://muse.ai/?chat=42", "https://muse.ai/"), true);
+  assert.equal(isConversationUrl("https://muse.ai/#/chat/99", "https://muse.ai/"), true);
+  assert.equal(isConversationUrl("https://chatgpt.com/c/674f-abc", "https://chatgpt.com/"), true);
+
+  assert.equal(isConversationUrl("https://muse.ai/", "https://muse.ai/"), false);
+  assert.equal(isConversationUrl("https://muse.ai/#", "https://muse.ai/"), false);
+  assert.equal(isConversationUrl("https://muse.ai/home", "https://muse.ai/"), false);
+  assert.equal(isConversationUrl("https://muse.ai/login", "https://muse.ai/"), false);
+  assert.equal(isConversationUrl("https://muse.ai/auth/callback", "https://muse.ai/"), false);
+  assert.equal(isConversationUrl("https://chatgpt.com/dots/home", "https://chatgpt.com/"), false);
+  assert.equal(isConversationUrl("about:blank", "https://muse.ai/"), false);
+  assert.equal(isConversationUrl("https://evil.example/c/123", "https://muse.ai/"), false);
+});
+
+test("ConversationStore persists per-(backend, sessionId) URLs privately and safely", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dots-conv-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const s1 = new ConversationStore(dir);
+  const s2 = new ConversationStore(dir); // simulates a second process
+
+  assert.equal(s1.get("meta", "sess-a"), undefined);
+  s1.set("meta", "sess-a", "https://muse.ai/c/a1");
+  s2.set("meta", "sess-b", "https://muse.ai/c/b2");
+  s2.set("chatgpt", "sess-a", "https://chatgpt.com/c/c3");
+
+  assert.equal(s1.get("meta", "sess-a"), "https://muse.ai/c/a1");
+  assert.equal(s1.get("meta", "sess-b"), "https://muse.ai/c/b2");
+  assert.equal(s1.get("chatgpt", "sess-a"), "https://chatgpt.com/c/c3");
+  if (process.platform !== "win32") assert.equal(fs.statSync(s1.filePath).mode & 0o777, 0o600);
+
+  s1.delete("meta", "sess-a");
+  assert.equal(s2.get("meta", "sess-a"), undefined);
+  assert.equal(s2.get("meta", "sess-b"), "https://muse.ai/c/b2");
+
+  // Corrupt file is handled gracefully.
+  fs.writeFileSync(s1.filePath, "{not valid json");
+  assert.equal(s1.get("meta", "sess-b"), undefined);
+  s1.set("meta", "sess-c", "https://muse.ai/c/c4");
+  assert.equal(s2.get("meta", "sess-c"), "https://muse.ai/c/c4");
+});
+
+test("SharedSessionTracker detects session and cwd switches across instances", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dots-shared-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const t1 = new SharedSessionTracker(dir);
+  const t2 = new SharedSessionTracker(dir);
+
+  assert.equal(t1.didSwitch("sess-a", "/proj/a"), false);
+  t1.record("sess-a", "/proj/a");
+  assert.equal(t2.didSwitch("sess-a", "/proj/a"), false);
+  assert.equal(t2.didSwitch("sess-b", "/proj/b"), true);
+  assert.equal(t2.didSwitch("sess-a", "/proj/other"), true);
+  t2.record("sess-b", "/proj/b");
+  assert.equal(t1.didSwitch("sess-a", "/proj/a"), true);
+});
