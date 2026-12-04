@@ -7,9 +7,17 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 
 export const TOOLS_ENABLED = process.env.DOTS_TOOLS !== "0";
-export const MAX_TOOL_STEPS = Number(process.env.DOTS_MAX_TOOL_STEPS ?? 25);
-const MAX_OUTPUT = Number(process.env.DOTS_TOOL_OUTPUT_CHARS ?? 12_000);
-const CMD_TIMEOUT_MS = Number(process.env.DOTS_TOOL_TIMEOUT_MS ?? 120_000);
+const posInt = (v: string | undefined, def: number, max: number) => {
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 1 ? Math.min(Math.floor(n), max) : def;
+};
+export const MAX_TOOL_STEPS = posInt(process.env.DOTS_MAX_TOOL_STEPS, 25, 200);
+export const MAX_CALLS_PER_STEP = 8;
+const MAX_OUTPUT = posInt(process.env.DOTS_TOOL_OUTPUT_CHARS, 12_000, 200_000);
+const CMD_TIMEOUT_MS = posInt(process.env.DOTS_TOOL_TIMEOUT_MS, 120_000, 3_600_000);
+const MAX_READ_BYTES = 5_000_000;
+/** Files whose content should not reach a web chat without asking. */
+const SENSITIVE = /(^|[\/\\])(\.env(\..*)?|\.npmrc|\.netrc|\.pypirc|id_[a-z0-9]+|.*\.(pem|key|p12|pfx)|credentials(\.json)?|secrets?(\.[a-z]+)?)$/i;
 
 export type ToolCall = { name: string; [k: string]: unknown };
 export type ToolKind = "read" | "edit" | "execute" | "search" | "fetch" | "other";
@@ -39,9 +47,11 @@ Cuando termines, responde sin ningún bloque tool. No inventes resultados: esper
 export function parseToolCalls(text: string): { calls: ToolCall[]; errors: string[] } {
   const calls: ToolCall[] = [];
   const errors: string[] = [];
-  const re = /```\s*tool[^\n]*\n([\s\S]*?)```/g;
+  // Only fences that open and close at line start with the exact "tool" tag.
+  const re = /^```tool[ \t]*\n([\s\S]*?)\n```[ \t]*$/gm;
   let m;
   while ((m = re.exec(text))) {
+    if (calls.length >= MAX_CALLS_PER_STEP) { errors.push(`máximo ${MAX_CALLS_PER_STEP} llamadas por mensaje; el resto se ignoró`); break; }
     const body = m[1].trim();
     try {
       const v = JSON.parse(body);
@@ -54,7 +64,10 @@ export function parseToolCalls(text: string): { calls: ToolCall[]; errors: strin
   return { calls, errors };
 }
 
-const READ_ONLY_GH = new Set(["view", "list", "status", "diff", "checks", "search", "browse"]);
+/** Explicit command+subcommand pairs that only read; everything else (aliases, extensions, api) asks. */
+const READ_ONLY_GH = new Set(["pr list", "pr view", "pr status", "pr diff", "pr checks", "issue list", "issue view", "issue status",
+  "repo list", "repo view", "run list", "run view", "release list", "release view", "workflow list", "workflow view", "auth status",
+  "search repos", "search issues", "search prs", "search code", "search commits", "label list", "gist list"]);
 export function toolKind(c: ToolCall): ToolKind {
   switch (c.name) {
     case "list_dir": case "read_file": return "read";
@@ -66,12 +79,12 @@ export function toolKind(c: ToolCall): ToolKind {
 }
 function ghReadOnly(c: ToolCall): boolean {
   const a = Array.isArray(c.args) ? c.args.map(String) : [];
-  if (a[0] === "auth" || a[0] === "api" || a[0] === "secret" || a[0] === "ssh-key" || a[0] === "gpg-key") return false;
-  if (a[0] === "search") return true;
-  return a.length >= 2 && READ_ONLY_GH.has(a[1]);
+  // --web opens a browser; -R/--repo is fine. Anything with "=" executing flags is still read-only for these.
+  return a.length >= 2 && READ_ONLY_GH.has(`${a[0]} ${a[1]}`) && !a.includes("--web") && !a.includes("-w");
 }
 /** Whether a call needs the user's approval. */
-export const needsPermission = (c: ToolCall) => !["read", "search", "fetch"].includes(toolKind(c));
+export const needsPermission = (c: ToolCall) =>
+  !["read", "search", "fetch"].includes(toolKind(c)) || (c.name === "read_file" && SENSITIVE.test(String(c.path ?? "")));
 
 export function toolTitle(c: ToolCall): string {
   const s = (v: unknown) => String(v ?? "");
@@ -96,18 +109,37 @@ export function resolveInside(cwd: string, p: unknown): string {
   return real;
 }
 
+const isLink = (f: string) => { try { return fs.lstatSync(f).isSymbolicLink(); } catch { return false; } };
+/** Reads only regular files of bounded size (no FIFOs or devices that could block). */
+function readRegular(f: string): string {
+  const st = fs.statSync(f);
+  if (!st.isFile()) throw new Error("no es un archivo normal");
+  if (st.size > MAX_READ_BYTES) throw new Error(`archivo demasiado grande (${st.size} bytes)`);
+  return fs.readFileSync(f, "utf8");
+}
+
 const cap = (s: string) => (s.length > MAX_OUTPUT ? s.slice(0, MAX_OUTPUT) + `\n… [recortado, ${s.length - MAX_OUTPUT} caracteres más]` : s);
 
 function exec(cmd: string, args: string[], cwd: string, signal: AbortSignal): Promise<string> {
   return new Promise((resolve) => {
-    const child = spawn(cmd, args, { cwd, signal, env: { ...process.env, GH_PROMPT_DISABLED: "1", GIT_TERMINAL_PROMPT: "0", NO_COLOR: "1" }, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(cmd, args, { cwd, detached: process.platform !== "win32", env: { ...process.env, GH_PROMPT_DISABLED: "1", GIT_TERMINAL_PROMPT: "0", NO_COLOR: "1" }, stdio: ["ignore", "pipe", "pipe"] });
     let out = "";
     const add = (d: Buffer) => { if (out.length < MAX_OUTPUT * 2) out += d.toString(); };
     child.stdout.on("data", add);
     child.stderr.on("data", add);
-    const t = setTimeout(() => child.kill("SIGTERM"), CMD_TIMEOUT_MS);
-    child.on("error", (e) => { clearTimeout(t); resolve(`error: ${e.message}`); });
-    child.on("close", (code) => { clearTimeout(t); resolve(`${out.trimEnd()}\n[exit ${code ?? "killed"}]`); });
+    let why = "";
+    const killTree = (reason: string) => {
+      why = reason;
+      const sig = (s: NodeJS.Signals) => { try { process.platform === "win32" ? child.kill(s) : process.kill(-child.pid!, s); } catch {} };
+      sig("SIGTERM");
+      setTimeout(() => sig("SIGKILL"), 3000).unref();
+    };
+    const t = setTimeout(() => killTree("tiempo agotado"), CMD_TIMEOUT_MS);
+    const onAbort = () => killTree("cancelado");
+    signal.addEventListener("abort", onAbort, { once: true });
+    const done = (msg: string) => { clearTimeout(t); signal.removeEventListener("abort", onAbort); resolve(msg); };
+    child.on("error", (e) => done(`error: ${e.message}`));
+    child.on("close", (code) => done(`${out.trimEnd()}\n[exit ${code ?? "killed"}${why ? `, ${why}` : ""}]`));
   });
 }
 
@@ -121,7 +153,7 @@ export async function runTool(c: ToolCall, cwd: string, signal: AbortSignal): Pr
           .map((e) => e.name + (e.isDirectory() ? "/" : "")).sort().join("\n") || "(vacía)");
       }
       case "read_file": {
-        const lines = fs.readFileSync(resolveInside(cwd, c.path), "utf8").split("\n");
+        const lines = readRegular(resolveInside(cwd, c.path)).split("\n");
         const off = Math.max(0, Number(c.offset ?? 1) - 1);
         const lim = Number(c.limit ?? 400);
         const out = lines.slice(off, off + lim).map((l, i) => `${off + i + 1}\t${l}`).join("\n");
@@ -134,13 +166,15 @@ export async function runTool(c: ToolCall, cwd: string, signal: AbortSignal): Pr
       }
       case "write_file": {
         const f = resolveInside(cwd, c.path);
+        if (isLink(f)) return `error: ${c.path} es un enlace simbólico; no se escribe a través de enlaces`;
         fs.mkdirSync(path.dirname(f), { recursive: true });
         fs.writeFileSync(f, String(c.content ?? ""));
         return `escrito ${path.relative(cwd, f)} (${String(c.content ?? "").length} caracteres)`;
       }
       case "edit_file": {
         const f = resolveInside(cwd, c.path);
-        const src = fs.readFileSync(f, "utf8");
+        if (isLink(f)) return `error: ${c.path} es un enlace simbólico; no se escribe a través de enlaces`;
+        const src = readRegular(f);
         const old = String(c.old ?? "");
         const n = old ? src.split(old).length - 1 : 0;
         if (n !== 1) return `error: "old" aparece ${n} veces en ${c.path}; debe aparecer exactamente una`;

@@ -160,7 +160,9 @@ async function agentLoop(client: any, sessionId: string, s: Session, text: strin
       if (signal.aborted) return "cancelled";
       const toolCallId = randomUUID();
       update({ sessionUpdate: "tool_call", toolCallId, title: toolTitle(call), kind: toolKind(call), status: "pending", rawInput: call });
-      if (!(await approve(client, sessionId, s, call, toolCallId))) {
+      const ok = await approve(client, sessionId, s, call, toolCallId);
+      if (signal.aborted) { update({ sessionUpdate: "tool_call_update", toolCallId, status: "failed" }); return "cancelled"; }
+      if (!ok) {
         update({ sessionUpdate: "tool_call_update", toolCallId, status: "failed" });
         results.push({ call, output: "rechazado por el usuario" });
         continue;

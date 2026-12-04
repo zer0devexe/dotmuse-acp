@@ -32,3 +32,16 @@ test("file tools stay inside the project", async () => {
   assert.throws(() => resolveInside(dir, "/etc"));
   fs.rmSync(dir, { recursive: true });
 });
+
+test("review fixes: exact tag, gh allowlist, secrets, symlinks", async () => {
+  assert.equal(parseToolCalls('````md\n  ```tool\n{"name":"run","command":"x"}\n  ```\n````').calls.length, 0);
+  assert.equal(parseToolCalls('```toolish\n{"name":"run"}\n```').calls.length, 0);
+  assert.equal(needsPermission({ name: "gh", args: ["co", "list"] }), true);
+  assert.equal(needsPermission({ name: "gh", args: ["pr", "view", "--web"] }), true);
+  assert.equal(needsPermission({ name: "read_file", path: ".env" }), true);
+  assert.equal(needsPermission({ name: "read_file", path: "config/.env.local" }), true);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dots-tools-"));
+  fs.symlinkSync(path.join(os.tmpdir(), "dots-outside-" + Date.now()), path.join(dir, "link"));
+  assert.match(await runTool({ name: "write_file", path: "link", content: "x" }, dir, new AbortController().signal), /enlace simbólico/);
+  fs.rmSync(dir, { recursive: true });
+});
