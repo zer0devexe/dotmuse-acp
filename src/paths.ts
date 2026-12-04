@@ -1,7 +1,7 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-export const DATA_DIR = process.platform === "win32"
+export const DATA_DIR = process.env.DOTS_DATA_DIR ? process.env.DOTS_DATA_DIR : process.platform === "win32"
   // Local (not roaming) app data: browser profiles are large and machine-specific.
   ? join(process.env.LOCALAPPDATA || join(homedir(), "AppData", "Local"), "dots-acp")
   : join(homedir(), ".config", "dots-acp");

@@ -18,12 +18,18 @@ function userNames(): Record<string, string> {
   try { return JSON.parse(fs.readFileSync(path.join(DATA_DIR, "config.json"), "utf8"))?.names ?? {}; } catch { return {}; }
 }
 const NAMES = userNames();
+/** Model ids can be renamed too ({"ids": {"dot": "friday"}}) for clients that cached older ids. */
+function userIds(): Record<string, string> {
+  try { return JSON.parse(fs.readFileSync(path.join(DATA_DIR, "config.json"), "utf8"))?.ids ?? {}; } catch { return {}; }
+}
+const IDS = userIds();
 const ASSISTANTS: { id: string; name: string; backend: Backend }[] = [
-  { id: "dot", name: process.env.DOTS_DOT_NAME?.trim() || NAMES.dot || "Dot", backend: "chatgpt" },
-  { id: "muse", name: process.env.DOTS_MUSE_NAME?.trim() || NAMES.muse || "Muse", backend: "meta" },
+  { id: IDS.dot || "dot", name: process.env.DOTS_DOT_NAME?.trim() || NAMES.dot || "Dot", backend: "chatgpt" },
+  { id: IDS.muse || "muse", name: process.env.DOTS_MUSE_NAME?.trim() || NAMES.muse || "Muse", backend: "meta" },
 ];
-/** Older model ids still accepted from clients that remember them. */
-const ALIASES: Record<string, string> = { friday: "dot", jarvis: "muse" };
+/** Other model ids still accepted from clients that remember them. */
+const ALIASES: Record<string, string> = Object.fromEntries(
+  [["dot", ASSISTANTS[0].id], ["muse", ASSISTANTS[1].id], ["friday", ASSISTANTS[0].id], ["jarvis", ASSISTANTS[1].id]].filter(([a, id]) => a !== id));
 const resolveId = (id: unknown) => (typeof id === "string" ? ALIASES[id] ?? id : "");
 const DEFAULT_ASSISTANT = ASSISTANTS.find((a) => a.backend === BACKEND)!.id;
 const assistant = (id: string) => ASSISTANTS.find((a) => a.id === resolveId(id)) ?? ASSISTANTS[0];

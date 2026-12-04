@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
@@ -115,6 +116,7 @@ export function spawnAcpAgent(options = {}) {
   const env = {
     ...process.env,
     DOTS_ACP_FAKE: "1",
+    DOTS_DATA_DIR: join(tmpdir(), "dots-acp-test-data"),
     DOTS_LOG_FILE: "0",
     ...(options.env ?? {}),
   };
