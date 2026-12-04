@@ -65,3 +65,14 @@ test("security review: secrets and gh token", async () => {
   assert.match(await runTool({ name: "read_file", path: "notas.txt" }, dir, new AbortController().signal), /sensible/);
   fs.rmSync(dir, { recursive: true });
 });
+
+test("a mangled tool call is reported instead of ending the turn", () => {
+  const r = parseToolCalls('Image not found\n\n## Churn\n| a | b |\n"name": "write_file", "path": "docs/eda.md"');
+  assert.equal(r.calls.length, 0);
+  assert.equal(r.errors.length, 1);
+  assert.equal(parseToolCalls("He terminado: el repo está listo.").errors.length, 0);
+});
+
+test("escaped newlines left in prose count as a mangled call", () => {
+  assert.equal(parseToolCalls('Image not found\\n\\n## Churn por antigüedad\\n\\n| a |').errors.length, 1);
+});

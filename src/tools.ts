@@ -73,7 +73,17 @@ function unfencedBlocks(text: string): string[] {
   return out;
 }
 
+/** A reply that tried to call a tool but whose block the page mangled (e.g. Markdown rendered inside it). */
+const BROKEN_CALL = /"name"\s*:\s*"(list_dir|read_file|search|write_file|edit_file|run|gh)"|^tool[ \t]*$|\\n\\n/m;
+const BROKEN_HINT = `parecía una llamada a herramienta pero no se pudo leer (la web pudo renderizar su contenido). Repítela dentro de un bloque \`\`\`tool con JSON válido. Para archivos largos o con Markdown (tablas, imágenes, \`\`\`), escríbelos en varias partes: write_file con la primera y edit_file para añadir el resto.`;
+
 export function parseToolCalls(text: string): { calls: ToolCall[]; errors: string[] } {
+  const r = parseToolCallsRaw(text);
+  if (!r.calls.length && !r.errors.length && BROKEN_CALL.test(text)) r.errors.push(BROKEN_HINT);
+  return r;
+}
+
+function parseToolCallsRaw(text: string): { calls: ToolCall[]; errors: string[] } {
   const calls: ToolCall[] = [];
   const errors: string[] = [];
   if (!/^```tool/m.test(text)) {
