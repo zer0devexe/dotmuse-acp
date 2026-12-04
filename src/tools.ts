@@ -13,6 +13,7 @@ const posInt = (v: string | undefined, def: number, max: number) => {
 export const MAX_TOOL_STEPS = posInt(process.env.DOTS_MAX_TOOL_STEPS, 25, 200);
 export const MAX_CALLS_PER_STEP = 8;
 const MAX_OUTPUT = posInt(process.env.DOTS_TOOL_OUTPUT_CHARS, 12_000, 200_000);
+export const TOOL_PROCESS_GRACE_MS = 3_000;
 const CMD_TIMEOUT_MS = posInt(process.env.DOTS_TOOL_TIMEOUT_MS, 120_000, 3_600_000);
 const MAX_READ_BYTES = 5_000_000;
 /** Files whose content should not reach a web chat without asking. */
@@ -174,7 +175,7 @@ function readRegular(f: string): string {
 
 const cap = (s: string) => (s.length > MAX_OUTPUT ? s.slice(0, MAX_OUTPUT) + `\n… [recortado, ${s.length - MAX_OUTPUT} caracteres más]` : s);
 
-function exec(cmd: string, args: string[], cwd: string, signal: AbortSignal): Promise<string> {
+function exec(cmd: string, args: string[], cwd: string, signal: AbortSignal, pendingKills?: Set<() => void>): Promise<string> {
   if (signal.aborted) return Promise.resolve("error: cancelado");
   return new Promise((resolve) => {
     const child = spawn(cmd, args, { cwd, detached: process.platform !== "win32", env: { ...process.env, GH_PROMPT_DISABLED: "1", GIT_TERMINAL_PROMPT: "0", NO_COLOR: "1" }, stdio: ["ignore", "pipe", "pipe"] });
@@ -183,25 +184,57 @@ function exec(cmd: string, args: string[], cwd: string, signal: AbortSignal): Pr
     child.stdout.on("data", add);
     child.stderr.on("data", add);
     let why = "";
+    let killTimer: NodeJS.Timeout | undefined;
+    let pipeTimer: NodeJS.Timeout | undefined;
+    const signalTree = (sig: NodeJS.Signals | 0) => {
+      if (!child.pid) return false;
+      try {
+        return process.platform === "win32" ? child.kill(sig) : process.kill(-child.pid, sig);
+      } catch { return false; }
+    };
+    const forgetKill = () => {
+      clearTimeout(killTimer);
+      killTimer = undefined;
+      pendingKills?.delete(forceKill);
+    };
+    const forceKill = () => {
+      forgetKill();
+      signalTree("SIGKILL");
+    };
     const killTree = (reason: string) => {
+      if (why) return;
       why = reason;
-      const sig = (s: NodeJS.Signals) => { try { process.platform === "win32" ? child.kill(s) : process.kill(-child.pid!, s); } catch {} };
-      sig("SIGTERM");
-      setTimeout(() => sig("SIGKILL"), 3000).unref();
-      // A grandchild that escaped the group can keep the pipes open: stop waiting for them.
-      setTimeout(() => { child.stdout.destroy(); child.stderr.destroy(); done(`${out.trimEnd()}\n[exit killed, ${why}]`); }, 5000).unref();
+      if (signalTree("SIGTERM")) {
+        pendingKills?.add(forceKill);
+        killTimer = setTimeout(forceKill, TOOL_PROCESS_GRACE_MS).unref();
+      }
+      // A grandchild that escaped the group can keep the pipes open.
+      pipeTimer = setTimeout(() => {
+        child.stdout.destroy();
+        child.stderr.destroy();
+        done(`${out.trimEnd()}\n[exit killed, ${why}]`);
+      }, 5000).unref();
     };
     const t = setTimeout(() => killTree("tiempo agotado"), CMD_TIMEOUT_MS);
     const onAbort = () => killTree("cancelado");
     signal.addEventListener("abort", onAbort, { once: true });
     let settled = false;
-    const done = (msg: string) => { if (settled) return; settled = true; clearTimeout(t); signal.removeEventListener("abort", onAbort); resolve(msg); };
+    const done = (msg: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(t);
+      clearTimeout(pipeTimer);
+      signal.removeEventListener("abort", onAbort);
+      // The leader can close its pipes while its descendants still occupy the group.
+      if (killTimer && !signalTree(0)) forgetKill();
+      resolve(msg);
+    };
     child.on("error", (e) => done(`error: ${e.message}`));
     child.on("close", (code) => done(`${out.trimEnd()}\n[exit ${code ?? "killed"}${why ? `, ${why}` : ""}]`));
   });
 }
 
-export async function runTool(c: ToolCall, cwd: string, signal: AbortSignal): Promise<string> {
+export async function runTool(c: ToolCall, cwd: string, signal: AbortSignal, pendingKills?: Set<() => void>): Promise<string> {
   if (signal.aborted) return "error: cancelado";
   try {
     switch (c.name) {
@@ -224,8 +257,8 @@ export async function runTool(c: ToolCall, cwd: string, signal: AbortSignal): Pr
       case "search": {
         const where = resolveInside(cwd, c.path);
         const hide = SENSITIVE.test(normPath(c.path)) ? [] : ["--glob", "!.env*", "--glob", "!*.pem", "--glob", "!*.key", "--glob", "!id_*", "--glob", "!*credentials*", "--glob", "!*secret*"];
-        return cap(await exec("rg", ["-n", "--no-heading", "-m", "50", ...hide, "--", String(c.pattern ?? ""), where], cwd, signal)
-          .then((r) => r.startsWith("error:") ? exec("grep", ["-rnE", "--exclude-dir=node_modules", "--exclude-dir=.git", "--", String(c.pattern ?? ""), where], cwd, signal) : r));
+        return cap(await exec("rg", ["-n", "--no-heading", "-m", "50", ...hide, "--", String(c.pattern ?? ""), where], cwd, signal, pendingKills)
+          .then((r) => r.startsWith("error:") ? exec("grep", ["-rnE", "--exclude-dir=node_modules", "--exclude-dir=.git", "--", String(c.pattern ?? ""), where], cwd, signal, pendingKills) : r));
       }
       case "write_file": {
         const f = resolveInside(cwd, c.path);
@@ -245,10 +278,10 @@ export async function runTool(c: ToolCall, cwd: string, signal: AbortSignal): Pr
         return `editado ${c.path}`;
       }
       case "run":
-        return cap(await exec(process.platform === "win32" ? "cmd" : "bash", process.platform === "win32" ? ["/c", String(c.command)] : ["-lc", String(c.command)], cwd, signal));
+        return cap(await exec(process.platform === "win32" ? "cmd" : "bash", process.platform === "win32" ? ["/c", String(c.command)] : ["-lc", String(c.command)], cwd, signal, pendingKills));
       case "gh": {
         if (!Array.isArray(c.args)) return `error: "args" debe ser una lista`;
-        return cap(await exec("gh", c.args.map(String), cwd, signal));
+        return cap(await exec("gh", c.args.map(String), cwd, signal, pendingKills));
       }
       default:
         return `error: herramienta desconocida "${c.name}"`;

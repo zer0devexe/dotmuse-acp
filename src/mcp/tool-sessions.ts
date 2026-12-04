@@ -2,7 +2,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { safeEqual } from "../secure.js";
-import { needsPermission, runTool, type ToolCall } from "../tools.js";
+import { needsPermission, runTool, TOOL_PROCESS_GRACE_MS, type ToolCall } from "../tools.js";
 
 const MAX_ARGUMENT_BYTES = 64 * 1024;
 const MAX_SESSION_ID_LENGTH = 256;
@@ -78,11 +78,15 @@ type ToolSession = ToolCredentials & {
 };
 
 export class ToolSessions {
-  private sessions = new Map<string, ToolSession>();
+  private readonly sessions = new Map<string, ToolSession>();
+  private readonly calls = new Set<Promise<ToolResult>>();
+  private readonly pendingKills = new Set<() => void>();
+  private closing?: Promise<void>;
 
   constructor(private permissionTimeoutMs: number) {}
 
   register(sessionId: unknown, cwd: unknown): ToolCredentials | { error: string } {
+    if (this.closing) return { error: "El daemon MCP se está cerrando." };
     if (!validSessionId(sessionId) || typeof cwd !== "string" || !path.isAbsolute(cwd)) {
       return { error: "Se requieren un sessionId válido y un cwd absoluto." };
     }
@@ -120,8 +124,20 @@ export class ToolSessions {
     session.wake?.();
   }
 
-  close() {
+  close(): Promise<void> {
+    return this.closing ??= this.drain();
+  }
+
+  private async drain() {
     for (const [id, session] of this.sessions) this.remove(id, session);
+    if (this.calls.size) {
+      let timer: NodeJS.Timeout | undefined;
+      const deadline = new Promise<void>((resolve) => { timer = setTimeout(resolve, TOOL_PROCESS_GRACE_MS); });
+      await Promise.race([Promise.allSettled(this.calls), deadline]);
+      clearTimeout(timer);
+    }
+    // These can outlive their calls, so sweep even if there were no calls left to await.
+    for (const forceKill of this.pendingKills) forceKill();
   }
 
   private get(registration: ToolRegistration): ToolSession | undefined {
@@ -242,7 +258,13 @@ export class ToolSessions {
     if (session.events.length + session.active.size * 2 + 3 > MAX_QUEUED_EVENTS) return result("Hay demasiadas llamadas MCP pendientes en esta sesión.", true);
     const signal = requestSignal ? AbortSignal.any([requestSignal, session.abort.signal]) : session.abort.signal;
     if (signal.aborted) return result("Llamada MCP cancelada.", true);
-    const call: ToolCall = { ...input, name };
+    const execution = this.execute(session, { ...input, name }, signal);
+    this.calls.add(execution);
+    try { return await execution; }
+    finally { this.calls.delete(execution); }
+  }
+
+  private async execute(session: ToolSession, call: ToolCall, signal: AbortSignal): Promise<ToolResult> {
     const toolCallId = randomUUID();
     const permissionDeadline = needsPermission(call) ? Date.now() + this.permissionTimeoutMs : undefined;
     session.active.add(toolCallId);
@@ -258,7 +280,7 @@ export class ToolSessions {
     }
     session.lastCallAt = Date.now();
     this.emit(session, { type: "running", toolCallId });
-    const output = await runTool(call, session.cwd, signal);
+    const output = await runTool(call, session.cwd, signal, this.pendingKills);
     const failed = signal.aborted || output.startsWith("error:");
     this.finish(session, toolCallId, output, failed);
     return result(output, failed);

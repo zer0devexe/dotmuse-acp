@@ -111,7 +111,7 @@ export class Daemon {
   }
 
   async close() {
-    this.tools.close();
+    await this.tools.close();
     for (const s of [this.mcp, this.ipc]) if (s) { s.closeAllConnections(); await new Promise((r) => s.close(r)); }
   }
 
