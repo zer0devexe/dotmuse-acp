@@ -786,6 +786,14 @@ async function prewarm() {
   }
 }
 
+/** Forgets a throwaway session (a delegated task): closes its own tab and drops its saved chat URL. */
+async function releaseSession(sessionId: string) {
+  const entry = sessionEntries.get(sessionId);
+  sessionEntries.delete(sessionId);
+  conversations.delete(kind, sessionId);
+  if (entry?.isolated && entry.page && !entry.page.isClosed()) await entry.page.close().catch(() => {});
+}
+
 const didSessionSwitch = (sessionId: string, cwd: string) => sharedTracker.didSwitch(sessionId, cwd);
 const recordSharedSession = (sessionId: string, cwd: string) => sharedTracker.record(sessionId, cwd);
 
@@ -799,6 +807,7 @@ return {
   prewarm,
   sendAndStream,
   runTurn,
+  releaseSession,
   didSessionSwitch,
   recordSharedSession,
 };

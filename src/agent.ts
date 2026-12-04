@@ -7,8 +7,9 @@ import { toDotText, AVAILABLE_COMMANDS } from "./prompt.js";
 import { backend, closeContext, DOTS_NAME, parseMs, RESPONSE_TIMEOUT_MS, type SendOptions } from "./browser.js";
 import { promptViaDaemon, registerToolSession, type ToolSessionClient } from "./mcp/client.js";
 import { PROJECT_TOOLS, type ToolActivity, type ToolEvent } from "./mcp/tool-sessions.js";
-import { TOOLS_ENABLED, MAX_TOOL_STEPS, toolInstructions, parseToolCalls, runTool, formatResults, needsPermission, toolKind, toolTitle, type ToolCall } from "./tools.js";
+import { TOOLS_ENABLED, MAX_TOOL_STEPS, toolInstructions, parseToolCalls, runTool, formatResults, needsPermission, toolKind, toolTitle, isDelegateTool, delegateGuide, type TeamInfo, type ToolCall } from "./tools.js";
 import { KeyedLock } from "./sessions.js";
+import { cancelDelegations, runDelegateTool, MAX_ACTIVE_DELEGATIONS, MAX_DELEGATE_DEPTH, type Delegation, type DelegateRunHooks, type DelegationHost } from "./delegate.js";
 
 /** The assistants offered in the client's model picker, each driving its own web chat. */
 /**
@@ -48,8 +49,31 @@ const MCP = (process.env.DOTS_TRANSPORT ?? configTransport()) === "mcp-events";
 const MCP_TOOLS = process.env.DOTS_MCP_TOOLS;
 /** Test mode (see test/README.md): no browser, echo the prompt back. */
 const FAKE = process.env.DOTS_ACP_FAKE === "1";
+/** Test mode: scripted replies (SCRIPT:[...] in the first message of a session) and the text tool loop. */
+const FAKE_AGENT = FAKE && process.env.DOTS_ACP_FAKE_AGENT === "1";
+/** Test mode: backends whose fake chat is shared by every session (like the real Dot). Default: all. */
+const FAKE_SHARED = new Set((process.env.DOTS_ACP_FAKE_SHARED ?? "chatgpt,meta").split(",").map((b) => b.trim()));
+type FakeStep = string | { reply: string; delay?: number };
+const fakeScripts = new Map<string, FakeStep[]>();
+/**
+ * Scripted fake assistant: the first message of a session may carry a line `SCRIPT:[step, ...]`; each
+ * later send answers with the next step ("$ECHO" inside a step is replaced by the message received).
+ */
+function fakeScriptReply(sessionId: string, msg: string): { reply: string; delay?: number } {
+  let steps = fakeScripts.get(sessionId);
+  if (!steps) {
+    const m = /^SCRIPT:(.*)$/m.exec(msg);
+    try { steps = m ? JSON.parse(m[1]) : undefined; } catch {}
+    if (!Array.isArray(steps)) return { reply: msg };
+    fakeScripts.set(sessionId, steps);
+  }
+  const step = steps.shift();
+  if (step === undefined) return { reply: "(fin del guion)" };
+  const { reply, delay } = typeof step === "string" ? { reply: step, delay: 0 } : step;
+  return { reply: reply.split("$ECHO").join(msg), delay };
+}
 async function fakeTurn(
-  text: string,
+  text: string | { reply: string; delay?: number },
   onChunk: (t: string) => void,
   signal: AbortSignal,
   opts?: SendOptions,
@@ -59,10 +83,11 @@ async function fakeTurn(
       const t = setTimeout(r, ms);
       signal.addEventListener("abort", () => { clearTimeout(t); r(); }, { once: true });
     });
-  const delay = Number(process.env.DOTS_ACP_FAKE_DELAY_MS ?? 0);
+  const { reply, delay: stepDelay = 0 } = typeof text === "string" ? { reply: text } : text;
+  const delay = Number(process.env.DOTS_ACP_FAKE_DELAY_MS ?? 0) + stepDelay;
   if (delay > 0) await sleepAbortable(delay);
   if (signal.aborted) return "cancelled";
-  onChunk(text);
+  onChunk(reply);
   if (opts?.toolActivity) {
     const toolQuietMs = parseMs(process.env.DOTS_MCP_TOOL_QUIET_MS, 0);
     while (!signal.aborted) {
@@ -93,7 +118,24 @@ import { DATA_DIR } from "./paths.js";
 import { StringDecoder } from "node:string_decoder";
 import { BACKEND, type Backend } from "./selectors.js";
 
-export type Session = { assistant: string; abort?: AbortController; busy: Promise<unknown>; cwd: string; primed: Set<string>; alwaysAllow: Set<string> };
+export type Session = {
+  assistant: string; abort?: AbortController; busy: Promise<unknown>; cwd: string; primed: Set<string>; alwaysAllow: Set<string>;
+  /** 0 for client sessions, 1 for the internal session of a delegated task. */
+  depth?: number;
+  /** Tasks this session handed to other assistants (see delegate.ts). */
+  delegations?: Map<string, Delegation>;
+  delegateSeq?: number;
+  /** While a turn runs: the backend whose web conversation it holds and whether other sessions share it. */
+  holding?: { backend: Backend; shared: boolean };
+};
+const newSession = (assistant: string, cwd: string): Session =>
+  ({ assistant, busy: Promise.resolve(), cwd, primed: new Set(), alwaysAllow: new Set(), depth: 0, delegations: new Map(), delegateSeq: 0 });
+const delegationHost = (s: Session): DelegationHost => {
+  s.depth ??= 0;
+  s.delegations ??= new Map();
+  s.delegateSeq ??= 0;
+  return s as DelegationHost;
+};
 const sessions = new Map<string, Session>();
 const fakeLock = new KeyedLock();
 
@@ -126,7 +168,7 @@ function tapStdin() {
 function openSession(client: any, sessionId: string, cwd?: string): string {
   const dir = typeof cwd === "string" && cwd ? cwd : process.cwd();
   const s = sessions.get(sessionId);
-  if (!s) sessions.set(sessionId, { assistant: DEFAULT_ASSISTANT, busy: Promise.resolve(), cwd: dir, primed: new Set(), alwaysAllow: new Set() });
+  if (!s) sessions.set(sessionId, newSession(DEFAULT_ASSISTANT, dir));
   else if (cwd) s.cwd = dir;
   setTimeout(() => {
     void client?.notify?.("session/update", {
@@ -144,6 +186,11 @@ export type AgentLoopOptions = {
   contextSwitched?: boolean;
   /** Called once the first step of this turn actually reached the assistant. */
   onFirstStepSent?: () => void;
+  /** Delegate tools for this session: who it can delegate to ("delegated" when it is itself a delegated task) and the runner. */
+  team?: TeamInfo | "delegated";
+  delegate?: (call: ToolCall, signal: AbortSignal) => Promise<string>;
+  /** Called before each message sent to the assistant (each tool round). */
+  onStep?: () => void;
 };
 
 /** Brief context-switch reminder sent when a shared web chat (e.g. ChatGPT Dot) changes ACP session/project. */
@@ -185,7 +232,8 @@ async function approve(client: any, sessionId: string, s: Session, call: ToolCal
 }
 
 /** Relay tool updates and permission decisions while the Dot uses its native MCP connector. */
-function startToolBridge(client: AgentContext, sessionId: string, s: Session, ipc: ToolSessionClient, signal: AbortSignal) {
+function startToolBridge(client: AgentContext, sessionId: string, s: Session, ipc: ToolSessionClient, signal: AbortSignal,
+  execute?: (call: ToolCall, signal: AbortSignal) => Promise<string>) {
   const stop = new AbortController();
   const active = new Map<string, AbortController>();
   let lastCallAt: number | null = null;
@@ -224,6 +272,17 @@ function startToolBridge(client: AgentContext, sessionId: string, s: Session, ip
         }
         case "running":
           update({ sessionUpdate: "tool_call_update", toolCallId, status: "in_progress" });
+          break;
+        case "execute":
+          // Delegate tools run here, where the ACP session lives; the daemon waits for /tools/result.
+          // If the MCP request gives up first, a delegated task keeps running for delegate_status.
+          void (async () => {
+            let output: string;
+            try { output = execute ? await execute(event.call, signal) : "error: delegate no está disponible en esta sesión"; }
+            catch (e: any) { output = `error: ${e?.message ?? e}`; }
+            try { await ipc.result(toolCallId, output, output.startsWith("error:"), stop.signal); }
+            catch (e: any) { if (!stop.signal.aborted) log("resultado MCP falló:", e?.message ?? e); }
+          })();
           break;
         case "finished":
           active.get(toolCallId)?.abort();
@@ -290,13 +349,14 @@ export async function agentLoop(
   const update = (u: any) => void client.notify("session/update", { sessionId, update: u });
   let msg = text;
   if (!s.primed.has(assistantId)) {
-    msg = `${toolInstructions(s.cwd)}\n\n---\n\n${text}`;
+    msg = `${toolInstructions(s.cwd, opts?.team)}\n\n---\n\n${text}`;
   } else if (opts?.contextSwitched) {
     msg = `${sessionSwitchNotice(sessionId, s.cwd)}\n\n---\n\n${text}`;
   }
   for (let step = 0; ; step++) {
     if (signal.aborted) return "cancelled";
     let reply = "";
+    opts?.onStep?.();
     const reason = await turn(msg, (c) => { reply += c; onChunk(c); });
     if (step === 0 && (reason === "end_turn" || reply.length > 0)) {
       s.primed.add(assistantId);
@@ -320,7 +380,9 @@ export async function agentLoop(
       }
       if (decision === "always") s.alwaysAllow.add(call.name);
       update({ sessionUpdate: "tool_call_update", toolCallId, status: "in_progress" });
-      const output = await runTool(call, s.cwd, signal);
+      const output = isDelegateTool(call)
+        ? opts?.delegate ? await opts.delegate(call, signal) : `error: herramienta desconocida "${call.name}"`
+        : await runTool(call, s.cwd, signal);
       log(`herramienta ${call.name}: ${output.length} caracteres`);
       update({ sessionUpdate: "tool_call_update", toolCallId, status: output.startsWith("error:") ? "failed" : "completed",
         content: [{ type: "content", content: { type: "text", text: output.slice(0, 4000) } }] });
@@ -331,9 +393,183 @@ export async function agentLoop(
   }
 }
 
+const registering = new Set<Promise<ToolSessionClient | undefined>>();
+const toolBridges = new Set<ReturnType<typeof startToolBridge>>();
+/** MCP Events turns all go to the one Dot conversation: one at a time per process, like the shared browser tab. */
+const mcpEventsLock = new KeyedLock();
+
+type TurnHooks = {
+  /** The turn got its web conversation; `shared` when other sessions write to it too. */
+  onConversation?: (shared: boolean) => void;
+  /** Called before each message sent to the assistant. */
+  onStep?: () => void;
+};
+
+/** Public name of each assistant for "assistant" in delegate, whatever ids the client uses. */
+const teamId = (a: (typeof ASSISTANTS)[number]) => (a.backend === "chatgpt" ? "friday" : "jarvis");
+function teamInfo(s: Session): TeamInfo | "delegated" {
+  if ((s.depth ?? 0) >= MAX_DELEGATE_DEPTH) return "delegated";
+  return {
+    self: assistant(s.assistant).name, maxActive: MAX_ACTIVE_DELEGATIONS,
+    members: ASSISTANTS.map((a) => ({ id: teamId(a), name: a.name, site: a.backend === "chatgpt" ? "ChatGPT" : "Meta" })),
+  };
+}
+const squash = (v: string) => v.toLowerCase().replace(/[^a-z0-9]/g, "");
+function resolveDelegateTarget(v: unknown) {
+  if (typeof v !== "string" || !v.trim()) return;
+  const key = v.trim().toLowerCase();
+  const a = ASSISTANTS.find((x) => x.id === resolveId(key)) ?? ASSISTANTS.find((x) => squash(x.name) === squash(key));
+  return a && { id: a.id, name: a.name };
+}
+
+/**
+ * The ACP client as seen by a delegated task: its tool calls and permission requests go to the
+ * delegating chat, titled with the assistant's name; its own text is collected, not streamed.
+ */
+function delegateClient(client: any, parentId: string, name: string) {
+  const titled = (title: unknown) => `${name} › ${String(title ?? "")}`;
+  return {
+    notify(method: string, params: any): Promise<void> {
+      const u = params?.update;
+      if (method !== "session/update" || (u?.sessionUpdate !== "tool_call" && u?.sessionUpdate !== "tool_call_update")) return Promise.resolve();
+      return client.notify(method, { ...params, sessionId: parentId, update: u.sessionUpdate === "tool_call" ? { ...u, title: titled(u.title) } : u });
+    },
+    request(method: string, params: any, opts?: any) {
+      const toolCall = params?.toolCall ? { ...params.toolCall, title: titled(params.toolCall.title) } : undefined;
+      return client.request(method, { ...params, sessionId: parentId, ...(toolCall ? { toolCall } : {}) }, opts);
+    },
+  };
+}
+
+/** Starts the internal session of a delegated task and returns the assistant's final answer. */
+async function runDelegation(client: any, parentId: string, parent: Session, d: Delegation, signal: AbortSignal, hooks: DelegateRunHooks) {
+  const target = assistant(d.assistant);
+  const childId = randomUUID();
+  // Same folder; "allow always" answers given in the delegating chat apply to its tasks too.
+  const child: Session = { ...newSession(target.id, parent.cwd), alwaysAllow: parent.alwaysAllow, depth: (parent.depth ?? 0) + 1 };
+  const from = assistant(parent.assistant).name;
+  const prompt = `[dots-acp] Encargo ${d.id} de ${from}, desde otra conversación de T3 Code en el mismo proyecto. Hazlo de forma autónoma; el usuario ve tus acciones y da los permisos en T3 Code. Termina con un resumen breve de lo que hiciste y lo que queda pendiente.\n\n${d.task}`;
+  log(`encargo ${d.id}: ${from} -> ${target.name} (sesión ${childId.slice(0, 8)})`);
+  let all = "", last = "";
+  try {
+    const reason = await runAssistantTurn(delegateClient(client, parentId, target.name), childId, child, prompt,
+      (c) => { all += c; last += c; }, signal, { onConversation: hooks.started, onStep: () => { last = ""; } });
+    return { reason, text: last.trim() || all.trim() };
+  } finally {
+    fakeScripts.delete(childId);
+    if (!FAKE && !(MCP && target.backend === "chatgpt")) await backend(target.backend).releaseSession(childId).catch(() => {});
+    log(`encargo ${d.id} terminado`);
+  }
+}
+
+/** delegate / delegate_status for session `s`, or undefined when it cannot use them. */
+function delegateTools(client: any, sessionId: string, s: Session) {
+  if (!TOOLS_ENABLED) return;
+  return (call: ToolCall, signal: AbortSignal) => runDelegateTool(delegationHost(s), call, signal, {
+    resolve: resolveDelegateTarget,
+    choices: ASSISTANTS.map(teamId),
+    blocksInline: (targetId) => {
+      const target = assistant(targetId);
+      if (!s.holding?.shared || s.holding.backend !== target.backend) return;
+      return `${target.name} comparte una sola conversación web y este turno la está usando, así que esperar aquí bloquearía el turno. Usa "wait": false (empezará cuando acabe este turno) o encárgaselo al otro asistente.`;
+    },
+    run: (d, signal, hooks) => runDelegation(client, sessionId, s, d, signal, hooks),
+  });
+}
+
+/** One full turn of session `s` (prompt plus every tool round), for a client chat or a delegated task. */
+async function runAssistantTurn(
+  client: any,
+  sessionId: string,
+  s: Session,
+  text: string,
+  onChunk: (t: string) => void,
+  signal: AbortSignal,
+  hooks?: TurnHooks,
+): Promise<"end_turn" | "cancelled"> {
+  const assistantId = s.assistant;
+  const assistantBackend = assistant(assistantId).backend;
+  const team = teamInfo(s);
+  const delegate = delegateTools(client, sessionId, s);
+  const hold = (shared: boolean) => {
+    s.holding = { backend: assistantBackend, shared };
+    hooks?.onConversation?.(shared);
+  };
+  const assistantTurn = async (turn: Turn, opts?: AgentLoopOptions) => {
+    if (TOOLS_ENABLED && assistantBackend === "chatgpt" && MCP_TOOLS !== "0" && (!FAKE || MCP_TOOLS === "1")) {
+      const pending = registerToolSession(sessionId, path.resolve(s.cwd), MCP_TOOLS === "1", true);
+      registering.add(pending);
+      let ipc: ToolSessionClient | undefined;
+      try { ipc = await pending; }
+      finally { registering.delete(pending); }
+      if (ipc) {
+        const bridge = startToolBridge(client, sessionId, s, ipc, signal, delegate);
+        toolBridges.add(bridge);
+        try {
+          if (signal.aborted) return "cancelled";
+          const names = PROJECT_TOOLS.map((tool) => tool.name).join(", ");
+          const notice = opts?.contextSwitched ? `${sessionSwitchNotice(sessionId, s.cwd)}\n\n` : "";
+          // Explain delegation once per chat; later turns just remind which tools exist.
+          const teamNote = typeof team === "object"
+            ? s.primed.has("delegate-guide") ? " Para repartir trabajo o pedir una revisión a otro asistente tienes delegate y delegate_status." : `\n\n${delegateGuide(team)}`
+            : " Estás haciendo un encargo de otro asistente: no uses delegate y termina con un resumen de lo que hiciste y lo que queda pendiente.";
+          s.primed.delete(assistantId);
+          hooks?.onStep?.();
+          const reason = await turn(
+            `${notice}[dots-acp] Usa las herramientas MCP de dots-acp (${names}) con toolToken=${ipc.toolToken} en cada llamada de este turno.${teamNote}\n\n${text}`,
+            onChunk,
+            { toolActivity: bridge.activity },
+          );
+          if (reason === "end_turn") {
+            opts?.onFirstStepSent?.();
+            if (typeof team === "object") s.primed.add("delegate-guide");
+          }
+          return reason;
+        } finally {
+          await bridge.close();
+          toolBridges.delete(bridge);
+        }
+      }
+    }
+    if (!TOOLS_ENABLED || (FAKE && !FAKE_AGENT)) {
+      hooks?.onStep?.();
+      return turn(text, onChunk);
+    }
+    return agentLoop(client, sessionId, s, assistantId, text, turn, onChunk, signal, { ...opts, team, delegate, onStep: hooks?.onStep });
+  };
+  try {
+    if (MCP && assistantBackend === "chatgpt") {
+      // Signed MCP Events: the Dot answers through t3_reply and needs the session registered for tools too.
+      return (await mcpEventsLock.withLock("chatgpt", signal, () => {
+        hold(true);
+        return assistantTurn((t, cb) => mcpTurn(sessionId, t, cb, signal));
+      })) ?? "cancelled";
+    }
+    if (FAKE) {
+      const shared = FAKE_SHARED.has(assistantBackend);
+      return (await fakeLock.withLock(shared ? `shared:${assistantBackend}` : `session:${sessionId}`, signal, () => {
+        hold(shared);
+        return assistantTurn((t, cb, sendOpts) => fakeTurn(FAKE_AGENT ? fakeScriptReply(sessionId, t) : t, cb, signal, sendOpts));
+      })) ?? "cancelled";
+    }
+    const b = backend(assistantBackend);
+    return await b.runTurn(sessionId, signal, async (conv) => {
+      hold(!conv.isolated);
+      const turn: Turn = (t, cb, sendOpts) => conv.send(t, cb, signal, sendOpts);
+      const contextSwitched = !conv.isolated && b.didSessionSwitch(sessionId, s.cwd);
+      return assistantTurn(turn, {
+        contextSwitched,
+        onFirstStepSent: () => {
+          if (!conv.isolated) b.recordSharedSession(sessionId, s.cwd);
+        },
+      });
+    });
+  } finally {
+    s.holding = undefined;
+  }
+}
+
 export async function runAgent(shutdown = new AbortController().signal) {
-  const registering = new Set<Promise<ToolSessionClient | undefined>>();
-  const toolBridges = new Set<ReturnType<typeof startToolBridge>>();
   const app = agent({ name: "dots-acp" })
     .onRequest("initialize", () => {
       // Prewarm the browser safely so the first prompt doesn't pay for launch latency.
@@ -367,8 +603,6 @@ export async function runAgent(shutdown = new AbortController().signal) {
       const run = s.busy.then(async () => { try {
         if (requestSignal.aborted || shutdown.aborted) return { stopReason: "cancelled" as const };
         s.abort = new AbortController();
-        const assistantId = s.assistant;
-        const assistantBackend = assistant(assistantId).backend;
         const onChunk = (chunk: string) => {
           void client.notify("session/update", {
             sessionId,
@@ -376,55 +610,12 @@ export async function runAgent(shutdown = new AbortController().signal) {
           });
         };
         const signal = AbortSignal.any([s.abort.signal, requestSignal, shutdown]);
-        const assistantTurn = async (turn: Turn, opts?: AgentLoopOptions) => {
-          if (TOOLS_ENABLED && assistantBackend === "chatgpt" && MCP_TOOLS !== "0" && (!FAKE || MCP_TOOLS === "1")) {
-            const pending = registerToolSession(sessionId, path.resolve(s.cwd), MCP_TOOLS === "1");
-            registering.add(pending);
-            let ipc: ToolSessionClient | undefined;
-            try { ipc = await pending; }
-            finally { registering.delete(pending); }
-            if (ipc) {
-              const bridge = startToolBridge(client, sessionId, s, ipc, signal);
-              toolBridges.add(bridge);
-              try {
-                if (signal.aborted) return "cancelled";
-                const names = PROJECT_TOOLS.map((tool) => tool.name).join(", ");
-                const notice = opts?.contextSwitched ? `${sessionSwitchNotice(sessionId, s.cwd)}\n\n` : "";
-                s.primed.delete(assistantId);
-                const reason = await turn(
-                  `${notice}[dots-acp] Usa las herramientas MCP de dots-acp (${names}) con toolToken=${ipc.toolToken} en cada llamada de este turno.\n\n${text}`,
-                  onChunk,
-                  { toolActivity: bridge.activity },
-                );
-                if (reason === "end_turn") opts?.onFirstStepSent?.();
-                return reason;
-              } finally {
-                await bridge.close();
-                toolBridges.delete(bridge);
-              }
-            }
-          }
-          return !TOOLS_ENABLED || FAKE ? turn(text, onChunk) : agentLoop(client, sessionId, s, assistantId, text, turn, onChunk, signal, opts);
-        };
+        // Cancelling this chat also cancels the tasks it delegated, waited for or not.
+        const cancelChildren = () => cancelDelegations(delegationHost(s));
+        signal.addEventListener("abort", cancelChildren, { once: true });
         let reason: "end_turn" | "cancelled";
-        if (MCP && assistantBackend === "chatgpt") {
-          // Signed MCP Events: the Dot answers through t3_reply and needs the session registered for tools too.
-          reason = await assistantTurn((t, cb) => mcpTurn(sessionId, t, cb, signal));
-        } else if (FAKE) {
-          reason = (await fakeLock.withLock(assistantId, signal, () => assistantTurn((t, cb, sendOpts) => fakeTurn(t, cb, signal, sendOpts)))) ?? "cancelled";
-        } else {
-          const b = backend(assistantBackend);
-          reason = await b.runTurn(sessionId, signal, async (conv) => {
-            const turn: Turn = (t, cb, sendOpts) => conv.send(t, cb, signal, sendOpts);
-            const contextSwitched = !conv.isolated && b.didSessionSwitch(sessionId, s.cwd);
-            return assistantTurn(turn, {
-              contextSwitched,
-              onFirstStepSent: () => {
-                if (!conv.isolated) b.recordSharedSession(sessionId, s.cwd);
-              },
-            });
-          });
-        }
+        try { reason = await runAssistantTurn(client, sessionId, s, text, onChunk, signal); }
+        finally { signal.removeEventListener("abort", cancelChildren); }
         s.abort = undefined;
         return { stopReason: reason };
       } catch (e: any) { s.abort = undefined; log("turno falló:", e?.message ?? e); throw e; }
@@ -458,7 +649,9 @@ export async function runAgent(shutdown = new AbortController().signal) {
       throw RequestError.methodNotFound?.(method) ?? new Error(`method not found: ${method}`);
     })
     .onNotification("session/cancel", async ({ params }) => {
-      sessions.get(params.sessionId)?.abort?.abort();
+      const s = sessions.get(params.sessionId);
+      s?.abort?.abort();
+      if (s) cancelDelegations(delegationHost(s));
     });
 
   const stream = ndJsonStream(
@@ -472,6 +665,9 @@ export async function runAgent(shutdown = new AbortController().signal) {
   log("ACP listo (stdio)");
   await conn.closed;
   shutdown.removeEventListener("abort", stop);
+  const children = [...sessions.values()].flatMap((s) => [...(s.delegations?.values() ?? [])]);
+  for (const s of sessions.values()) cancelDelegations(delegationHost(s));
+  await Promise.race([Promise.allSettled(children.map((d) => d.done)), new Promise((r) => setTimeout(r, 5000).unref())]);
   await Promise.allSettled(registering);
   await Promise.all([...toolBridges].map((bridge) => bridge.close()));
   await closeContext();
