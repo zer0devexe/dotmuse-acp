@@ -346,8 +346,8 @@ test("MCP tool activity from daemon holds turn open while active and for mcpTool
       body: JSON.stringify({ sessionId, cwd }),
       signal: AbortSignal.timeout(5000),
     });
-    const { registrationId } = (await res.json()) as { registrationId: string };
-    return new ToolSessionClient("ipc-tok", { sessionId, registrationId }, ipcPort);
+    const { registrationId, toolToken } = (await res.json()) as { registrationId: string; toolToken: string };
+    return new ToolSessionClient("ipc-tok", { sessionId, registrationId }, toolToken, ipcPort);
   };
 
   const fake = createStreamableFakeBrowser();
@@ -400,7 +400,7 @@ test("MCP tool activity from daemon holds turn open while active and for mcpTool
     setTimeout(() => {
       mcpCallPromise = rpc("tools/call", {
         name: "write_file",
-        arguments: { sessionId, path: "result.txt", content: "ok" },
+        arguments: { toolToken: client.toolToken, path: "result.txt", content: "ok" },
       });
     }, 45);
   });
@@ -480,8 +480,8 @@ test("live /tools/status confirmation prevents closing when an MCP call starts b
       body: JSON.stringify({ sessionId, cwd }),
       signal: AbortSignal.timeout(5000),
     });
-    const { registrationId } = (await res.json()) as { registrationId: string };
-    return new ToolSessionClient("ipc-tok", { sessionId, registrationId }, ipcPort);
+    const { registrationId, toolToken } = (await res.json()) as { registrationId: string; toolToken: string };
+    return new ToolSessionClient("ipc-tok", { sessionId, registrationId }, toolToken, ipcPort);
   };
 
   const fake = createStreamableFakeBrowser();
@@ -519,7 +519,7 @@ test("live /tools/status confirmation prevents closing when an MCP call starts b
     setTimeout(() => {
       mcpCallPromise = rpc("tools/call", {
         name: "write_file",
-        arguments: { sessionId, path: "race.txt", content: "caught" },
+        arguments: { toolToken: client.toolToken, path: "race.txt", content: "caught" },
       });
     }, 50);
   });

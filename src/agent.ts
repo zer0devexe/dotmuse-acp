@@ -376,7 +376,7 @@ export async function runAgent(shutdown = new AbortController().signal) {
           });
         };
         const signal = AbortSignal.any([s.abort.signal, requestSignal, shutdown]);
-        const browserTurn = async (turn: Turn, opts?: AgentLoopOptions) => {
+        const assistantTurn = async (turn: Turn, opts?: AgentLoopOptions) => {
           if (TOOLS_ENABLED && assistantBackend === "chatgpt" && MCP_TOOLS !== "0" && (!FAKE || MCP_TOOLS === "1")) {
             const pending = registerToolSession(sessionId, path.resolve(s.cwd), MCP_TOOLS === "1");
             registering.add(pending);
@@ -392,7 +392,7 @@ export async function runAgent(shutdown = new AbortController().signal) {
                 const notice = opts?.contextSwitched ? `${sessionSwitchNotice(sessionId, s.cwd)}\n\n` : "";
                 s.primed.delete(assistantId);
                 const reason = await turn(
-                  `${notice}[dots-acp] Usa las herramientas MCP de dots-acp (${names}) con sessionId=${sessionId}.\n\n${text}`,
+                  `${notice}[dots-acp] Usa las herramientas MCP de dots-acp (${names}) con toolToken=${ipc.toolToken} en cada llamada de este turno.\n\n${text}`,
                   onChunk,
                   { toolActivity: bridge.activity },
                 );
@@ -409,15 +409,15 @@ export async function runAgent(shutdown = new AbortController().signal) {
         let reason: "end_turn" | "cancelled";
         if (MCP && assistantBackend === "chatgpt") {
           // Signed MCP Events: the Dot answers through t3_reply and needs the session registered for tools too.
-          reason = await browserTurn((t, cb) => mcpTurn(sessionId, t, cb, signal));
+          reason = await assistantTurn((t, cb) => mcpTurn(sessionId, t, cb, signal));
         } else if (FAKE) {
-          reason = (await fakeLock.withLock(assistantId, signal, () => browserTurn((t, cb, sendOpts) => fakeTurn(t, cb, signal, sendOpts)))) ?? "cancelled";
+          reason = (await fakeLock.withLock(assistantId, signal, () => assistantTurn((t, cb, sendOpts) => fakeTurn(t, cb, signal, sendOpts)))) ?? "cancelled";
         } else {
           const b = backend(assistantBackend);
           reason = await b.runTurn(sessionId, signal, async (conv) => {
             const turn: Turn = (t, cb, sendOpts) => conv.send(t, cb, signal, sendOpts);
             const contextSwitched = !conv.isolated && b.didSessionSwitch(sessionId, s.cwd);
-            return browserTurn(turn, {
+            return assistantTurn(turn, {
               contextSwitched,
               onFirstStepSent: () => {
                 if (!conv.isolated) b.recordSharedSession(sessionId, s.cwd);

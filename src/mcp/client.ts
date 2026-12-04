@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { CONFIG_DIR } from "../paths.js";
 import { IPC_PORT, loadOrCreateIpcToken } from "./daemon.js";
-import { TOOL_POLL_MS, type ToolActivity, type ToolEvent, type ToolEvents, type ToolRegistration } from "./tool-sessions.js";
+import { TOOL_POLL_MS, validToolToken, type ToolActivity, type ToolCredentials, type ToolEvent, type ToolEvents, type ToolRegistration } from "./tool-sessions.js";
 
 const IPC_TIMEOUT_MS = 2000;
 
@@ -22,7 +22,12 @@ export class ToolSessionClient {
   private cursor = 0;
   private lastActivity: ToolActivity = { activeCalls: 0, lastCallAt: null };
 
-  constructor(private token: string, private registration: ToolRegistration, private ipcPort = IPC_PORT) {}
+  constructor(
+    private token: string,
+    private registration: ToolRegistration,
+    readonly toolToken: string,
+    private ipcPort = IPC_PORT,
+  ) {}
 
   get activity(): ToolActivity {
     return { ...this.lastActivity };
@@ -75,9 +80,11 @@ export async function registerToolSession(sessionId: string, cwd: string, requir
   if (!token && !required) return;
   if (!token) throw new Error("Falta el token IPC. Arranca ‘dots-acp serve’ y comparte su carpeta de configuración o DOTS_IPC_TOKEN.");
   try {
-    const { registrationId } = await postIpc<{ registrationId: string }>(token, "register", { sessionId, cwd }, AbortSignal.timeout(IPC_TIMEOUT_MS));
-    if (typeof registrationId !== "string") throw new Error("Respuesta de registro IPC no válida.");
-    return new ToolSessionClient(token, { sessionId, registrationId });
+    const { registrationId, toolToken } = await postIpc<ToolCredentials>(token, "register", { sessionId, cwd }, AbortSignal.timeout(IPC_TIMEOUT_MS));
+    if (typeof registrationId !== "string" || !validToolToken(toolToken)) {
+      throw new Error("Respuesta de registro IPC no válida. Comprueba que el agente y el daemon tienen la misma versión.");
+    }
+    return new ToolSessionClient(token, { sessionId, registrationId }, toolToken);
   } catch (e: any) {
     if (required) throw new Error(`No se pudo registrar la sesión para herramientas MCP. Comprueba ‘dots-acp serve’ y el token IPC (${e?.message ?? e}).`);
   }

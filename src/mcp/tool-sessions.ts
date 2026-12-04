@@ -1,6 +1,7 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { safeEqual } from "../secure.js";
 import { needsPermission, runTool, type ToolCall } from "../tools.js";
 
 const MAX_ARGUMENT_BYTES = 64 * 1024;
@@ -15,8 +16,8 @@ const line: Field = { type: "integer", minimum: 1 };
 
 function tool(name: string, description: string, properties: Record<string, Field>, required: string[] = []) {
   return { name, description, inputSchema: {
-    type: "object", properties: { sessionId: string, ...properties },
-    required: ["sessionId", ...required], additionalProperties: false,
+    type: "object", properties: { toolToken: string, ...properties },
+    required: ["toolToken", ...required], additionalProperties: false,
   } };
 }
 
@@ -44,11 +45,16 @@ function validSessionId(value: unknown): value is string {
   return typeof value === "string" && value.length <= MAX_SESSION_ID_LENGTH && value.trim().length > 0;
 }
 
+export function validToolToken(value: unknown): value is string {
+  return typeof value === "string" && /^[A-Za-z0-9_-]{32}$/.test(value);
+}
+
 type ToolResult = { content: { type: "text"; text: string }[]; isError?: true };
 function result(text: string, failed = false): ToolResult {
   return { content: [{ type: "text", text }], ...(failed ? { isError: true } : {}) };
 }
 
+export type ToolCredentials = { registrationId: string; toolToken: string };
 export type ToolRegistration = { sessionId: string; registrationId: string };
 export type ToolActivity = { activeCalls: number; lastCallAt: number | null };
 export type ToolEvent =
@@ -57,8 +63,7 @@ export type ToolEvent =
   | { type: "finished"; toolCallId: string; failed: boolean; output: string };
 export type ToolEvents = { cursor: number; events: ToolEvent[]; activity: ToolActivity };
 
-type ToolSession = {
-  registrationId: string;
+type ToolSession = ToolCredentials & {
   cwd: string;
   abort: AbortController;
   active: Set<string>;
@@ -75,7 +80,7 @@ export class ToolSessions {
 
   constructor(private permissionTimeoutMs: number) {}
 
-  register(sessionId: unknown, cwd: unknown): string | undefined {
+  register(sessionId: unknown, cwd: unknown): ToolCredentials | undefined {
     if (!validSessionId(sessionId) || typeof cwd !== "string" || !path.isAbsolute(cwd)) return;
     if (this.sessions.has(sessionId)) return;
     let realCwd: string;
@@ -84,11 +89,12 @@ export class ToolSessions {
       if (!fs.statSync(realCwd).isDirectory()) return;
     } catch { return; }
     const registrationId = randomUUID();
-    const session: ToolSession = { registrationId, cwd: realCwd, abort: new AbortController(),
+    const toolToken = randomBytes(24).toString("base64url");
+    const session: ToolSession = { registrationId, toolToken, cwd: realCwd, abort: new AbortController(),
       active: new Set(), lastCallAt: null, permissions: new Map(), events: [], cursor: 0 };
     this.sessions.set(sessionId, session);
     this.renew(sessionId, session);
-    return registrationId;
+    return { registrationId, toolToken };
   }
 
   private renew(sessionId: string, session: ToolSession) {
@@ -111,6 +117,12 @@ export class ToolSessions {
   private get(registration: ToolRegistration): ToolSession | undefined {
     const session = this.sessions.get(registration.sessionId);
     return session && session.registrationId === registration.registrationId ? session : undefined;
+  }
+
+  private findByToolToken(toolToken: string): ToolSession | undefined {
+    for (const session of this.sessions.values()) {
+      if (safeEqual(toolToken, session.toolToken)) return session;
+    }
   }
 
   private acknowledge(session: ToolSession, cursor: number): boolean {
@@ -205,12 +217,11 @@ export class ToolSessions {
   async call(name: string, args: unknown, requestSignal?: AbortSignal): Promise<ToolResult> {
     const schema = PROJECT_TOOLS.find((entry) => entry.name === name)?.inputSchema;
     if (!schema) return result(`Herramienta MCP desconocida: ${name}.`, true);
-    if (!args || typeof args !== "object" || Array.isArray(args)) return result("Se requieren argumentos MCP como objeto con sessionId.", true);
+    if (!args || typeof args !== "object" || Array.isArray(args)) return result("Se requieren argumentos MCP como objeto con toolToken.", true);
     if (Buffer.byteLength(JSON.stringify(args)) > MAX_ARGUMENT_BYTES) return result(`Los argumentos MCP superan ${MAX_ARGUMENT_BYTES} bytes.`, true);
-    const { sessionId, ...input } = args as Record<string, unknown>;
-    if (!validSessionId(sessionId)) return result("sessionId es obligatorio y debe identificar una sesión ACP.", true);
-    const session = this.sessions.get(sessionId);
-    if (!session) return result("Sesión ACP desconocida o inactiva. Usa el sessionId indicado en el turno actual de T3 Code.", true);
+    const { toolToken, ...input } = args as Record<string, unknown>;
+    const session = validToolToken(toolToken) ? this.findByToolToken(toolToken) : undefined;
+    if (!session) return result("toolToken no válido o caducado. Usa el toolToken indicado en el turno actual de T3 Code.", true);
     const fields: Record<string, Field> = schema.properties;
     if (schema.required.some((key) => !Object.hasOwn(args, key)) ||
       Object.entries(input).some(([key, value]) => !Object.hasOwn(fields, key) || !validField(fields[key], value))) {

@@ -262,9 +262,9 @@ export class Daemon {
     };
     switch (url) {
       case "/tools/register": {
-        const registrationId = this.tools.register(p.sessionId, p.cwd);
-        if (!registrationId) return send({ error: "Sesión en uso o sessionId/cwd no válidos." }, 409);
-        return send({ registrationId });
+        const credentials = this.tools.register(p.sessionId, p.cwd);
+        if (!credentials) return send({ error: "Sesión en uso o sessionId/cwd no válidos." }, 409);
+        return send(credentials);
       }
       case "/tools/poll": {
         const abort = new AbortController();
