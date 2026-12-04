@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, test } from "node:test";
 import {
   BIN_PATH,
   DIST_ENTRY_PATH,
+  REPO_ROOT,
   parseAndValidateJsonRpcLine,
   spawnAcpAgent,
 } from "./helpers/acp-stdio-client.mjs";
@@ -91,23 +94,34 @@ async function initializeAgent(client) {
 }
 
 describe("dots-acp ACP stdio conformance (DOTS_ACP_FAKE=1)", () => {
-  test("built binary and dist entrypoint exist and binary is executable", () => {
+  test("built entrypoint and launcher exist", () => {
     assert.ok(
       fs.existsSync(DIST_ENTRY_PATH),
       `Missing ${DIST_ENTRY_PATH}; run "npm run build" first`,
     );
     assert.ok(fs.existsSync(BIN_PATH), `Missing ${BIN_PATH}`);
-    assert.doesNotThrow(
-      () => fs.accessSync(BIN_PATH, fs.constants.X_OK),
-      `${BIN_PATH} must be executable`,
-    );
+    if (process.platform !== "win32") fs.accessSync(BIN_PATH, fs.constants.X_OK);
+  });
+
+  test("jarvis launcher defaults to the Muse assistant", async () => {
+    const client = spawnAcpAgent({
+      binPath: join(REPO_ROOT, "bin", "jarvis-acp.js"),
+      env: { DOTS_BACKEND: undefined },
+    });
+    try {
+      await initializeAgent(client);
+      const session = await client.call("session/new", { cwd: tmpdir(), mcpServers: [] });
+      assert.equal(session.configOptions.find((option) => option.id === "model")?.currentValue, "jarvis");
+    } finally {
+      await client.close();
+    }
   });
 
   test("rejects session/new before initialize and keeps stdout strictly JSON-RPC", async () => {
-    const client = spawnAcpAgent({ env: { DOTS_ACP_FAKE: "1" } });
+    const client = spawnAcpAgent({ lineEnding: "\r\n", env: { DOTS_ACP_FAKE: "1" } });
     try {
       const res = await client.request("session/new", {
-        cwd: "/tmp",
+        cwd: tmpdir(),
         mcpServers: [],
       });
 
@@ -124,17 +138,17 @@ describe("dots-acp ACP stdio conformance (DOTS_ACP_FAKE=1)", () => {
       assert.equal(exit.code, 0, `Expected clean exit code 0, got ${exit.code}`);
       client.assertStdoutPure();
     } finally {
-      if (client.child.exitCode === null) client.child.kill("SIGKILL");
+      if (client.child.exitCode === null && client.child.signalCode === null) client.child.kill("SIGKILL");
     }
   });
 
   test("initialize, session/new, session/prompt echo via session/update, and stdout purity", async () => {
-    const client = spawnAcpAgent({ env: { DOTS_ACP_FAKE: "1" } });
+    const client = spawnAcpAgent({ lineEnding: "\r\n", env: { DOTS_ACP_FAKE: "1" } });
     try {
       await initializeAgent(client);
 
       const created = await client.call("session/new", {
-        cwd: "/tmp",
+        cwd: tmpdir(),
         mcpServers: [],
       });
       assert.equal(typeof created.sessionId, "string", "session/new must return string sessionId");
@@ -196,7 +210,7 @@ describe("dots-acp ACP stdio conformance (DOTS_ACP_FAKE=1)", () => {
       );
       client.assertStdoutPure();
     } finally {
-      if (client.child.exitCode === null) client.child.kill("SIGKILL");
+      if (client.child.exitCode === null && client.child.signalCode === null) client.child.kill("SIGKILL");
     }
   });
 
@@ -211,7 +225,7 @@ describe("dots-acp ACP stdio conformance (DOTS_ACP_FAKE=1)", () => {
       await initializeAgent(client);
 
       const { sessionId } = await client.call("session/new", {
-        cwd: "/tmp",
+        cwd: tmpdir(),
         mcpServers: [],
       });
 
@@ -266,7 +280,7 @@ describe("dots-acp ACP stdio conformance (DOTS_ACP_FAKE=1)", () => {
       assert.equal(exit.code, 0, `Expected clean exit code 0, got ${exit.code}`);
       client.assertStdoutPure();
     } finally {
-      if (client.child.exitCode === null) client.child.kill("SIGKILL");
+      if (client.child.exitCode === null && client.child.signalCode === null) client.child.kill("SIGKILL");
     }
   });
 });

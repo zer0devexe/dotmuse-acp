@@ -23,10 +23,8 @@ export function verifySignature(secret: string, id: string, ts: string | number,
   });
 }
 
-export function safeEqual(a: string, b: string): boolean {
-  const x = Buffer.from(a), y = Buffer.from(b);
-  return x.length === y.length && timingSafeEqual(x, y);
-}
+export { safeEqual } from "../secure.js";
+import { safeEqual } from "../secure.js";
 
 export type PostResult = { ok: boolean; status: number; json?: any; error?: string };
 

@@ -8,6 +8,9 @@ export const IS_META = BACKEND === "meta";
 export const urlFor = (b: Backend) => process.env.DOTS_URL ?? (b === "meta" ? "https://muse.ai/" : "https://chatgpt.com/");
 export const CHATGPT_URL = urlFor(BACKEND);
 
+/** Quote text for Playwright's :has-text("...") (escapes backslashes, quotes and newlines). */
+export const quoteSelectorText = (s: string) => JSON.stringify(s);
+
 const chatgptSelectors = {
   /** Present only when logged in (the composer). */
   composer: 'div[role="textbox"][aria-label="Message"]:visible, .ProseMirror[contenteditable="true"]:visible, #prompt-textarea, div[contenteditable="true"][id="prompt-textarea"], textarea[data-testid="prompt-textarea"]',
@@ -28,8 +31,10 @@ const chatgptSelectors = {
   /** Login markers (shown when logged out). */
   loginButton: 'button[data-testid="login-button"], a[href*="/auth/login"]',
   /** Sidebar entry for the Dot, found by visible name. */
-  sidebarEntry: (name: string) =>
-    `nav a:has-text("${name.replace(/"/g, '\\"')}"), nav [role="link"]:has-text("${name.replace(/"/g, '\\"')}"), aside a:has-text("${name.replace(/"/g, '\\"')}")`,
+  sidebarEntry: (name: string) => {
+    const q = quoteSelectorText(name);
+    return `nav a:has-text(${q}), nav [role="link"]:has-text(${q}), aside a:has-text(${q})`;
+  },
 };
 
 /** muse.ai (Meta). Checked against the live page on 2026-12-04. */

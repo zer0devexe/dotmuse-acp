@@ -13,7 +13,7 @@
     "login": "node bin/dots-acp.js login",
     "start": "node bin/dots-acp.js",
     "serve": "node bin/dots-acp.js serve",
-    "test": "npm run build && node --test dist/__tests__/ test/*.test.mjs",
+    "test": "npm run build && node test/run.mjs",
     "postinstall": "playwright install chromium"
   },
   "engines": {
@@ -40,6 +40,7 @@
     "bin",
     "dist",
     "README.md",
+    "docs/windows.md",
     "LICENSE"
   ]
 }

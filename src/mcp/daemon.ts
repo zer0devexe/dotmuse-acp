@@ -1,12 +1,13 @@
 import http from "node:http";
 import fs from "node:fs";
-import os from "node:os";
+import { CONFIG_DIR } from "../paths.js";
 import path from "node:path";
 import { randomBytes, randomUUID } from "node:crypto";
 import { deliver, safeEqual, secretKey, verifyCallback } from "./webhook.js";
 import { log } from "../log.js";
+import { DEBUG, ensurePrivateDir, writePrivateFile } from "../secure.js";
 
-export const CONFIG_DIR = process.env.DOTS_CONFIG_DIR ?? path.join(os.homedir(), ".config", "dots-acp");
+export { CONFIG_DIR };
 export const IPC_PORT = Number(process.env.DOTS_IPC_PORT ?? 8788);
 const DEFAULT_TTL_MS = 24 * 3600_000;
 const MIN_TTL_MS = 60_000;
@@ -31,18 +32,28 @@ const REPLY_TOOL = {
 };
 
 export type Subscription = { id: string; name: string; arguments: unknown; url: string; secret: string; expiresAt: number | null };
-export type DaemonOptions = { token: string; stateDir: string; mcpPort: number; ipcPort: number; host?: string; verifyTimeoutMs?: number; retryBaseMs?: number };
+export type DaemonOptions = { token: string; ipcToken?: string; stateDir: string; mcpPort: number; ipcPort: number; host?: string; verifyTimeoutMs?: number; retryBaseMs?: number };
 
 class RpcError extends Error { constructor(public code: number, msg: string, public data?: unknown) { super(msg); } }
 
+/** Read a secret file in `dir` (0600) or create it with a random value. */
+function loadOrCreateSecret(dir: string, name: string): { token: string; created: boolean } {
+  const f = path.join(dir, name);
+  try { const t = fs.readFileSync(f, "utf8").trim(); if (t) return { token: t, created: false }; } catch {}
+  ensurePrivateDir(dir);
+  const token = randomBytes(24).toString("base64url");
+  writePrivateFile(f, token + "\n");
+  return { token, created: true };
+}
+
 export function loadOrCreateToken(dir = CONFIG_DIR): { token: string; created: boolean } {
   if (process.env.DOTS_MCP_TOKEN) return { token: process.env.DOTS_MCP_TOKEN, created: false };
-  const f = path.join(dir, "mcp-token");
-  try { return { token: fs.readFileSync(f, "utf8").trim(), created: false }; } catch {}
-  fs.mkdirSync(dir, { recursive: true });
-  const token = randomBytes(24).toString("base64url");
-  fs.writeFileSync(f, token + "\n", { mode: 0o600 });
-  return { token, created: true };
+  return loadOrCreateSecret(dir, "mcp-token");
+}
+
+/** Token that local dots-acp agents send to the daemon's IPC port (Authorization: Bearer). */
+export function loadOrCreateIpcToken(dir = CONFIG_DIR): string {
+  return process.env.DOTS_IPC_TOKEN || loadOrCreateSecret(dir, "ipc-token").token;
 }
 
 function readBody(req: http.IncomingMessage, max = 1 << 20): Promise<string> {
@@ -62,7 +73,9 @@ export class Daemon {
   private mcp?: http.Server;
   private ipc?: http.Server;
   private subsFile: string;
+  readonly ipcToken: string;
   constructor(private o: DaemonOptions) {
+    this.ipcToken = o.ipcToken ?? loadOrCreateIpcToken(o.stateDir);
     this.subsFile = path.join(o.stateDir, "subscriptions.json");
     try {
       for (const s of JSON.parse(fs.readFileSync(this.subsFile, "utf8")) as Subscription[]) this.subs.set(s.id, s);
@@ -70,8 +83,8 @@ export class Daemon {
   }
 
   private persist() {
-    fs.mkdirSync(this.o.stateDir, { recursive: true });
-    fs.writeFileSync(this.subsFile, JSON.stringify([...this.subs.values()], null, 2), { mode: 0o600 });
+    ensurePrivateDir(this.o.stateDir);
+    writePrivateFile(this.subsFile, JSON.stringify([...this.subs.values()], null, 2));
   }
 
   activeSubs(): Subscription[] {
@@ -81,6 +94,7 @@ export class Daemon {
 
   async start(): Promise<{ mcpPort: number; ipcPort: number }> {
     const host = this.o.host ?? process.env.DOTS_MCP_HOST ?? "127.0.0.1";
+    if (!/^(127\.|::1$|localhost$)/.test(host)) log(`AVISO: MCP expuesto en ${host} (fuera de loopback); protégelo con TLS/proxy.`);
     this.mcp = http.createServer((q, r) => void this.handleMcp(q, r));
     this.ipc = http.createServer((q, r) => void this.handleIpc(q, r));
     await new Promise<void>((r) => this.mcp!.listen(this.o.mcpPort, host, r));
@@ -94,7 +108,7 @@ export class Daemon {
 
   private authorized(req: http.IncomingMessage): boolean {
     const url = new URL(req.url ?? "/", "http://x");
-    if (url.pathname === `/mcp/${this.o.token}`) return true;
+    if (url.pathname.startsWith("/mcp/")) return safeEqual(url.pathname.slice(5), this.o.token);
     const auth = req.headers.authorization ?? "";
     return url.pathname === "/mcp" && auth.startsWith("Bearer ") && safeEqual(auth.slice(7), this.o.token);
   }
@@ -195,6 +209,8 @@ export class Daemon {
 
   /** IPC: POST /prompt {sessionId, turnId, text} -> NDJSON stream of {text, done} or {error}. */
   private async handleIpc(req: http.IncomingMessage, res: http.ServerResponse) {
+    const auth = req.headers.authorization ?? "";
+    if (!auth.startsWith("Bearer ") || !safeEqual(auth.slice(7), this.ipcToken)) { res.writeHead(401).end(); return; }
     if (req.method === "GET" && req.url === "/status") {
       res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ subscriptions: this.activeSubs().length }));
       return;
@@ -216,13 +232,17 @@ export class Daemon {
   }
 }
 
-export async function runServe() {
+export async function runServe(signal: AbortSignal) {
   const { token, created } = loadOrCreateToken();
   const mcpPort = Number(process.env.DOTS_MCP_PORT ?? 8787);
   const d = new Daemon({ token, stateDir: CONFIG_DIR, mcpPort, ipcPort: IPC_PORT });
   await d.start();
   if (created) log(`Token MCP generado y guardado en ${path.join(CONFIG_DIR, "mcp-token")}`);
-  log(`MCP escuchando en http://127.0.0.1:${mcpPort}/mcp/${token}  (o /mcp con Authorization: Bearer <token>)`);
+  const shown = DEBUG ? token : "<token>";
+  log(`MCP escuchando en http://127.0.0.1:${mcpPort}/mcp/${shown}  (o /mcp con Authorization: Bearer <token>; token en ${path.join(CONFIG_DIR, "mcp-token")})`);
   log(`IPC local en http://127.0.0.1:${IPC_PORT}; suscripciones activas: ${d.activeSubs().length}`);
-  await new Promise(() => {});
+  if (!signal.aborted) {
+    await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+  }
+  await d.close();
 }

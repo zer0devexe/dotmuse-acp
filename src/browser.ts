@@ -1,9 +1,10 @@
 import { chromium, type BrowserContext, type Page } from "playwright";
-import os from "node:os";
+import { DATA_DIR } from "./paths.js";
 import path from "node:path";
 import fs from "node:fs";
 import { BACKEND, urlFor, selectorsFor, type Backend } from "./selectors.js";
 import { log } from "./log.js";
+import { ensurePrivateDir, escapeRegExp, writePrivateFile } from "./secure.js";
 
 /** Optional: which Dot to open by its sidebar name. Unset = your default Dot (chatgpt.com/dots/home). */
 export const DOTS_NAME = process.env.DOTS_NAME?.trim() || "";
@@ -11,6 +12,35 @@ export const DOTS_HOME_URL = "https://chatgpt.com/dots/home";
 export const RESPONSE_TIMEOUT_MS = Number(process.env.DOTS_TIMEOUT_MS ?? 300_000);
 // Headless Chromium gets a Cloudflare challenge on chatgpt.com, so default to headed.
 const HEADLESS = process.env.DOTS_HEADLESS === "1";
+
+/** File (0600, inside the 0700 profile) where the browser owner records its secret CDP WebSocket URL. */
+const CDP_FILE = "dotmuse-cdp.json";
+
+/**
+ * Called by the process that launched the browser: records the per-launch WebSocket URL
+ * (it contains a random id) so other dots-acp processes can attach without guessing.
+ */
+export async function recordOwnBrowser(profileDir: string, port: number) {
+  const res = await fetch(`http://127.0.0.1:${port}/json/version`);
+  const { webSocketDebuggerUrl } = (await res.json()) as { webSocketDebuggerUrl?: string };
+  if (!webSocketDebuggerUrl) throw new Error("CDP no devolvió webSocketDebuggerUrl");
+  writePrivateFile(path.join(profileDir, CDP_FILE), JSON.stringify({ port, ws: webSocketDebuggerUrl }));
+}
+
+/**
+ * WebSocket URL of the browser that owns `profileDir`, read from the file its owner wrote inside
+ * the profile. Only our user can read it, and connecting to that exact URL (random per launch)
+ * proves the process on the port is our browser, not another listener squatting the port.
+ */
+export function ownBrowserWsUrl(profileDir: string, port: number): string {
+  let info: { port?: number; ws?: string };
+  try { info = JSON.parse(fs.readFileSync(path.join(profileDir, CDP_FILE), "utf8")); }
+  catch { throw new Error(`El perfil ${profileDir} está en uso pero no encuentro ${CDP_FILE}; cierra el otro navegador.`); }
+  const ws = info.ws ?? "";
+  if (info.port !== port || !new RegExp(`^ws://127\\.0\\.0\\.1:${port}/devtools/browser/[\\w-]+$`).test(ws))
+    throw new Error(`El navegador del perfil ${profileDir} no escucha en el puerto ${port}; no me conecto.`);
+  return ws;
+}
 
 export type BackendApi = ReturnType<typeof createBackend>;
 
@@ -20,7 +50,7 @@ const IS_META = kind === "meta";
 const CHATGPT_URL = urlFor(kind);
 const selectors = selectorsFor(kind);
 const PROFILE_DIR =
-  (kind === BACKEND && process.env.DOTS_PROFILE_DIR) || path.join(os.homedir(), ".config", "dots-acp", IS_META ? "meta-profile" : "profile");
+  (kind === BACKEND && process.env.DOTS_PROFILE_DIR) || path.join(DATA_DIR, IS_META ? "meta-profile" : "profile");
 
 const CDP_PORT = (kind === BACKEND && Number(process.env.DOTS_CDP_PORT)) || (IS_META ? 9334 : 9333);
 const WINDOW_CLASS = IS_META ? "jarvis-acp" : "dots-acp";
@@ -30,24 +60,32 @@ let sharedBrowser = false;
 
 async function getContext(headless = HEADLESS, visible = false): Promise<BrowserContext> {
   if (!ctxPromise) {
-    fs.mkdirSync(PROFILE_DIR, { recursive: true });
+    // The profile holds the logged-in cookies: owner only.
+    ensurePrivateDir(PROFILE_DIR);
     ctxPromise = chromium
       .launchPersistentContext(PROFILE_DIR, {
         headless,
+        handleSIGINT: false,
+        handleSIGTERM: false,
         viewport: { width: 1280, height: 900 },
         // Own window class so window managers can hide it (e.g. Hyprland special workspace).
         // The debugging port lets other dots-acp processes (one per T3 chat) share this browser.
         args: [
           "--disable-blink-features=AutomationControlled",
           `--remote-debugging-port=${CDP_PORT}`,
-          ...(visible ? [] : [`--class=${WINDOW_CLASS}`]),
+          "--remote-debugging-address=127.0.0.1",
+          ...(!visible && process.platform === "linux" ? [`--class=${WINDOW_CLASS}`] : []),
         ],
+      })
+      .then(async (ctx) => {
+        await recordOwnBrowser(PROFILE_DIR, CDP_PORT).catch((e) => log("no pude registrar el navegador para compartirlo:", e?.message ?? e));
+        return ctx;
       })
       .catch(async (e) => {
         if (!/existing browser session|ProcessSingleton|in use/i.test(String(e?.message ?? e))) throw e;
         // Another dots-acp already owns the profile: attach to its browser instead.
         log(`perfil en uso; me conecto al navegador existente (puerto ${CDP_PORT})`);
-        const browser = await chromium.connectOverCDP(`http://127.0.0.1:${CDP_PORT}`);
+        const browser = await chromium.connectOverCDP(await ownBrowserWsUrl(PROFILE_DIR, CDP_PORT));
         sharedBrowser = true;
         return browser.contexts()[0] ?? (await browser.newContext());
       });
@@ -100,7 +138,7 @@ async function openDotFresh(): Promise<Page> {
   } else {
     // The Dot entry is not always an <a>; fall back to any element with the exact name
     // (tolerating a trailing dot).
-    const base = DOTS_NAME.replace(/\.$/, "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const base = escapeRegExp(DOTS_NAME.replace(/\.$/, ""));
     const entry = page
       .locator(selectors.sidebarEntry(DOTS_NAME))
       .or(page.getByText(new RegExp(`^\\s*${base}\\.?\\s*$`)))

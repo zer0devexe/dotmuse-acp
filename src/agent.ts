@@ -44,6 +44,10 @@ async function mcpTurn(sessionId: string, text: string, onChunk: (t: string) => 
   return "end_turn";
 }
 import { log } from "./log.js";
+import { DEBUG, ensurePrivateDir, preview, writePrivateFile } from "./secure.js";
+import nodePath from "node:path";
+import { DATA_DIR } from "./paths.js";
+import { StringDecoder } from "node:string_decoder";
 import { BACKEND, type Backend } from "./selectors.js";
 
 type Session = { assistant: string; abort?: AbortController; busy: Promise<unknown> };
@@ -52,13 +56,22 @@ const sessions = new Map<string, Session>();
 /** Logs the method (and error replies) of each incoming JSON-RPC line, to debug client handshakes. */
 function tapStdin() {
   const tap = new PassThrough();
+  const decoder = new StringDecoder("utf8");
   let buf = "";
   process.stdin.on("data", (c: Buffer) => {
-    buf += c.toString();
+    buf += decoder.write(c);
     let i;
     while ((i = buf.indexOf("\n")) >= 0) {
-      const line = buf.slice(0, i); buf = buf.slice(i + 1);
-      try { const m = JSON.parse(line); log(`<- ${m.method ?? "respuesta"} ${m.method === "session/prompt" ? "" : JSON.stringify(m.params ?? m.result ?? m.error ?? {}).slice(0, 300)}`); } catch {}
+      const line = buf.slice(0, i).replace(/\r$/, "");
+      buf = buf.slice(i + 1);
+      // Params (initialize, session/new with MCP server env, prompts...) may hold secrets:
+      // only method names by default, full detail with DOTS_DEBUG=1.
+      try {
+        const m = JSON.parse(line);
+        const detail = DEBUG && m.method !== "session/prompt" ? JSON.stringify(m.params ?? m.result ?? m.error ?? {}).slice(0, 300)
+          : m.error ? JSON.stringify({ code: m.error.code, message: String(m.error.message ?? "").slice(0, 120) }) : "";
+        log(`<- ${m.method ?? "respuesta"} ${detail}`);
+      } catch {}
     }
   });
   process.stdin.pipe(tap);
@@ -107,9 +120,12 @@ export async function runAgent() {
         .map((b: any) => (b.type === "text" ? b.text : b.type === "resource_link" ? b.uri : ""))
         .filter(Boolean).join("\n\n");
       const text = toDotText(rawText);
-      // Keep the last raw prompt for debugging what the client actually sends.
-      try { (await import("node:fs")).writeFileSync((await import("node:path")).join((await import("node:os")).homedir(), ".config", "dots-acp", "last-prompt.txt"), JSON.stringify(params.prompt, null, 1)); } catch {}
-      log(`prompt: ${rawText.length} caracteres recibidos -> ${text.length} enviados: ${JSON.stringify(text.slice(0, 80))}`);
+      // DOTS_DEBUG=1: keep the last raw prompt (0600) for debugging what the client actually sends.
+      if (DEBUG) try {
+        ensurePrivateDir(DATA_DIR);
+        writePrivateFile(nodePath.join(DATA_DIR, "last-prompt.txt"), JSON.stringify(params.prompt, null, 1));
+      } catch {}
+      log(`prompt: ${rawText.length} caracteres recibidos -> ${text.length} enviados${DEBUG ? `: ${preview(text)}` : ""}`);
       const run = s.busy.then(async () => { try {
         s.abort = new AbortController();
         const onChunk = (chunk: string) => {

@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import { join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 
 export const REPO_ROOT = fileURLToPath(new URL("../..", import.meta.url));
-export const BIN_PATH = fileURLToPath(new URL("../../bin/dots-acp.js", import.meta.url));
-export const DIST_ENTRY_PATH = fileURLToPath(new URL("../../dist/index.js", import.meta.url));
+export const BIN_PATH = join(REPO_ROOT, "bin", "dots-acp.js");
+export const DIST_ENTRY_PATH = join(REPO_ROOT, "dist", "index.js");
 
 /**
  * Validates that a single NDJSON line from stdout is a well-formed JSON-RPC 2.0 message.
@@ -114,10 +115,11 @@ export function spawnAcpAgent(options = {}) {
   const env = {
     ...process.env,
     DOTS_ACP_FAKE: "1",
+    DOTS_LOG_FILE: "0",
     ...(options.env ?? {}),
   };
 
-  const child = spawn(BIN_PATH, [], {
+  const child = spawn(process.execPath, [options.binPath ?? BIN_PATH], {
     cwd: options.cwd ?? REPO_ROOT,
     env,
     stdio: ["pipe", "pipe", "pipe"],
@@ -244,7 +246,7 @@ export function spawnAcpAgent(options = {}) {
 
   function writeJsonRpc(payload) {
     assert.equal(child.exitCode, null, `Cannot send message; agent already exited.${formatDiagnostics()}`);
-    child.stdin.write(`${JSON.stringify(payload)}\n`);
+    child.stdin.write(JSON.stringify(payload) + (options.lineEnding ?? "\n"));
   }
 
   /**
@@ -338,7 +340,7 @@ export function spawnAcpAgent(options = {}) {
     clearTimeout(timeoutId);
 
     if (outcome && outcome.timedOut) {
-      child.kill("SIGTERM");
+      child.kill();
       let killTimeoutId;
       const killTimeout = new Promise((resolve) => {
         killTimeoutId = setTimeout(() => resolve(null), 1500);

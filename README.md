@@ -21,6 +21,14 @@ Los dos viven en un solo agente y se eligen en el selector de modelos, igual que
 - **`/goal`:** `/goal <objetivo>` le da un objetivo, `/goal` pregunta cómo va y `/goal clear` lo cancela.
 - **Un navegador compartido:** si tienes varios chats abiertos, todos usan el mismo navegador y la misma pestaña, sin abrir ventanas nuevas.
 
+## Seguridad
+
+- **Datos privados:** perfiles del navegador, log y tokens viven en `~/.config/dots-acp` (Linux/macOS) o `%LOCALAPPDATA%\dots-acp` (Windows), accesibles solo por tu usuario (permisos 0700/0600 o ACL con `icacls`).
+- **Log sin contenido:** por defecto no guarda el texto de tus mensajes ni los parámetros que envía el cliente. `DOTS_DEBUG=1` activa el detalle completo y `last-prompt.txt` solo para depurar.
+- **Navegador compartido:** el puerto de depuración solo escucha en `127.0.0.1`. El proceso que abre el navegador guarda su dirección de conexión (aleatoria en cada arranque) en un archivo privado del perfil y los demás procesos solo se conectan a esa dirección. Aun así, cualquier programa que ejecutes con tu usuario podría conectarse a ese puerto: no ejecutes software en el que no confíes con tu sesión abierta.
+- **Omarchy/Hyprland:** reglas que ocultan las ventanas, impiden que roben el foco y las excluyen al compartir pantalla, con instalador en [`integrations/omarchy/`](integrations/omarchy/README.md).
+- **Windows:** instalación y configuración en [`docs/windows.md`](docs/windows.md).
+
 ## Requisitos
 
 - Node.js 20 o superior.
@@ -90,6 +98,7 @@ Por defecto F.R.I.D.A.Y abre **tu Dot principal** (`chatgpt.com/dots/home`) y J.
 | `DOTS_PROFILE_DIR` | `~/.config/dots-acp/profile` | Perfil de Chromium (asistente por defecto) |
 | `DOTS_CDP_PORT` | `9333` / `9334` | Puerto local para compartir el navegador entre procesos |
 | `DOTS_LOG_FILE` | `~/.config/dots-acp/dots-acp.log` | Log de depuración (`0` lo desactiva) |
+| `DOTS_DEBUG` | `0` | `1` registra prompts y parámetros completos (solo para depurar) |
 
 ### Ocultar las ventanas del navegador
 
@@ -101,6 +110,8 @@ o.window("^jarvis-acp$", { workspace = "special:dots silent", no_initial_focus =
 ```
 
 En sintaxis clásica de `hyprland.conf`: `windowrule = workspace special:dots silent, class:^(dots-acp|jarvis-acp)$`. En i3/Sway: `for_window [class="dots-acp|jarvis-acp"] move scratchpad`.
+
+Para reglas endurecidas (con `no_screen_share`, bloqueo de foco/activación e instalador automático para Omarchy), ver [`integrations/omarchy/README.md`](integrations/omarchy/README.md).
 
 ## Cómo funciona (modo navegador)
 
@@ -139,6 +150,7 @@ T3 Code ──ACP──▶ dots-acp (DOTS_TRANSPORT=mcp-events) ──IPC 127.0.
 | `DOTS_MCP_PORT` / `DOTS_MCP_HOST` | `8787` / `127.0.0.1` | Endpoint MCP |
 | `DOTS_MCP_TOKEN` | generado | Token (ruta `/mcp/<token>` o `Authorization: Bearer`) |
 | `DOTS_IPC_PORT` | `8788` | IPC local |
+| `DOTS_IPC_TOKEN` | generado en `ipc-token` | Token del IPC local; el agente y el daemon deben compartir la carpeta de configuración o este valor |
 | `DOTS_CONFIG_DIR` | `~/.config/dots-acp` | Token y suscripciones |
 
 MCP Events solo está disponible en chats Work de ChatGPT y en Dots, y ChatGPT puede pedir aprobación manual para las llamadas a herramientas.

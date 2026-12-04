@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { cleanPrompt, expandCommand, toDotText } from "../prompt.js";
 
 test("unwraps <user_request> and drops harness blocks", () => {
+  assert.equal(cleanPrompt("hola\r\n\r\n\r\nadiós"), "hola\n\nadiós");
   const raw = `<user_request>\nhola\n</user_request>\n\n<runtime_info>secret</runtime_info>\n<pull_request_linking>x</pull_request_linking>`;
   assert.equal(cleanPrompt(raw), "hola");
   assert.equal(cleanPrompt("hola <runtime_info>a</runtime_info>"), "hola");

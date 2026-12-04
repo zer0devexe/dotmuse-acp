@@ -69,7 +69,7 @@ test("event/reply round trip", async () => {
 
   // No subscription -> clear error
   const ac = new AbortController();
-  await assert.rejects(async () => { for await (const _ of promptViaDaemon("s", "t0", "hi", ac.signal, ipcPort)); }, /suscripción/);
+  await assert.rejects(async () => { for await (const _ of promptViaDaemon("s", "t0", "hi", ac.signal, ipcPort, d.ipcToken)); }, /suscripción/);
 
   // The fake ChatGPT: echoes challenges, and answers t3.prompt events by calling t3_reply twice.
   const cb = await fakeCallback((j, res) => {
@@ -90,8 +90,10 @@ test("event/reply round trip", async () => {
   assert.ok(JSON.parse(fs.readFileSync(path.join(stateDir, "subscriptions.json"), "utf8")).length === 1);
 
   let out = "";
-  for await (const m of promptViaDaemon("sess1", "turn1", "hola", new AbortController().signal, ipcPort)) out += m.text;
+  for await (const m of promptViaDaemon("sess1", "turn1", "hola", new AbortController().signal, ipcPort, d.ipcToken)) out += m.text;
   assert.equal(out, "eco: hola");
+  // IPC without the token is rejected
+  await assert.rejects(async () => { for await (const _ of promptViaDaemon("s", "t9", "x", new AbortController().signal, ipcPort, "wrong")); }, /token IPC/);
   const ev = cb.got.find((g) => g.body.includes("t3.prompt"))!;
   assert.equal(ev.headers["webhook-id"], JSON.parse(ev.body).eventId);
 
