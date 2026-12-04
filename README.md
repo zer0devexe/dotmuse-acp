@@ -151,8 +151,8 @@ T3 Code ──ACP──▶ dots-acp (DOTS_TRANSPORT=mcp-events) ──IPC 127.0.
 ```
 
 1. **Arranca el daemon:** `node bin/dots-acp.js serve`. La primera vez genera un token en `~/.config/dots-acp/mcp-token` y muestra `http://127.0.0.1:8787/mcp/<token>`.
-2. **Publícalo por HTTPS**, por ejemplo con Cloudflare Tunnel: `cloudflared tunnel --url http://127.0.0.1:8787`. Expón **solo** el 8787, nunca el 8788 (IPC local sin autenticación). El token de la ruta es el secreto.
-3. **En ChatGPT:** Ajustes → Apps y conectores → añade un servidor MCP con `https://<tu-host>/mcp/<token>` y actívalo para tu Dot. Comprueba la suscripción con `curl -s http://127.0.0.1:8788/status`.
+2. **Publícalo por HTTPS**, por ejemplo con Cloudflare Tunnel: `cloudflared tunnel --url http://127.0.0.1:8787`. Expón **solo** el 8787. El 8788 queda en loopback y usa su propio token IPC.
+3. **En ChatGPT:** Ajustes → Apps y conectores → añade un servidor MCP con `https://<tu-host>/mcp/<token>` y actívalo para tu Dot. Puedes comprobar la suscripción con `GET /status` en `127.0.0.1:8788` y la cabecera `Authorization: Bearer <token-IPC>`.
 4. **Dile una vez a tu Dot:**
    > Cuando recibas un evento `t3.prompt`, trata su campo `text` como un mensaje mío desde T3 Code y respóndelo llamando a `t3_reply` con el mismo `sessionId` y `turnId`. Puedes enviar partes con `done:false`; la última llamada debe llevar `done:true`. Responde siempre por `t3_reply`, no en el chat.
 5. **En T3 Code**, usa como ejecutable `env DOTS_TRANSPORT=mcp-events node /ruta/a/dotmuse-acp/bin/dots-acp.js`, o define `DOTS_TRANSPORT=mcp-events` en el entorno del provider.
@@ -168,13 +168,29 @@ T3 Code ──ACP──▶ dots-acp (DOTS_TRANSPORT=mcp-events) ──IPC 127.0.
 
 MCP Events solo está disponible en chats Work de ChatGPT y en Dots, y ChatGPT puede pedir aprobación manual para las llamadas a herramientas.
 
+## Friday con herramientas MCP
+
+Este modo usa el navegador para enviar el prompt a tu Dot de ChatGPT y el conector MCP para las herramientas del proyecto. T3 Code sigue mostrando las llamadas y pidiendo los permisos necesarios.
+
+1. Arranca `dots-acp serve` o `node bin/dots-acp.js serve` desde el repo. Usa el token de `mcp-token` en la carpeta de configuración o el valor de `DOTS_MCP_TOKEN` si lo has definido.
+2. Abre un túnel HTTPS al puerto MCP, por ejemplo `cloudflared tunnel --url http://127.0.0.1:8787`. Publica solo el puerto 8787 y trata la URL que incluye el token como una credencial. El IPC autenticado queda en `127.0.0.1:8788`.
+3. Añade el conector MCP en ChatGPT con `https://<tu-host>/mcp/<token>` y habilítalo para Friday.
+4. Define `DOTS_MCP_TOOLS=1` en el entorno del agente ACP en T3 Code, deja el transporte en modo navegador (valor por defecto) y selecciona Friday. El agente y el daemon deben compartir el token IPC, ya sea mediante la misma carpeta de configuración o `DOTS_IPC_TOKEN`.
+
+En cada turno, el agente envía a Friday el `sessionId` que debe usar con `list_dir`, `read_file`, `search`, `write_file`, `edit_file`, `run` y `gh`. El registro habilita el acceso a la carpeta activa durante ese turno. Los permisos pendientes caducan a los 5 minutos por defecto y se rechazan cuando termina o se cancela el turno. Cada llamada admite hasta 64 KiB de argumentos.
+
+| Variable | Por defecto | Uso |
+|---|---|---|
+| `DOTS_MCP_TOOLS` | detección automática | `1` requiere un daemon accesible. `0` desactiva el modo nativo para el agente. Sin valor, Friday usa este modo cuando puede registrar la sesión por IPC. |
+| `DOTS_MCP_PERMISSION_TIMEOUT_MS` | `300000` | Tiempo máximo para responder a un permiso, configurado en el daemon. |
+
 ## Tests
 
 ```bash
 pnpm test
 ```
 
-Incluye pruebas de conformidad ACP por stdio (con `DOTS_ACP_FAKE=1`, sin navegador), de aislamiento de sesiones y serialización del `agentLoop` (con navegador simulado), de herramientas y permisos, del filtrado de mensajes y `/goal`, y del firmado y flujo de MCP Events.
+Incluye pruebas de conformidad ACP por stdio (con `DOTS_ACP_FAKE=1`, sin navegador), de aislamiento de sesiones y serialización del `agentLoop` (con navegador simulado), de herramientas y permisos, del filtrado de mensajes y `/goal`, y de MCP Events y herramientas MCP con puertos locales aleatorios.
 
 ## Licencia
 
@@ -182,7 +198,7 @@ MIT. Proyecto no afiliado a OpenAI, Meta ni T3 Code.
 
 ## Modo agente: acceso a tus proyectos y GitHub
 
-Dot y Muse pueden leer y editar el proyecto abierto en T3 Code, ejecutar comandos y usar GitHub con tu `gh`. Como no tienen herramientas nativas, escriben bloques ```` ```tool {json} ``` ````; dots-acp los ejecuta en la carpeta de la sesión y les devuelve el resultado hasta que terminan.
+Dot y Muse pueden leer y editar el proyecto abierto en T3 Code, ejecutar comandos y usar GitHub con tu `gh`. En el modo de herramientas por texto, escriben bloques ```` ```tool {json} ``` ````. El agente ejecuta esos bloques en la carpeta de la sesión y devuelve sus resultados. Friday también puede usar el [conector MCP](#friday-con-herramientas-mcp).
 
 - **Sin permiso:** `list_dir`, `read_file`, `search` y `gh` de solo lectura (`pr list`, `issue view`, `search`…).
 - **Con permiso** (T3 Code te pregunta, con opción "permitir siempre en este chat"): `write_file`, `edit_file`, `run` y el resto de `gh` (`pr create`, `api`…).
