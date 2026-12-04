@@ -43,7 +43,7 @@ test("MCP project tools validate credentials, schemas and session working direct
   const path = "source.txt";
   assert.equal(await rpc("tools/list", {}, daemon.ipcToken), 401);
   const { tools } = await rpc("tools/list");
-  assert.deepEqual(tools.map((tool) => tool.name), ["t3_reply", "list_dir", "read_file", "search", "write_file", "edit_file", "run", "gh"]);
+  assert.deepEqual(tools.map((tool) => tool.name), ["t3_reply", "list_dir", "read_file", "search", "write_file", "edit_file", "run", "gh", "delegate", "delegate_status"]);
   assert.ok(tools[0].inputSchema.required.includes("sessionId"));
   assert.ok(tools.slice(1).every((tool) =>
     tool.inputSchema.required.includes("toolToken") && !Object.hasOwn(tool.inputSchema.properties, "sessionId")));

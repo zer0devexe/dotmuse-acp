@@ -64,6 +64,13 @@ export class ToolSessionClient {
     return response.accepted;
   }
 
+  /** Posts the output of an "execute" event (a delegate tool run by this process). */
+  async result(toolCallId: string, output: string, failed: boolean, signal: AbortSignal): Promise<boolean> {
+    const deadline = AbortSignal.timeout(IPC_TIMEOUT_MS);
+    const response = await postIpc<{ accepted: boolean }>(this.token, "result", { ...this.registration, toolCallId, output, failed }, AbortSignal.any([signal, deadline]), this.ipcPort);
+    return response.accepted;
+  }
+
   async unregister(): Promise<ToolEvent[]> {
     const batch = await postIpc<ToolEvents>(this.token, "unregister", { ...this.registration, cursor: this.cursor }, AbortSignal.timeout(IPC_TIMEOUT_MS), this.ipcPort);
     this.recordActivity(batch.activity);
@@ -72,7 +79,7 @@ export class ToolSessionClient {
 }
 
 /** Probe using an existing credential, so seeing whether a daemon is running never creates a token. */
-export async function registerToolSession(sessionId: string, cwd: string, required: boolean): Promise<ToolSessionClient | undefined> {
+export async function registerToolSession(sessionId: string, cwd: string, required: boolean, delegate = false): Promise<ToolSessionClient | undefined> {
   let token = process.env.DOTS_IPC_TOKEN;
   if (!token) {
     try { token = readFileSync(join(CONFIG_DIR, "ipc-token"), "utf8").trim(); } catch {}
@@ -80,7 +87,7 @@ export async function registerToolSession(sessionId: string, cwd: string, requir
   if (!token && !required) return;
   if (!token) throw new Error("Falta el token IPC. Arranca ‘dots-acp serve’ y comparte su carpeta de configuración o DOTS_IPC_TOKEN.");
   try {
-    const { registrationId, toolToken } = await postIpc<ToolCredentials>(token, "register", { sessionId, cwd }, AbortSignal.timeout(IPC_TIMEOUT_MS));
+    const { registrationId, toolToken } = await postIpc<ToolCredentials>(token, "register", { sessionId, cwd, delegate }, AbortSignal.timeout(IPC_TIMEOUT_MS));
     if (typeof registrationId !== "string" || !validToolToken(toolToken)) {
       throw new Error("Respuesta de registro IPC no válida. Comprueba que el agente y el daemon tienen la misma versión.");
     }

@@ -2,7 +2,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { safeEqual } from "../secure.js";
-import { needsPermission, runTool, type ToolCall } from "../tools.js";
+import { isDelegateTool, needsPermission, runTool, type ToolCall } from "../tools.js";
 
 const MAX_ARGUMENT_BYTES = 64 * 1024;
 const MAX_SESSION_ID_LENGTH = 256;
@@ -10,7 +10,8 @@ const MAX_QUEUED_EVENTS = 48;
 export const TOOL_POLL_MS = 15_000;
 const LEASE_MS = 2 * TOOL_POLL_MS + 5_000;
 
-type Field = { type: "string" } | { type: "integer"; minimum: number } | { type: "array"; items: { type: "string" } };
+type Field = { type: "string"; description?: string } | { type: "integer"; minimum: number } | { type: "boolean"; description?: string }
+  | { type: "array"; items: { type: "string" } };
 const string: Field = { type: "string" };
 const line: Field = { type: "integer", minimum: 1 };
 
@@ -33,9 +34,32 @@ export const PROJECT_TOOLS = [
     { args: { type: "array", items: string } }, ["args"]),
 ];
 
+/**
+ * Handing work to another assistant. The daemon only relays these: the ACP process of the session
+ * (the one that knows how to start an internal session) runs them and posts the result back.
+ */
+export const DELEGATE_TOOLS = [
+  tool("delegate",
+    "Hand a subtask to another assistant (\"friday\" = ChatGPT, \"jarvis\" = Meta), or to yourself in a new conversation. " +
+    "It works in this same project folder with the same tools, and its actions and permission prompts show up in the user's T3 Code chat. " +
+    "Use it to split work in parallel (e.g. jarvis writes the API while you write the models) or to ask your teammate for a review. " +
+    "Write a self-contained task: the assistant does not see this conversation. With wait=true (default) you get its final answer; " +
+    "for long tasks prefer wait=false, keep working and collect the result with delegate_status. At most 2 tasks at once; a delegated assistant cannot delegate.",
+    {
+      assistant: { type: "string", description: "\"friday\" or \"jarvis\"" },
+      task: { type: "string", description: "Self-contained instructions: what to do, which files, how to check it." },
+      wait: { type: "boolean", description: "Wait for the final answer (default true). false returns an id for delegate_status." },
+    },
+    ["assistant", "task"]),
+  tool("delegate_status",
+    "Status or result of a task started with delegate wait=false. Without id, lists this chat's tasks. wait=true blocks until it finishes.",
+    { id: string, wait: { type: "boolean" } }),
+];
+
 function validField(field: Field, value: unknown): boolean {
   switch (field.type) {
     case "string": return typeof value === "string";
+    case "boolean": return typeof value === "boolean";
     case "integer": return typeof value === "number" && Number.isSafeInteger(value) && value >= field.minimum;
     case "array": return Array.isArray(value) && value.every((item) => typeof item === "string");
   }
@@ -60,6 +84,8 @@ export type ToolActivity = { activeCalls: number; lastCallAt: number | null };
 export type ToolEvent =
   | { type: "started"; toolCallId: string; call: ToolCall; permissionDeadline?: number }
   | { type: "running"; toolCallId: string }
+  /** Run this call in the ACP process (delegate tools) and post the result to /tools/result. */
+  | { type: "execute"; toolCallId: string; call: ToolCall }
   | { type: "finished"; toolCallId: string; failed: boolean; output: string };
 export type ToolEvents = { cursor: number; events: ToolEvent[]; activity: ToolActivity };
 
@@ -69,6 +95,9 @@ type ToolSession = ToolCredentials & {
   active: Set<string>;
   lastCallAt: number | null;
   permissions: Map<string, (allowed: boolean) => boolean>;
+  /** The ACP process runs delegate tools for this session. */
+  delegate: boolean;
+  results: Map<string, (output: string, failed: boolean) => boolean>;
   events: ToolEvent[];
   cursor: number;
   wake?: () => void;
@@ -80,7 +109,7 @@ export class ToolSessions {
 
   constructor(private permissionTimeoutMs: number) {}
 
-  register(sessionId: unknown, cwd: unknown): ToolCredentials | undefined {
+  register(sessionId: unknown, cwd: unknown, delegate = false): ToolCredentials | undefined {
     if (!validSessionId(sessionId) || typeof cwd !== "string" || !path.isAbsolute(cwd)) return;
     if (this.sessions.has(sessionId)) return;
     let realCwd: string;
@@ -91,7 +120,7 @@ export class ToolSessions {
     const registrationId = randomUUID();
     const toolToken = randomBytes(24).toString("base64url");
     const session: ToolSession = { registrationId, toolToken, cwd: realCwd, abort: new AbortController(),
-      active: new Set(), lastCallAt: null, permissions: new Map(), events: [], cursor: 0 };
+      active: new Set(), lastCallAt: null, permissions: new Map(), delegate: delegate === true, results: new Map(), events: [], cursor: 0 };
     this.sessions.set(sessionId, session);
     this.renew(sessionId, session);
     return { registrationId, toolToken };
@@ -185,6 +214,27 @@ export class ToolSessions {
     return resolve?.(allowed === true) ?? false;
   }
 
+  /** The ACP process posts the output of an "execute" event. */
+  complete(registration: ToolRegistration, toolCallId: string, output: unknown, failed: unknown): boolean {
+    const resolve = this.get(registration)?.results.get(toolCallId);
+    return resolve?.(String(output ?? ""), failed === true) ?? false;
+  }
+
+  private execute(session: ToolSession, toolCallId: string, call: ToolCall, signal: AbortSignal): Promise<{ output: string; failed: boolean }> {
+    return new Promise((resolve) => {
+      const onAbort = () => done("Llamada MCP cancelada.", true);
+      function done(output: string, failed: boolean) {
+        signal.removeEventListener("abort", onAbort);
+        session.results.delete(toolCallId);
+        resolve({ output, failed });
+        return true;
+      }
+      session.results.set(toolCallId, done);
+      signal.addEventListener("abort", onAbort, { once: true });
+      this.emit(session, { type: "execute", toolCallId, call });
+    });
+  }
+
   private emit(session: ToolSession, event: ToolEvent) {
     session.events.push(event);
     session.wake?.();
@@ -215,7 +265,7 @@ export class ToolSessions {
   }
 
   async call(name: string, args: unknown, requestSignal?: AbortSignal): Promise<ToolResult> {
-    const schema = PROJECT_TOOLS.find((entry) => entry.name === name)?.inputSchema;
+    const schema = [...PROJECT_TOOLS, ...DELEGATE_TOOLS].find((entry) => entry.name === name)?.inputSchema;
     if (!schema) return result(`Herramienta MCP desconocida: ${name}.`, true);
     if (!args || typeof args !== "object" || Array.isArray(args)) return result("Se requieren argumentos MCP como objeto con toolToken.", true);
     if (Buffer.byteLength(JSON.stringify(args)) > MAX_ARGUMENT_BYTES) return result(`Los argumentos MCP superan ${MAX_ARGUMENT_BYTES} bytes.`, true);
@@ -227,7 +277,9 @@ export class ToolSessions {
       Object.entries(input).some(([key, value]) => !Object.hasOwn(fields, key) || !validField(fields[key], value))) {
       return result(`Argumentos no válidos para ${name}. Consulta su esquema en tools/list.`, true);
     }
-    if (session.events.length + session.active.size * 2 + 3 > MAX_QUEUED_EVENTS) return result("Hay demasiadas llamadas MCP pendientes en esta sesión.", true);
+    if (isDelegateTool({ name }) && !session.delegate) return result("delegate no está disponible en esta sesión (actualiza dots-acp).", true);
+    // Each active call may still queue running, execute and finished; this one adds started too.
+    if (session.events.length + session.active.size * 3 + 4 > MAX_QUEUED_EVENTS) return result("Hay demasiadas llamadas MCP pendientes en esta sesión.", true);
     const signal = requestSignal ? AbortSignal.any([requestSignal, session.abort.signal]) : session.abort.signal;
     if (signal.aborted) return result("Llamada MCP cancelada.", true);
     const call: ToolCall = { ...input, name };
@@ -246,8 +298,13 @@ export class ToolSessions {
     }
     session.lastCallAt = Date.now();
     this.emit(session, { type: "running", toolCallId });
-    const output = await runTool(call, session.cwd, signal);
-    const failed = signal.aborted || output.startsWith("error:");
+    let output: string, failed: boolean;
+    if (isDelegateTool(call)) ({ output, failed } = await this.execute(session, toolCallId, call, signal));
+    else {
+      output = await runTool(call, session.cwd, signal);
+      failed = output.startsWith("error:");
+    }
+    failed ||= signal.aborted;
     this.finish(session, toolCallId, output, failed);
     return result(output, failed);
   }

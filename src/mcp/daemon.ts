@@ -6,7 +6,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { deliver, safeEqual, secretKey, verifyCallback } from "./webhook.js";
 import { log } from "../log.js";
 import { DEBUG, ensurePrivateDir, writePrivateFile } from "../secure.js";
-import { PROJECT_TOOLS, ToolSessions } from "./tool-sessions.js";
+import { DELEGATE_TOOLS, PROJECT_TOOLS, ToolSessions } from "./tool-sessions.js";
 import { TOOLS_ENABLED } from "../tools.js";
 
 export { CONFIG_DIR };
@@ -167,10 +167,10 @@ export class Daemon {
       case "server/discover":
         return { resultType: "complete", supportedVersions: ["2026-07-28", "2025-06-18", "2025-03-26"], capabilities: { tools: {}, events: {} }, serverInfo: { name: "dots-acp", version: "0.2.0" } };
       case "ping": case "notifications/initialized": return {};
-      case "tools/list": return { tools: TOOLS_ENABLED ? [REPLY_TOOL, ...PROJECT_TOOLS] : [REPLY_TOOL] };
+      case "tools/list": return { tools: TOOLS_ENABLED ? [REPLY_TOOL, ...PROJECT_TOOLS, ...DELEGATE_TOOLS] : [REPLY_TOOL] };
       case "tools/call": {
         if (p.name !== "t3_reply") {
-          if (TOOLS_ENABLED && PROJECT_TOOLS.some((tool) => tool.name === p.name)) return this.tools.call(p.name, p.arguments, signal);
+          if (TOOLS_ENABLED && [...PROJECT_TOOLS, ...DELEGATE_TOOLS].some((tool) => tool.name === p.name)) return this.tools.call(p.name, p.arguments, signal);
           throw new RpcError(-32602, `unknown tool ${p.name}`);
         }
         const a = p.arguments ?? {};
@@ -262,7 +262,7 @@ export class Daemon {
     };
     switch (url) {
       case "/tools/register": {
-        const credentials = this.tools.register(p.sessionId, p.cwd);
+        const credentials = this.tools.register(p.sessionId, p.cwd, p.delegate === true);
         if (!credentials) return send({ error: "Sesión en uso o sessionId/cwd no válidos." }, 409);
         return send(credentials);
       }
@@ -274,6 +274,8 @@ export class Daemon {
       }
       case "/tools/decision":
         return send({ accepted: this.tools.decide(p, p.toolCallId, p.allowed) });
+      case "/tools/result":
+        return send({ accepted: this.tools.complete(p, p.toolCallId, p.output, p.failed) });
       case "/tools/status": {
         const activity = this.tools.activity(p);
         return activity ? send(activity) : send({ error: "Registro de sesión inactivo." }, 409);
