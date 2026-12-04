@@ -162,7 +162,7 @@ T3 Code ──ACP──▶ dots-acp (DOTS_TRANSPORT=mcp-events) ──IPC 127.0.
 |---|---|---|
 | `DOTS_TRANSPORT` | (navegador) | `mcp-events` para este modo |
 | `DOTS_MCP_PORT` / `DOTS_MCP_HOST` | `8787` / `127.0.0.1` | Endpoint MCP |
-| `DOTS_MCP_TOKEN` | generado | Token (ruta `/mcp/<token>` o `Authorization: Bearer`) |
+| `DOTS_MCP_TOKEN` | generado | Token de al menos 24 caracteres (ruta `/mcp/<token>` o `Authorization: Bearer`) |
 | `DOTS_IPC_PORT` | `8788` | IPC local |
 | `DOTS_IPC_TOKEN` | generado en `ipc-token` | Token del IPC local; el agente y el daemon deben compartir la carpeta de configuración o este valor |
 | `DOTS_CONFIG_DIR` | `~/.config/dots-acp` | Token y suscripciones |

@@ -13,6 +13,7 @@ export { CONFIG_DIR };
 export const IPC_PORT = Number(process.env.DOTS_IPC_PORT ?? 8788);
 const DEFAULT_TTL_MS = 24 * 3600_000;
 const MIN_TTL_MS = 60_000;
+const MIN_MCP_TOKEN_LENGTH = 24;
 
 const EVENT_DEF = {
   name: "t3.prompt",
@@ -49,8 +50,15 @@ function loadOrCreateSecret(dir: string, name: string): { token: string; created
 }
 
 export function loadOrCreateToken(dir = CONFIG_DIR): { token: string; created: boolean } {
-  if (process.env.DOTS_MCP_TOKEN) return { token: process.env.DOTS_MCP_TOKEN, created: false };
-  return loadOrCreateSecret(dir, "mcp-token");
+  const configured = process.env.DOTS_MCP_TOKEN;
+  const credentials = configured === undefined
+    ? loadOrCreateSecret(dir, "mcp-token")
+    : { token: configured, created: false };
+  if (credentials.token.trim().length < MIN_MCP_TOKEN_LENGTH) {
+    const source = configured === undefined ? "El archivo mcp-token" : "DOTS_MCP_TOKEN";
+    throw new Error(`${source} debe contener un token de al menos ${MIN_MCP_TOKEN_LENGTH} caracteres.`);
+  }
+  return credentials;
 }
 
 /** Token that local dots-acp agents send to the daemon's IPC port (Authorization: Bearer). */
