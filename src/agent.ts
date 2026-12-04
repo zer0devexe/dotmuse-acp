@@ -4,9 +4,9 @@ import { Readable, Writable, PassThrough } from "node:stream";
 import { randomUUID } from "node:crypto";
 import { agent, ndJsonStream, PROTOCOL_VERSION, RequestError, type AgentContext, type SessionUpdate } from "@agentclientprotocol/sdk";
 import { toDotText, AVAILABLE_COMMANDS } from "./prompt.js";
-import { backend, closeContext, DOTS_NAME, RESPONSE_TIMEOUT_MS } from "./browser.js";
+import { backend, closeContext, DOTS_NAME, parseMs, RESPONSE_TIMEOUT_MS, type SendOptions } from "./browser.js";
 import { promptViaDaemon, registerToolSession, type ToolSessionClient } from "./mcp/client.js";
-import { PROJECT_TOOLS, type ToolEvent } from "./mcp/tool-sessions.js";
+import { PROJECT_TOOLS, type ToolActivity, type ToolEvent } from "./mcp/tool-sessions.js";
 import { TOOLS_ENABLED, MAX_TOOL_STEPS, toolInstructions, parseToolCalls, runTool, formatResults, needsPermission, toolKind, toolTitle, type ToolCall } from "./tools.js";
 import { KeyedLock } from "./sessions.js";
 
@@ -48,15 +48,32 @@ const MCP = (process.env.DOTS_TRANSPORT ?? configTransport()) === "mcp-events";
 const MCP_TOOLS = process.env.DOTS_MCP_TOOLS;
 /** Test mode (see test/README.md): no browser, echo the prompt back. */
 const FAKE = process.env.DOTS_ACP_FAKE === "1";
-async function fakeTurn(text: string, onChunk: (t: string) => void, signal: AbortSignal): Promise<"end_turn" | "cancelled"> {
-  const delay = Number(process.env.DOTS_ACP_FAKE_DELAY_MS ?? 0);
-  if (delay > 0)
-    await new Promise<void>((r) => {
-      const t = setTimeout(r, delay);
+async function fakeTurn(
+  text: string,
+  onChunk: (t: string) => void,
+  signal: AbortSignal,
+  opts?: SendOptions,
+): Promise<"end_turn" | "cancelled"> {
+  const sleepAbortable = (ms: number) =>
+    new Promise<void>((r) => {
+      const t = setTimeout(r, ms);
       signal.addEventListener("abort", () => { clearTimeout(t); r(); }, { once: true });
     });
+  const delay = Number(process.env.DOTS_ACP_FAKE_DELAY_MS ?? 0);
+  if (delay > 0) await sleepAbortable(delay);
   if (signal.aborted) return "cancelled";
   onChunk(text);
+  if (opts?.toolActivity) {
+    const toolQuietMs = parseMs(process.env.DOTS_MCP_TOOL_QUIET_MS, 0);
+    while (!signal.aborted) {
+      const activity = await opts.toolActivity(true);
+      const active = activity.activeCalls > 0;
+      const remaining = activity.lastCallAt !== null ? toolQuietMs - (Date.now() - activity.lastCallAt) : 0;
+      if (!active && remaining <= 0) break;
+      await sleepAbortable(active ? 50 : Math.min(50, Math.max(10, remaining)));
+    }
+    if (signal.aborted) return "cancelled";
+  }
   return "end_turn";
 }
 
@@ -120,7 +137,7 @@ function openSession(client: any, sessionId: string, cwd?: string): string {
   return sessionId;
 }
 
-export type Turn = (text: string, onChunk: (t: string) => void) => Promise<"end_turn" | "cancelled">;
+export type Turn = (text: string, onChunk: (t: string) => void, opts?: SendOptions) => Promise<"end_turn" | "cancelled">;
 
 export type AgentLoopOptions = {
   /** True when another session wrote to this shared web chat since our last turn. */
@@ -171,6 +188,7 @@ async function approve(client: any, sessionId: string, s: Session, call: ToolCal
 function startToolBridge(client: AgentContext, sessionId: string, s: Session, ipc: ToolSessionClient, signal: AbortSignal) {
   const stop = new AbortController();
   const active = new Map<string, AbortController>();
+  let lastCallAt: number | null = null;
   const update = (u: SessionUpdate) => {
     void client.notify("session/update", { sessionId, update: u }).catch((e) => {
       if (!signal.aborted) log("actualización MCP falló:", e?.message ?? e);
@@ -194,6 +212,7 @@ function startToolBridge(client: AgentContext, sessionId: string, s: Session, ip
   function relay(events: ToolEvent[]) {
     for (const event of events) {
       const { toolCallId } = event;
+      lastCallAt = Date.now();
       switch (event.type) {
         case "started": {
           const { call, permissionDeadline } = event;
@@ -237,9 +256,23 @@ function startToolBridge(client: AgentContext, sessionId: string, s: Session, ip
       active.clear();
     })();
   }
+  async function activity(refresh = false): Promise<ToolActivity> {
+    if (stop.signal.aborted) return { activeCalls: 0, lastCallAt };
+    let daemon = ipc.activity;
+    if (refresh) {
+      try { daemon = await ipc.status(stop.signal); }
+      catch {}
+    }
+    const activeCalls = Math.max(active.size, daemon.activeCalls);
+    const latest = lastCallAt !== null && daemon.lastCallAt !== null
+      ? Math.max(lastCallAt, daemon.lastCallAt)
+      : (lastCallAt ?? daemon.lastCallAt);
+    return { activeCalls, lastCallAt: latest };
+  }
+
   signal.addEventListener("abort", close, { once: true });
   if (signal.aborted) void close();
-  return { close };
+  return { close, activity };
 }
 
 /** Sends the prompt, runs any ```tool``` blocks in the reply and feeds results back until the assistant stops. */
@@ -358,7 +391,11 @@ export async function runAgent(shutdown = new AbortController().signal) {
                 const names = PROJECT_TOOLS.map((tool) => tool.name).join(", ");
                 const notice = opts?.contextSwitched ? `${sessionSwitchNotice(sessionId, s.cwd)}\n\n` : "";
                 s.primed.delete(assistantId);
-                const reason = await turn(`${notice}[dots-acp] Usa las herramientas MCP de dots-acp (${names}) con sessionId=${sessionId}.\n\n${text}`, onChunk);
+                const reason = await turn(
+                  `${notice}[dots-acp] Usa las herramientas MCP de dots-acp (${names}) con sessionId=${sessionId}.\n\n${text}`,
+                  onChunk,
+                  { toolActivity: bridge.activity },
+                );
                 if (reason === "end_turn") opts?.onFirstStepSent?.();
                 return reason;
               } finally {
@@ -374,11 +411,11 @@ export async function runAgent(shutdown = new AbortController().signal) {
           // Signed MCP Events: the Dot answers through t3_reply and needs the session registered for tools too.
           reason = await browserTurn((t, cb) => mcpTurn(sessionId, t, cb, signal));
         } else if (FAKE) {
-          reason = (await fakeLock.withLock(assistantId, signal, () => browserTurn((t, cb) => fakeTurn(t, cb, signal)))) ?? "cancelled";
+          reason = (await fakeLock.withLock(assistantId, signal, () => browserTurn((t, cb, sendOpts) => fakeTurn(t, cb, signal, sendOpts)))) ?? "cancelled";
         } else {
           const b = backend(assistantBackend);
           reason = await b.runTurn(sessionId, signal, async (conv) => {
-            const turn: Turn = (t, cb) => conv.send(t, cb, signal);
+            const turn: Turn = (t, cb, sendOpts) => conv.send(t, cb, signal, sendOpts);
             const contextSwitched = !conv.isolated && b.didSessionSwitch(sessionId, s.cwd);
             return browserTurn(turn, {
               contextSwitched,

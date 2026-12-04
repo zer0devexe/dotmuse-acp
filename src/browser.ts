@@ -12,11 +12,69 @@ import {
   SharedSessionTracker,
   isConversationUrl,
 } from "./sessions.js";
+import type { ToolActivity } from "./mcp/tool-sessions.js";
 
 /** Optional: which Dot to open by its sidebar name. Unset = your default Dot (chatgpt.com/dots/home). */
 export const DOTS_NAME = process.env.DOTS_NAME?.trim() || "";
 export const DOTS_HOME_URL = "https://chatgpt.com/dots/home";
-export const RESPONSE_TIMEOUT_MS = Number(process.env.DOTS_TIMEOUT_MS ?? 300_000);
+export const DEFAULT_QUIET_MS = 20_000;
+export const DEFAULT_SETTLE_MS = 4_000;
+export const DEFAULT_CONTINUATION_MS = 20_000;
+export const DEFAULT_MCP_TOOL_QUIET_MS = 20_000;
+
+export function parseMs(value: string | undefined, fallback: number): number {
+  if (value === undefined || value.trim() === "") return fallback;
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
+}
+
+export const RESPONSE_TIMEOUT_MS = parseMs(process.env.DOTS_TIMEOUT_MS, 300_000);
+
+const FILLER_PREFIX =
+  /^(?:(?:vale|ok|okay|perfecto|entendido|claro|bien|ahora|enseguida|en seguida|primero|luego|despues|a continuacion|entonces|bueno|genial|listo|de acuerdo|si|sure|alright|great|now|first|next|then|got it)[,.;:\s]+)+/;
+
+const PENDING_REPLY_RE = new RegExp(
+  "^(?:" +
+    "voy a\\b|" +
+    "(?:(?:te\\s+)?(?:lo|la|los|las)\\s+|te\\s+)?(?:compruebo|reviso|miro|busco|verifico|consulto|chequeo|ejecuto|pruebo|leo|abro|analizo|investigo)\\b|" +
+    "(?:dejame|permiteme)\\b|" +
+    "(?:dame|espera)\\s+(?:un\\s+)?(?:segundo|momento|instante|minuto)\\b|" +
+    "un\\s+(?:segundo|momento|instante)\\b|" +
+    "(?:estoy\\s+)?(?:comprobando|revisando|buscando|verificando|consultando|ejecutando|probando|leyendo|abriendo|mirando|analizando|investigando)\\b|" +
+    "(?:estoy\\s+)?en\\s+ello\\b|" +
+    "(?:let me|allow me to)\\s+(?:check|look|read|inspect|verify|search|run|test|open|review|see|find|fetch|grab|pull|examine|investigate)\\b|" +
+    "(?:i(?:'ll| will| am going to|'m going to)|going to)\\s+(?:check|look|read|inspect|verify|search|run|test|open|review|see|find|fetch|grab|pull|examine|investigate)\\b|" +
+    "(?:i(?:'m| am)\\s+)?(?:checking|looking|reading|inspecting|verifying|searching|running|testing|opening|reviewing|fetching|examining|investigating)\\b|" +
+    "(?:one moment|just a (?:moment|second)|hold on|hang on|give me a (?:sec|second|moment)|on it)\\b" +
+  ")",
+);
+
+/**
+ * Heuristic: true when the assistant's latest message looks like a pending/introductory update
+ * (ends with ":" or phrases like "voy a…", "compruebo…", "déjame…") before the final reply.
+ */
+export function looksLikePendingReply(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  if (trimmed.endsWith(":")) return true;
+
+  const lines = trimmed.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  const lastLine = lines[lines.length - 1] ?? "";
+  const sentences = lastLine.split(/(?<=[.!?…])\s+/).map((sentence) => sentence.trim()).filter(Boolean);
+  const lastSentence = sentences[sentences.length - 1] ?? lastLine;
+  if (lastSentence.length > 260) return false;
+
+  const normalized = lastSentence
+    .replace(/^[\s\-*•>""«"'`(]+/, "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(FILLER_PREFIX, "");
+
+  return PENDING_REPLY_RE.test(normalized);
+}
 // Headless Chromium gets a Cloudflare challenge on chatgpt.com, so default to headed.
 const HEADLESS = process.env.DOTS_HEADLESS === "1";
 
@@ -51,13 +109,18 @@ export function ownBrowserWsUrl(profileDir: string, port: number): string {
   return ws;
 }
 
+export type SendOptions = {
+  /** Optional MCP tool activity signal for this session (active call count + last call timestamp). */
+  toolActivity?: (refresh?: boolean) => Promise<ToolActivity> | ToolActivity;
+};
+
 export type TurnContext = {
   /** True if this session has its own dedicated web conversation; false if sharing the assistant's chat. */
   isolated: boolean;
   /** Current URL of the web conversation. */
   url: string;
   /** Sends one message in this conversation (caller already holds the full-turn lock). */
-  send: (text: string, onDelta: (chunk: string) => void, signal: AbortSignal) => Promise<"end_turn" | "cancelled">;
+  send: (text: string, onDelta: (chunk: string) => void, signal: AbortSignal, opts?: SendOptions) => Promise<"end_turn" | "cancelled">;
 };
 
 export type BackendOptions = {
@@ -65,9 +128,15 @@ export type BackendOptions = {
   profileDir?: string;
   pinnedUrl?: string;
   getContext?: () => Promise<BrowserContext>;
-  sendRaw?: (page: Page, text: string, onDelta: (chunk: string) => void, signal: AbortSignal) => Promise<"end_turn" | "cancelled">;
+  sendRaw?: (page: Page, text: string, onDelta: (chunk: string) => void, signal: AbortSignal, opts?: SendOptions) => Promise<"end_turn" | "cancelled">;
   newChatSettleMs?: number;
   lockPollMs?: number;
+  responseTimeoutMs?: number;
+  quietMs?: number;
+  settleMs?: number;
+  continuationMs?: number;
+  mcpToolQuietMs?: number;
+  pollIntervalMs?: number;
 };
 
 type SessionEntry = {
@@ -488,8 +557,9 @@ async function sendAndStream(
   text: string,
   onDelta: (chunk: string) => void,
   signal: AbortSignal,
+  sendOpts?: SendOptions,
 ): Promise<"end_turn" | "cancelled"> {
-  const res = await turnLocks.withLock(`shared:${kind}`, signal, () => sendRaw(page, text, onDelta, signal));
+  const res = await turnLocks.withLock(`shared:${kind}`, signal, () => sendRaw(page, text, onDelta, signal, sendOpts));
   return res ?? "cancelled";
 }
 
@@ -500,7 +570,9 @@ async function sendAndStreamNow(
   text: string,
   onDelta: (chunk: string) => void,
   signal: AbortSignal,
+  sendOpts?: SendOptions,
 ): Promise<"end_turn" | "cancelled"> {
+  const pollIntervalMs = opts?.pollIntervalMs ?? 400;
   // Let lazily-loaded history settle, then remember every message already on screen.
   // Wait for history to stop loading, then remember every Dot message already on screen:
   // only messages that appear after we send are part of this turn.
@@ -509,7 +581,7 @@ async function sendAndStreamNow(
     const n = await page.locator(selectors.assistantMessage).count();
     if (n === prevCount && n > 0) break;
     prevCount = n;
-    await page.waitForTimeout(400);
+    await page.waitForTimeout(pollIntervalMs);
   }
   const seen = new Set<string>(await page.evaluate(
     (msg) => Array.from(document.querySelectorAll(msg)).map((el, i) => el.getAttribute("data-message-id") || `old${i}`),
@@ -539,16 +611,30 @@ async function sendAndStreamNow(
   // Wait for a NEW copy of our message, so an identical earlier one isn't used as the anchor.
   while ((await countMine(page, text)) <= mineBefore) {
     if (Date.now() > sentDeadline) throw new Error("El mensaje no apareció en el chat del Dot.");
-    await page.waitForTimeout(150);
+    await page.waitForTimeout(Math.min(150, pollIntervalMs));
   }
 
-  const deadline = Date.now() + RESPONSE_TIMEOUT_MS;
+  const responseTimeoutMs = opts?.responseTimeoutMs ?? parseMs(process.env.DOTS_TIMEOUT_MS, RESPONSE_TIMEOUT_MS);
+  const deadline = Date.now() + responseTimeoutMs;
   // Dots often send a short "on it" message, run tools with no visible streaming, then send
   // the real answer. So after a message we wait a long quiet period before ending the turn.
-  const quietMs = Number(process.env.DOTS_QUIET_MS ?? 20_000);
-  // Once the Dots page's own "working" indicator has been seen, trust it: end shortly after it goes off.
-  const settleMs = Number(process.env.DOTS_SETTLE_MS ?? 4_000);
+  const quietMs = opts?.quietMs ?? parseMs(process.env.DOTS_QUIET_MS, DEFAULT_QUIET_MS);
+  // Once the page's own "working" indicator has been seen, wait a short grace period after it
+  // disappears in case a new message or indicator shows up before closing the turn.
+  const settleMs = opts?.settleMs ?? parseMs(process.env.DOTS_SETTLE_MS, DEFAULT_SETTLE_MS);
+  // Extend the wait when the latest message ends in ":" or a pending phrase ("voy a…", "compruebo…", "déjame…").
+  const continuationMs = opts?.continuationMs ?? parseMs(process.env.DOTS_CONTINUATION_MS, DEFAULT_CONTINUATION_MS);
+  // Keep waiting while an MCP tool call is active or finished recently.
+  const mcpToolQuietMs = opts?.mcpToolQuietMs ?? parseMs(process.env.DOTS_MCP_TOOL_QUIET_MS, DEFAULT_MCP_TOOL_QUIET_MS);
+
+  const isMcpBusy = (activity: ToolActivity, now: number) =>
+    activity.activeCalls > 0 || (activity.lastCallAt !== null && now - activity.lastCallAt < mcpToolQuietMs);
+
   let sawBusy = false;
+  let wasStreaming = false;
+  let busyEndedAt = 0;
+  let lastMessageText = "";
+  let sawMcpTool = false;
   const emitted = new Map<string, string>(); // message id -> text already sent
   let stableSince = 0;
   while (Date.now() < deadline) {
@@ -556,7 +642,11 @@ async function sendAndStreamNow(
       await page.locator(selectors.stopButton).first().click({ timeout: 2000 }).catch(() => {});
       return "cancelled";
     }
-    await page.waitForTimeout(400);
+    await page.waitForTimeout(pollIntervalMs);
+    if (signal.aborted) {
+      await page.locator(selectors.stopButton).first().click({ timeout: 2000 }).catch(() => {});
+      return "cancelled";
+    }
     const fresh = (await repliesAfter(page, text)).filter((m) => !seen.has(m.id) && m.text.trim());
     for (const m of fresh) {
       const prev = emitted.get(m.id);
@@ -568,13 +658,45 @@ async function sendAndStreamNow(
         else log("re-render detectado; texto no incremental");
         emitted.set(m.id, m.text); stableSince = Date.now();
       }
+      lastMessageText = m.text;
     }
     const streaming = (await page.locator(selectors.stopButton).first().isVisible().catch(() => false))
       || (await busyAfter(page, text));
-    if (streaming) { stableSince = Date.now(); sawBusy = true; }
-    if (emitted.size > 0 && !streaming && Date.now() - stableSince > (sawBusy ? settleMs : quietMs)) {
-      log(`fin de turno: ${emitted.size} mensaje(s) del Dot (indicador ${sawBusy ? "visto" : "no visto"})`);
-      return "end_turn";
+    const now = Date.now();
+    if (streaming) {
+      stableSince = now;
+      sawBusy = true;
+    } else if (wasStreaming) {
+      busyEndedAt = now;
+    }
+    wasStreaming = streaming;
+
+    let mcpBusy = false;
+    if (sendOpts?.toolActivity) {
+      const activity = await sendOpts.toolActivity(false);
+      if (activity.activeCalls > 0 || activity.lastCallAt !== null) sawMcpTool = true;
+      mcpBusy = isMcpBusy(activity, now);
+    }
+
+    if (emitted.size > 0 && !streaming && !mcpBusy) {
+      const looksPending = looksLikePendingReply(lastMessageText);
+      const baseWaitMs = sawBusy ? settleMs : quietMs;
+      const requiredWaitMs = looksPending ? Math.max(baseWaitMs, continuationMs) : baseWaitMs;
+      const quietSince = Math.max(stableSince, busyEndedAt);
+      if (now - quietSince >= requiredWaitMs) {
+        if (sendOpts?.toolActivity) {
+          const confirmed = await sendOpts.toolActivity(true);
+          if (confirmed.activeCalls > 0 || confirmed.lastCallAt !== null) sawMcpTool = true;
+          if (isMcpBusy(confirmed, Date.now())) continue;
+        }
+        log(
+          `fin de turno: ${emitted.size} mensaje(s) del Dot ` +
+          `(indicador ${sawBusy ? "visto" : "no visto"}` +
+          `${looksPending ? ", espera extendida" : ""}` +
+          `${sawMcpTool ? ", MCP usado" : ""})`,
+        );
+        return "end_turn";
+      }
     }
   }
   log("timeout esperando respuesta");
@@ -596,7 +718,7 @@ async function runWithSharedLock(
     return await fn({
       isolated: false,
       url: page.url(),
-      send: (text, onDelta, sig) => sendRaw(page, text, onDelta, sig),
+      send: (text, onDelta, sig, sendOpts) => sendRaw(page, text, onDelta, sig, sendOpts),
     });
   } finally {
     releaseFile?.();
@@ -627,8 +749,8 @@ async function runTurn(
       return await fn({
         isolated: true,
         url: page.url(),
-        send: async (text, onDelta, sig) => {
-          const res = await sendRaw(page, text, onDelta, sig);
+        send: async (text, onDelta, sig, sendOpts) => {
+          const res = await sendRaw(page, text, onDelta, sig, sendOpts);
           captureUrl(sessionId, entry);
           return res;
         },

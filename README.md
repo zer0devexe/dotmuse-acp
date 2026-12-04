@@ -91,7 +91,8 @@ Por defecto Dot abre **tu Dot principal** (`chatgpt.com/dots/home`) y Muse abre 
 | `DOTS_DOT_NAME` / `DOTS_MUSE_NAME` | `Dot` / `Muse` | Nombres en el selector de modelos (también en `config.json`) |
 | `DOTS_NAME` | — | Nombre del Dot en la barra lateral, si tienes varios |
 | `DOTS_CONVERSATION_URL` | — | URL directa del chat (asistente por defecto) |
-| `DOTS_SETTLE_MS` | `4000` | Espera tras apagarse el indicador de "escribiendo" antes de cerrar el turno |
+| `DOTS_SETTLE_MS` | `4000` | Periodo de gracia tras apagarse el indicador de "escribiendo" antes de cerrar el turno |
+| `DOTS_CONTINUATION_MS` | `20000` | Espera extendida si el último mensaje acaba en `:` o en una frase pendiente ("voy a…", "compruebo…", "déjame…") |
 | `DOTS_QUIET_MS` | `20000` | Espera sin mensajes nuevos si la página no muestra indicador |
 | `DOTS_TIMEOUT_MS` | `300000` | Tiempo máximo por respuesta |
 | `DOTS_HEADLESS` | `0` | `1` para navegador oculto (Cloudflare suele bloquearlo) |
@@ -182,6 +183,7 @@ En cada turno, el agente envía a Friday el `sessionId` que debe usar con `list_
 | Variable | Por defecto | Uso |
 |---|---|---|
 | `DOTS_MCP_TOOLS` | detección automática | `1` requiere un daemon accesible. `0` desactiva el modo nativo para el agente. Sin valor, Friday usa este modo cuando puede registrar la sesión por IPC. |
+| `DOTS_MCP_TOOL_QUIET_MS` | `20000` | Tiempo mínimo de espera tras la última actividad de una herramienta MCP antes de dar el turno por terminado. |
 | `DOTS_MCP_PERMISSION_TIMEOUT_MS` | `300000` | Tiempo máximo para responder a un permiso, configurado en el daemon. |
 
 ## Tests
