@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { CONFIG_DIR } from "../paths.js";
+import { log } from "../log.js";
 import { IPC_PORT, loadOrCreateIpcToken } from "./daemon.js";
 import { TOOL_POLL_MS, validToolToken, type ToolActivity, type ToolCredentials, type ToolEvent, type ToolEvents, type ToolRegistration } from "./tool-sessions.js";
 
@@ -84,16 +85,18 @@ export async function registerToolSession(sessionId: string, cwd: string, requir
   if (!token) {
     try { token = readFileSync(join(CONFIG_DIR, "ipc-token"), "utf8").trim(); } catch {}
   }
-  if (!token && !required) return;
-  if (!token) throw new Error("Falta el token IPC. Arranca ‘dots-acp serve’ y comparte su carpeta de configuración o DOTS_IPC_TOKEN.");
   try {
+    if (!token) throw new Error("Falta el token IPC. Arranca ‘dots-acp serve’ y comparte su carpeta de configuración o DOTS_IPC_TOKEN.");
     const { registrationId, toolToken } = await postIpc<ToolCredentials>(token, "register", { sessionId, cwd, delegate }, AbortSignal.timeout(IPC_TIMEOUT_MS));
     if (typeof registrationId !== "string" || !validToolToken(toolToken)) {
       throw new Error("Respuesta de registro IPC no válida. Comprueba que el agente y el daemon tienen la misma versión.");
     }
     return new ToolSessionClient(token, { sessionId, registrationId }, toolToken);
-  } catch (e: any) {
-    if (required) throw new Error(`No se pudo registrar la sesión para herramientas MCP. Comprueba ‘dots-acp serve’ y el token IPC (${e?.message ?? e}).`);
+  } catch (e) {
+    let reason = e instanceof Error ? e.message : String(e);
+    if (e instanceof Error && e.cause instanceof Error) reason += ` (${e.cause.message})`;
+    if (required) throw new Error(`No se pudo registrar la sesión para herramientas MCP. ${reason}`, { cause: e });
+    log("Se usarán herramientas por texto porque falló el registro MCP:", reason);
   }
 }
 

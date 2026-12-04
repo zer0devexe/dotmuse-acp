@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { createHmac, randomBytes } from "node:crypto";
 import { sign, verifySignature, secretKey, verifyCallback } from "../mcp/webhook.js";
-import { Daemon } from "../mcp/daemon.js";
+import { Daemon, loadOrCreateToken } from "../mcp/daemon.js";
 import { promptViaDaemon } from "../mcp/client.js";
 
 process.env.DOTS_ALLOW_HTTP_CALLBACK = "1";
@@ -17,6 +17,33 @@ test("secret validation", () => {
   assert.throws(() => secretKey("abc"));
   assert.throws(() => secretKey("whsec_" + randomBytes(10).toString("base64")));
   assert.throws(() => secretKey("whsec_" + randomBytes(65).toString("base64")));
+});
+
+test("the public MCP token requires at least 24 characters", (t) => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "dots-mcp-token-"));
+  const original = process.env.DOTS_MCP_TOKEN;
+  t.after(() => {
+    if (original === undefined) delete process.env.DOTS_MCP_TOKEN;
+    else process.env.DOTS_MCP_TOKEN = original;
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  });
+  for (const token of ["", "x".repeat(23), "   short-test-token   "]) {
+    process.env.DOTS_MCP_TOKEN = token;
+    assert.throws(() => loadOrCreateToken(stateDir), /DOTS_MCP_TOKEN.*24 caracteres/);
+  }
+  const token = "x".repeat(24);
+  process.env.DOTS_MCP_TOKEN = token;
+  assert.deepEqual(loadOrCreateToken(stateDir), { token, created: false });
+  const file = path.join(stateDir, "mcp-token");
+  assert.equal(fs.existsSync(file), false);
+
+  delete process.env.DOTS_MCP_TOKEN;
+  const generated = loadOrCreateToken(stateDir);
+  assert.equal(generated.created, true);
+  assert.ok(generated.token.length >= 24);
+  assert.deepEqual(loadOrCreateToken(stateDir), { token: generated.token, created: false });
+  fs.writeFileSync(file, "short-test-token\n");
+  assert.throws(() => loadOrCreateToken(stateDir), /mcp-token.*24 caracteres/);
 });
 
 test("Standard Webhooks signature", () => {

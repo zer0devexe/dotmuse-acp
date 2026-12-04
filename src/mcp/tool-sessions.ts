@@ -2,13 +2,14 @@ import { randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { safeEqual } from "../secure.js";
-import { isDelegateTool, needsPermission, runTool, type ToolCall } from "../tools.js";
+import { isDelegateTool, needsPermission, runTool, TOOL_PROCESS_GRACE_MS, type ToolCall } from "../tools.js";
 
 const MAX_ARGUMENT_BYTES = 64 * 1024;
 const MAX_SESSION_ID_LENGTH = 256;
 const MAX_QUEUED_EVENTS = 48;
 export const TOOL_POLL_MS = 15_000;
-const LEASE_MS = 2 * TOOL_POLL_MS + 5_000;
+const POLL_GRACE_MS = 5_000;
+const LEASE_MS = 2 * TOOL_POLL_MS + POLL_GRACE_MS;
 
 type Field = { type: "string"; description?: string } | { type: "integer"; minimum: number } | { type: "boolean"; description?: string }
   | { type: "array"; items: { type: "string" } };
@@ -101,27 +102,40 @@ type ToolSession = ToolCredentials & {
   results: Map<string, (output: string, failed: boolean) => boolean>;
   events: ToolEvent[];
   cursor: number;
+  pollFreshUntil: number;
   wake?: () => void;
   lease?: NodeJS.Timeout;
 };
 
 export class ToolSessions {
-  private sessions = new Map<string, ToolSession>();
+  private readonly sessions = new Map<string, ToolSession>();
+  private readonly calls = new Set<Promise<ToolResult>>();
+  private readonly pendingKills = new Set<() => void>();
+  private closing?: Promise<void>;
 
   constructor(private permissionTimeoutMs: number) {}
 
-  register(sessionId: unknown, cwd: unknown, delegate: unknown = false): ToolCredentials | undefined {
-    if (!validSessionId(sessionId) || typeof cwd !== "string" || !path.isAbsolute(cwd)) return;
-    if (this.sessions.has(sessionId)) return;
+  register(sessionId: unknown, cwd: unknown, delegate: unknown = false): ToolCredentials | { error: string } {
+    if (this.closing) return { error: "El daemon MCP se está cerrando." };
+    if (!validSessionId(sessionId) || typeof cwd !== "string" || !path.isAbsolute(cwd)) {
+      return { error: "Se requieren un sessionId válido y un cwd absoluto." };
+    }
+    const previous = this.sessions.get(sessionId);
+    if (previous && Date.now() < previous.pollFreshUntil) {
+      return { error: "Sesión en uso: otro agente ACP mantiene activo el registro." };
+    }
     let realCwd: string;
     try {
       realCwd = fs.realpathSync(cwd);
-      if (!fs.statSync(realCwd).isDirectory()) return;
-    } catch { return; }
+      if (!fs.statSync(realCwd).isDirectory()) return { error: "El cwd no es un directorio." };
+    } catch { return { error: "No se puede acceder al cwd de la sesión." }; }
     const registrationId = randomUUID();
     const toolToken = randomBytes(24).toString("base64url");
     const session: ToolSession = { registrationId, toolToken, cwd: realCwd, abort: new AbortController(),
-      active: new Set(), lastCallAt: null, permissions: new Map(), delegate: delegate === true ? "yes" : delegate === "nested" ? "nested" : "no", results: new Map(), events: [], cursor: 0 };
+      active: new Set(), lastCallAt: null, permissions: new Map(), delegate: delegate === true ? "yes" : delegate === "nested" ? "nested" : "no", results: new Map(),
+      events: [], cursor: 0,
+      pollFreshUntil: Date.now() + POLL_GRACE_MS };
+    if (previous) this.remove(sessionId, previous);
     this.sessions.set(sessionId, session);
     this.renew(sessionId, session);
     return { registrationId, toolToken };
@@ -133,6 +147,7 @@ export class ToolSessions {
   }
 
   private remove(sessionId: string, session: ToolSession) {
+    if (this.sessions.get(sessionId) !== session) return;
     this.sessions.delete(sessionId);
     clearTimeout(session.lease);
     session.abort.abort();
@@ -140,8 +155,20 @@ export class ToolSessions {
     session.wake?.();
   }
 
-  close() {
+  close(): Promise<void> {
+    return this.closing ??= this.drain();
+  }
+
+  private async drain() {
     for (const [id, session] of this.sessions) this.remove(id, session);
+    if (this.calls.size) {
+      let timer: NodeJS.Timeout | undefined;
+      const deadline = new Promise<void>((resolve) => { timer = setTimeout(resolve, TOOL_PROCESS_GRACE_MS); });
+      await Promise.race([Promise.allSettled(this.calls), deadline]);
+      clearTimeout(timer);
+    }
+    // These can outlive their calls, so sweep even if there were no calls left to await.
+    for (const forceKill of this.pendingKills) forceKill();
   }
 
   private get(registration: ToolRegistration): ToolSession | undefined {
@@ -150,8 +177,9 @@ export class ToolSessions {
   }
 
   private findByToolToken(toolToken: string): ToolSession | undefined {
+    const now = Date.now();
     for (const session of this.sessions.values()) {
-      if (safeEqual(toolToken, session.toolToken)) return session;
+      if (now < session.pollFreshUntil && safeEqual(toolToken, session.toolToken)) return session;
     }
   }
 
@@ -178,16 +206,15 @@ export class ToolSessions {
 
   activity(registration: ToolRegistration): ToolActivity | undefined {
     const session = this.get(registration);
-    if (!session) return;
-    this.renew(registration.sessionId, session);
-    return this.snapshotActivity(session);
+    return session && this.snapshotActivity(session);
   }
 
   async poll(registration: ToolRegistration, cursor: number, signal: AbortSignal): Promise<ToolEvents | undefined> {
     const session = this.get(registration);
-    if (!session || session.wake || !this.acknowledge(session, cursor)) return;
+    if (!session || session.wake || signal.aborted || !this.acknowledge(session, cursor)) return;
     this.renew(registration.sessionId, session);
-    if (!session.events.length && !signal.aborted) {
+    if (!session.events.length) {
+      session.pollFreshUntil = Date.now() + TOOL_POLL_MS + POLL_GRACE_MS;
       await new Promise<void>((resolve) => {
         const timer = setTimeout(wake, TOOL_POLL_MS);
         function wake() {
@@ -200,6 +227,8 @@ export class ToolSessions {
       });
       session.wake = undefined;
     }
+    // A disconnected poll may belong to a dead ACP process. A successful poll gets time to reconnect.
+    session.pollFreshUntil = signal.aborted ? 0 : Date.now() + POLL_GRACE_MS;
     return this.events(session);
   }
 
@@ -221,7 +250,7 @@ export class ToolSessions {
     return resolve?.(String(output ?? ""), failed === true) ?? false;
   }
 
-  private execute(session: ToolSession, toolCallId: string, call: ToolCall, signal: AbortSignal): Promise<{ output: string; failed: boolean }> {
+  private runInAgent(session: ToolSession, toolCallId: string, call: ToolCall, signal: AbortSignal): Promise<{ output: string; failed: boolean }> {
     return new Promise((resolve) => {
       const onAbort = () => done("Llamada MCP cancelada.", true);
       function done(output: string, failed: boolean) {
@@ -287,7 +316,13 @@ export class ToolSessions {
     if (session.events.length + session.active.size * 3 + 4 > MAX_QUEUED_EVENTS) return result("Hay demasiadas llamadas MCP pendientes en esta sesión.", true);
     const signal = requestSignal ? AbortSignal.any([requestSignal, session.abort.signal]) : session.abort.signal;
     if (signal.aborted) return result("Llamada MCP cancelada.", true);
-    const call: ToolCall = { ...input, name };
+    const execution = this.execute(session, { ...input, name }, signal);
+    this.calls.add(execution);
+    try { return await execution; }
+    finally { this.calls.delete(execution); }
+  }
+
+  private async execute(session: ToolSession, call: ToolCall, signal: AbortSignal): Promise<ToolResult> {
     const toolCallId = randomUUID();
     const permissionDeadline = needsPermission(call) ? Date.now() + this.permissionTimeoutMs : undefined;
     session.active.add(toolCallId);
@@ -304,9 +339,9 @@ export class ToolSessions {
     session.lastCallAt = Date.now();
     this.emit(session, { type: "running", toolCallId });
     let output: string, failed: boolean;
-    if (isDelegateTool(call)) ({ output, failed } = await this.execute(session, toolCallId, call, signal));
+    if (isDelegateTool(call)) ({ output, failed } = await this.runInAgent(session, toolCallId, call, signal));
     else {
-      output = await runTool(call, session.cwd, signal);
+      output = await runTool(call, session.cwd, signal, this.pendingKills);
       failed = output.startsWith("error:");
     }
     failed ||= signal.aborted;

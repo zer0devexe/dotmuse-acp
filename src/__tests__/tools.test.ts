@@ -94,3 +94,7 @@ test("delegate asks permission (kind other); delegate_status does not; instructi
   assert.match(toolInstructions("/p", "delegated"), /no puedes usar delegate/);
   assert.equal(parseToolCalls('```tool\n{"name":"delegate","assistant":"jarvis","task":"revisa"}\n```').calls[0].assistant, "jarvis");
 });
+
+test("the tail of a mangled write_file counts as a broken call", () => {
+  assert.equal(parseToolCalls('\\n"}').errors.length, 1);
+});

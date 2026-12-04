@@ -1,10 +1,10 @@
-import { chromium, type BrowserContext, type Page } from "playwright";
+import type { BrowserContext, Page } from "playwright";
 import { DATA_DIR } from "./paths.js";
 import path from "node:path";
-import fs from "node:fs";
 import { BACKEND, urlFor, selectorsFor, type Backend } from "./selectors.js";
 import { log } from "./log.js";
-import { ensurePrivateDir, escapeRegExp, writePrivateFile } from "./secure.js";
+import { escapeRegExp } from "./secure.js";
+import { attachSharedBrowser, type SharedBrowserHandle } from "./shared-browser.js";
 import {
   KeyedLock,
   acquireFileLock,
@@ -77,37 +77,12 @@ export function looksLikePendingReply(text: string): boolean {
 }
 // Headless Chromium gets a Cloudflare challenge on chatgpt.com, so default to headed.
 const HEADLESS = process.env.DOTS_HEADLESS === "1";
+const VIEWPORT = { width: 1280, height: 900 };
 
-/** File (0600, inside the 0700 profile) where the browser owner records its secret CDP WebSocket URL. */
-const CDP_FILE = "dotmuse-cdp.json";
 /** Cross-process lockfile (0600, inside the 0700 profile) serializing full turns on a shared chat tab. */
 const TURN_LOCK_FILE_NAME = "dotmuse-turn.lock";
 
-/**
- * Called by the process that launched the browser: records the per-launch WebSocket URL
- * (it contains a random id) so other dots-acp processes can attach without guessing.
- */
-export async function recordOwnBrowser(profileDir: string, port: number) {
-  const res = await fetch(`http://127.0.0.1:${port}/json/version`);
-  const { webSocketDebuggerUrl } = (await res.json()) as { webSocketDebuggerUrl?: string };
-  if (!webSocketDebuggerUrl) throw new Error("CDP no devolvió webSocketDebuggerUrl");
-  writePrivateFile(path.join(profileDir, CDP_FILE), JSON.stringify({ port, ws: webSocketDebuggerUrl }));
-}
-
-/**
- * WebSocket URL of the browser that owns `profileDir`, read from the file its owner wrote inside
- * the profile. Only our user can read it, and connecting to that exact URL (random per launch)
- * proves the process on the port is our browser, not another listener squatting the port.
- */
-export function ownBrowserWsUrl(profileDir: string, port: number): string {
-  let info: { port?: number; ws?: string };
-  try { info = JSON.parse(fs.readFileSync(path.join(profileDir, CDP_FILE), "utf8")); }
-  catch { throw new Error(`El perfil ${profileDir} está en uso pero no encuentro ${CDP_FILE}; cierra el otro navegador.`); }
-  const ws = info.ws ?? "";
-  if (info.port !== port || !new RegExp(`^ws://127\\.0\\.0\\.1:${port}/devtools/browser/[\\w-]+$`).test(ws))
-    throw new Error(`El navegador del perfil ${profileDir} no escucha en el puerto ${port}; no me conecto.`);
-  return ws;
-}
+export { ownBrowserWsUrl } from "./shared-browser.js";
 
 export type SendOptions = {
   /** Optional MCP tool activity signal for this session (active call count + last call timestamp). */
@@ -188,42 +163,33 @@ const sharedTracker = new SharedSessionTracker(PROFILE_DIR);
 const turnLocks = new KeyedLock();
 
 let ctxPromise: Promise<BrowserContext> | null = null;
-/** True when attached to another process's browser: never close the whole browser or clobber its tabs. */
+let handle: SharedBrowserHandle | null = null;
+/** True when attached to a browser this process did not launch: don't navigate tabs it did not open. */
 let sharedBrowser = false;
 
+/**
+ * Attaches (over CDP) to the profile's shared browser, launching it as an independent process if
+ * nobody has. The browser outlives this process while other dots-acp processes use it.
+ */
 async function getContext(headless = HEADLESS, visible = false): Promise<BrowserContext> {
   if (opts?.getContext) return opts.getContext();
   if (!ctxPromise) {
-    // The profile holds the logged-in cookies: owner only.
-    ensurePrivateDir(PROFILE_DIR);
-    ctxPromise = chromium
-      .launchPersistentContext(PROFILE_DIR, {
-        headless,
-        handleSIGINT: false,
-        handleSIGTERM: false,
-        viewport: { width: 1280, height: 900 },
-        // Own window class so window managers can hide it (e.g. Hyprland special workspace).
-        // The debugging port lets other dots-acp processes (one per T3 chat) share this browser.
-        args: [
-          "--disable-blink-features=AutomationControlled",
-          `--remote-debugging-port=${CDP_PORT}`,
-          "--remote-debugging-address=127.0.0.1",
-          ...(!visible && process.platform === "linux" ? [`--class=${WINDOW_CLASS}`] : []),
-        ],
-      })
-      .then(async (ctx) => {
-        await recordOwnBrowser(PROFILE_DIR, CDP_PORT).catch((e) => log("no pude registrar el navegador para compartirlo:", e?.message ?? e));
-        return ctx;
-      })
-      .catch(async (e) => {
-        if (!/existing browser session|ProcessSingleton|in use/i.test(String(e?.message ?? e))) throw e;
-        // Another dots-acp already owns the profile: attach to its browser instead.
-        log(`perfil en uso; me conecto al navegador existente (puerto ${CDP_PORT})`);
-        const browser = await chromium.connectOverCDP(await ownBrowserWsUrl(PROFILE_DIR, CDP_PORT));
-        sharedBrowser = true;
-        return browser.contexts()[0] ?? (await browser.newContext());
+    const p = attachSharedBrowser({ profileDir: PROFILE_DIR, port: CDP_PORT, windowClass: WINDOW_CLASS, headless, visible })
+      .then((h) => {
+        handle = h;
+        sharedBrowser = !h.launched;
+        h.browser.on("disconnected", () => {
+          if (handle === h) handle = null;
+          if (ctxPromise === p) ctxPromise = null;
+        });
+        // Same fixed layout as the old persistent context, whatever size the window manager gives the window.
+        const fixViewport = (pg: Page) => void pg.setViewportSize(VIEWPORT).catch(() => {});
+        h.context.pages().forEach(fixViewport);
+        h.context.on("page", fixViewport);
+        return h.context;
       });
-    ctxPromise.then((c) => c.on("close", () => (ctxPromise = null))).catch(() => (ctxPromise = null));
+    ctxPromise = p;
+    p.catch(() => { if (ctxPromise === p) ctxPromise = null; });
   }
   return ctxPromise;
 }
@@ -234,22 +200,20 @@ const isolatedPages = new WeakSet<Page>();
 let dotPage: Promise<Page> | null = null;
 
 async function closeContext() {
-  if (sharedBrowser) {
-    // Close only isolated tabs we created whose conversation URL is already persisted.
-    for (const entry of sessionEntries.values()) {
-      if (entry.isolated && entry.urlSaved && entry.page && !entry.page.isClosed()) {
-        await entry.page.close().catch(() => {});
-      }
+  // Close only isolated tabs we created whose conversation URL is already persisted;
+  // the browser and every other tab stay for the other processes.
+  for (const entry of sessionEntries.values()) {
+    if (entry.isolated && entry.urlSaved && entry.page && !entry.page.isClosed()) {
+      await entry.page.close().catch(() => {});
     }
   }
   sessionEntries.clear();
   dotPage = null;
-  if (ctxPromise) {
-    const ctx = await ctxPromise.catch(() => null);
-    if (sharedBrowser) await ctx?.browser()?.close().catch(() => {}); // only disconnects
-    else await ctx?.close().catch(() => {});
-  }
+  if (ctxPromise) await ctxPromise.catch(() => null);
+  const h = handle;
+  handle = null;
   ctxPromise = null;
+  await h?.release();
 }
 
 async function waitComposerOrLogin(page: Page): Promise<"composer" | "unknown"> {

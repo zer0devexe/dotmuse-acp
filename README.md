@@ -19,7 +19,7 @@ Los dos viven en un solo agente y se eligen en el selector de modelos, igual que
 - **Retoma sesiones:** T3 Code puede volver a abrir un chat anterior; el agente reabre la conversación web guardada de esa sesión (o se reengancha al Dot).
 - **Mensajes limpios:** quita las instrucciones internas que T3 Code añade a cada mensaje y, al cambiar de modelo en mitad de un chat, el resumen del hilo. El asistente solo ve tu texto.
 - **`/goal`:** `/goal <objetivo>` le da un objetivo, `/goal` pregunta cómo va y `/goal clear` lo cancela.
-- **Sesiones aisladas y turnos sin mezclar:** varios chats comparten el mismo navegador sin abrir ventanas nuevas. En Muse intenta abrir un chat aparte por sesión y recordar su URL; cuando varias sesiones comparten conversación (como ocurre con Dot), cada turno completo —incluyendo todas sus rondas de herramientas— se serializa de principio a fin.
+- **Sesiones aisladas y turnos sin mezclar:** varios chats comparten el mismo navegador sin abrir ventanas nuevas. El navegador se lanza como proceso independiente y todos los procesos se conectan a él; sigue abierto mientras quede algún chat conectado y lo cierra el último en salir. En Muse intenta abrir un chat aparte por sesión y recordar su URL; cuando varias sesiones comparten conversación (como ocurre con Dot), cada turno completo —incluyendo todas sus rondas de herramientas— se serializa de principio a fin.
 
 ## Seguridad
 
@@ -162,7 +162,7 @@ T3 Code ──ACP──▶ dots-acp (DOTS_TRANSPORT=mcp-events) ──IPC 127.0.
 |---|---|---|
 | `DOTS_TRANSPORT` | (navegador) | `mcp-events` para este modo |
 | `DOTS_MCP_PORT` / `DOTS_MCP_HOST` | `8787` / `127.0.0.1` | Endpoint MCP |
-| `DOTS_MCP_TOKEN` | generado | Token (ruta `/mcp/<token>` o `Authorization: Bearer`) |
+| `DOTS_MCP_TOKEN` | generado | Token de al menos 24 caracteres (ruta `/mcp/<token>` o `Authorization: Bearer`) |
 | `DOTS_IPC_PORT` | `8788` | IPC local |
 | `DOTS_IPC_TOKEN` | generado en `ipc-token` | Token del IPC local; el agente y el daemon deben compartir la carpeta de configuración o este valor |
 | `DOTS_CONFIG_DIR` | `~/.config/dots-acp` | Token y suscripciones |
