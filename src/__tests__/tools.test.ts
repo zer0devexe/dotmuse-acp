@@ -76,3 +76,7 @@ test("a mangled tool call is reported instead of ending the turn", () => {
 test("escaped newlines left in prose count as a mangled call", () => {
   assert.equal(parseToolCalls('Image not found\\n\\n## Churn por antigüedad\\n\\n| a |').errors.length, 1);
 });
+
+test("the tail of a mangled write_file counts as a broken call", () => {
+  assert.equal(parseToolCalls('\\n"}').errors.length, 1);
+});
