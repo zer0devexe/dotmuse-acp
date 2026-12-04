@@ -8,6 +8,9 @@ const HARNESS_TAGS = [
 
 /** Keeps only the user's own text: unwraps <user_request> and drops harness blocks. */
 export function cleanPrompt(raw: string): string {
+  // T3 Code context handoff (switching provider mid-thread): keep only the new user message.
+  const handoff = raw.match(/^Context handoff[\s\S]*\nUser message:\n([\s\S]*)$/);
+  if (handoff) raw = handoff[1];
   const req = raw.match(/<user_request>([\s\S]*?)<\/user_request>/);
   if (req) return req[1].trim();
   let out = raw;

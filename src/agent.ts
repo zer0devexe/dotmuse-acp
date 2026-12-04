@@ -69,6 +69,7 @@ export async function runAgent() {
         .map((b: any) => (b.type === "text" ? b.text : b.type === "resource_link" ? b.uri : ""))
         .filter(Boolean).join("\n\n");
       const text = toDotText(rawText);
+      log(`prompt: ${rawText.length} caracteres recibidos -> ${text.length} enviados: ${JSON.stringify(text.slice(0, 80))}`);
       const run = s.busy.then(async () => {
         s.abort = new AbortController();
         const onChunk = (chunk: string) => {

@@ -16,3 +16,8 @@ test("/goal becomes an instruction", () => {
   assert.equal(expandCommand("hola /goal"), null);
   assert.match(toDotText("<user_request>/goal x</user_request>"), /Nuevo objetivo: x/);
 });
+
+test("T3 context handoff keeps only the new user message", () => {
+  const raw = "Context handoff (delta_since_target_last_seen):\nProvider context handoff. Thread: x.\n\n[Historical user; ...]\nviejo\n\nUser message:\nhola";
+  assert.equal(cleanPrompt(raw), "hola");
+});
