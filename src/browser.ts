@@ -16,13 +16,14 @@ const HEADLESS = process.env.DOTS_HEADLESS === "1";
 
 let ctxPromise: Promise<BrowserContext> | null = null;
 
-export async function getContext(headless = HEADLESS): Promise<BrowserContext> {
+export async function getContext(headless = HEADLESS, visible = false): Promise<BrowserContext> {
   if (!ctxPromise) {
     fs.mkdirSync(PROFILE_DIR, { recursive: true });
     ctxPromise = chromium.launchPersistentContext(PROFILE_DIR, {
       headless,
       viewport: { width: 1280, height: 900 },
-      args: ["--disable-blink-features=AutomationControlled"],
+      // Own window class so window managers can hide it (e.g. Hyprland special workspace).
+      args: ["--disable-blink-features=AutomationControlled", ...(visible ? [] : ["--class=dots-acp"])],
     });
     ctxPromise.then((c) => c.on("close", () => (ctxPromise = null))).catch(() => (ctxPromise = null));
   }

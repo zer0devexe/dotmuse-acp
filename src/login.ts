@@ -4,7 +4,7 @@ import { log } from "./log.js";
 
 export async function runLogin() {
   log(`Abriendo navegador con perfil ${PROFILE_DIR}. Inicia sesión en ChatGPT y cierra la ventana al terminar.`);
-  const ctx = await getContext(false);
+  const ctx = await getContext(false, true);
   const page = ctx.pages()[0] ?? (await ctx.newPage());
   await page.goto(CHATGPT_URL);
   await new Promise<void>((r) => ctx.on("close", () => r()));

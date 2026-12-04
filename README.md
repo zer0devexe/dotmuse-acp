@@ -73,6 +73,16 @@ Por defecto abre **tu Dot principal** (`chatgpt.com/dots/home`). Variables de en
 | `DOTS_HEADLESS` | `0` | `1` para navegador oculto (Cloudflare suele bloquearlo) |
 | `DOTS_PROFILE_DIR` | `~/.config/dots-acp/profile` | Perfil persistente de Chromium |
 
+### Ocultar la ventana del navegador
+
+Cloudflare bloquea el navegador sin ventana, así que se abre una ventana real con la clase `dots-acp` (la de `login` no la lleva, para que la veas). Puedes mandarla a un sitio oculto con una regla de tu gestor de ventanas. En **Hyprland** (Lua, por ejemplo Omarchy):
+
+```lua
+o.window("^dots-acp$", { workspace = "special:dots silent", no_initial_focus = true })
+```
+
+En sintaxis clásica de `hyprland.conf`: `windowrule = workspace special:dots silent, class:^(dots-acp)$`. En i3/Sway: `for_window [class="dots-acp"] move scratchpad`.
+
 ## Cómo funciona (modo navegador)
 
 - `initialize` precarga el navegador y el chat del Dot.
