@@ -1,30 +1,31 @@
 # dotmuse-acp
 
-Usa tu **Dot de ChatGPT** (F.R.I.D.A.Y) y tu asistente de **Muse** (J.A.R.V.I.S) como agentes dentro de [T3 Code](https://t3.codes) o de cualquier cliente [ACP (Agent Client Protocol)](https://agentclientprotocol.com).
+Lleva tus asistentes personales de la web a [T3 Code](https://t3.codes) o a cualquier cliente [ACP (Agent Client Protocol)](https://agentclientprotocol.com):
 
-*English summary: an ACP agent that bridges your ChatGPT Dot and your muse.ai (Meta) assistant into T3 Code or any ACP client. Dots have no public API, so it either drives your own logged-in chatgpt.com session with Playwright, or uses OpenAI's official MCP Events. See the steps below.*
+- **F.R.I.D.A.Y**: tu **Dot de ChatGPT** (chatgpt.com/dots).
+- **J.A.R.V.I.S**: tu asistente de **Muse** (muse.ai, de Meta).
 
-> ⚠️ **No oficial.** Dots no tiene API pública. El modo navegador automatiza tu propia sesión de chatgpt.com, lo que puede incumplir los Términos de OpenAI y poner en riesgo tu cuenta. Úsalo bajo tu responsabilidad. El modo **MCP Events** usa solo la vía oficial.
+Los dos viven en un solo agente y se eligen en el selector de modelos, igual que eliges modelo con Claude. Puedes cambiar de uno a otro en el mismo chat.
+
+*English summary: one ACP agent that brings your ChatGPT Dot (F.R.I.D.A.Y) and your muse.ai assistant (J.A.R.V.I.S) into T3 Code or any ACP client, selectable from the model picker. Neither has a public API, so it drives your own logged-in browser sessions with Playwright. For Dots there is also an official mode through OpenAI's MCP Events.*
+
+> ⚠️ **No oficial.** Ni Dots ni Muse tienen API pública. El modo navegador automatiza tus propias sesiones de chatgpt.com y muse.ai, lo que puede incumplir sus términos de uso y poner en riesgo tus cuentas. Úsalo bajo tu responsabilidad. El modo **MCP Events** (solo Dots) usa únicamente la vía oficial.
 
 ## Qué hace
 
-- Un solo agente con dos asistentes en el selector de modelos: **F.R.I.D.A.Y** (tu Dot en chatgpt.com) y **J.A.R.V.I.S** (tu chat en muse.ai). Puedes cambiar entre ellos en el mismo chat; cada uno usa su propio navegador y perfil.
-- Retoma sesiones anteriores y solo te devuelve las respuestas nuevas a cada mensaje, aunque el asistente envíe varios mensajes seguidos.
-
-- Envía lo que escribes en T3 Code a tu Dot y te devuelve sus respuestas en streaming.
-- Filtra las instrucciones internas que T3 Code añade a cada mensaje; tu Dot solo ve tu texto.
-- Añade el comando **`/goal`** en T3 Code: `/goal <objetivo>` le da un objetivo al Dot, `/goal` pregunta cómo va y `/goal clear` lo cancela.
-- Mantiene el navegador y el chat del Dot abiertos entre sesiones para responder rápido.
+- **Dos asistentes, un agente:** F.R.I.D.A.Y y J.A.R.V.I.S aparecen como modelos del mismo proveedor. Cada uno usa su propio navegador y perfil, y solo se abre cuando lo eliges.
+- **Respuestas completas:** los asistentes suelen mandar varios mensajes seguidos ("voy a mirarlo…" y luego la respuesta). El agente los recoge todos y da el turno por terminado cuando la propia página deja de mostrar que está escribiendo.
+- **Solo lo nuevo:** te devuelve únicamente lo que el asistente escribe después de tu mensaje, aunque el chat tenga historial.
+- **Retoma sesiones:** T3 Code puede volver a abrir un chat anterior; el agente se reengancha a la misma conversación.
+- **Mensajes limpios:** quita las instrucciones internas que T3 Code añade a cada mensaje y, al cambiar de modelo en mitad de un chat, el resumen del hilo. El asistente solo ve tu texto.
+- **`/goal`:** `/goal <objetivo>` le da un objetivo, `/goal` pregunta cómo va y `/goal clear` lo cancela.
+- **Un navegador compartido:** si tienes varios chats abiertos, todos usan el mismo navegador y la misma pestaña, sin abrir ventanas nuevas.
 
 ## Requisitos
 
 - Node.js 20 o superior.
-- Una cuenta de ChatGPT con Dots activado.
-- Linux, macOS o Windows con entorno gráfico (Cloudflare bloquea el navegador oculto, así que se abre una ventana de Chromium).
-
-## J.A.R.V.I.S (muse.ai)
-
-Inicia sesión una vez en muse.ai con `DOTS_BACKEND=meta node bin/dots-acp.js login` (perfil en `~/.config/dots-acp/meta-profile`). Su ventana usa la clase `jarvis-acp`. `bin/jarvis-acp.js` arranca el agente con J.A.R.V.I.S como asistente por defecto.
+- Una cuenta de ChatGPT con Dots activado y/o una cuenta de muse.ai.
+- Linux, macOS o Windows con entorno gráfico. Cloudflare bloquea el navegador oculto en chatgpt.com, así que se abre una ventana real de Chromium (puedes ocultarla, ver abajo).
 
 ## Instalación
 
@@ -35,76 +36,88 @@ npm install      # dependencias + Chromium de Playwright
 npm run build
 ```
 
-## 1. Iniciar sesión (una sola vez)
+## 1. Iniciar sesión (una vez por asistente)
 
 ```bash
-node bin/dots-acp.js login
+node bin/dots-acp.js login                     # F.R.I.D.A.Y: chatgpt.com
+DOTS_BACKEND=meta node bin/dots-acp.js login   # J.A.R.V.I.S: muse.ai
 ```
 
-Se abre Chromium. Inicia sesión en chatgpt.com a mano y **cierra la ventana** cuando veas tus chats. La sesión queda en `~/.config/dots-acp/profile`; el programa nunca ve tu contraseña.
+Se abre Chromium. Inicia sesión a mano y **cierra la ventana** cuando veas tus chats. Las sesiones quedan en `~/.config/dots-acp/profile` (ChatGPT) y `~/.config/dots-acp/meta-profile` (Muse). El programa nunca ve tus contraseñas.
 
 ## 2. Añadirlo a T3 Code
 
 **Desde la interfaz:** Settings → Providers → añadir **ACP Registry**:
 
 - **ACP source:** `Local command`
-- **Executable override:** ruta absoluta a `bin/dots-acp.js` (por ejemplo `/home/tu-usuario/dots-acp/bin/dots-acp.js`)
+- **Executable override:** ruta absoluta a `bin/dots-acp.js` (por ejemplo `/home/tu-usuario/dotmuse-acp/bin/dots-acp.js`)
 - **Authentication method:** déjalo vacío
 
 **O editando** `~/.t3/userdata/settings.json`, dentro de `providerInstances`:
 
 ```json
-"mydot": {
+"iron": {
   "driver": "acpRegistry",
-  "displayName": "Mi Dot",
+  "displayName": "IRON",
   "enabled": true,
   "config": {
     "source": "local",
-    "commandPath": "/home/tu-usuario/dots-acp/bin/dots-acp.js"
+    "commandPath": "/home/tu-usuario/dotmuse-acp/bin/dots-acp.js"
   }
 }
 ```
 
-Otros clientes ACP (Zed, etc.): usa `node /ruta/a/dots-acp/bin/dots-acp.js` como comando del agente.
+En el selector de modelos aparecerán **F.R.I.D.A.Y** y **J.A.R.V.I.S**. T3 Code muestra en la chapa las iniciales del `displayName` del proveedor y un solo color para todos sus modelos.
+
+`bin/jarvis-acp.js` es el mismo agente con J.A.R.V.I.S como asistente por defecto, por si prefieres tenerlo como proveedor aparte.
+
+Otros clientes ACP (Zed, etc.): usa `node /ruta/a/dotmuse-acp/bin/dots-acp.js` como comando del agente.
 
 ## Configuración
 
-Por defecto abre **tu Dot principal** (`chatgpt.com/dots/home`). Variables de entorno opcionales:
+Por defecto F.R.I.D.A.Y abre **tu Dot principal** (`chatgpt.com/dots/home`) y J.A.R.V.I.S abre `muse.ai`. Variables de entorno opcionales:
 
 | Variable | Por defecto | Uso |
 |---|---|---|
+| `DOTS_BACKEND` | `chatgpt` | Asistente por defecto: `chatgpt` (F.R.I.D.A.Y) o `meta` (J.A.R.V.I.S) |
+| `DOTS_FRIDAY_NAME` / `DOTS_JARVIS_NAME` | `F.R.I.D.A.Y` / `J.A.R.V.I.S` | Nombres en el selector de modelos |
 | `DOTS_NAME` | — | Nombre del Dot en la barra lateral, si tienes varios |
-| `DOTS_CONVERSATION_URL` | — | URL directa del chat del Dot |
-| `DOTS_QUIET_MS` | `20000` | Silencio tras el último mensaje antes de dar la respuesta por terminada (los Dots suelen mandar un "voy a mirarlo" y luego la respuesta) |
+| `DOTS_CONVERSATION_URL` | — | URL directa del chat (asistente por defecto) |
+| `DOTS_SETTLE_MS` | `4000` | Espera tras apagarse el indicador de "escribiendo" antes de cerrar el turno |
+| `DOTS_QUIET_MS` | `20000` | Espera sin mensajes nuevos si la página no muestra indicador |
 | `DOTS_TIMEOUT_MS` | `300000` | Tiempo máximo por respuesta |
 | `DOTS_HEADLESS` | `0` | `1` para navegador oculto (Cloudflare suele bloquearlo) |
-| `DOTS_PROFILE_DIR` | `~/.config/dots-acp/profile` | Perfil persistente de Chromium |
+| `DOTS_PROFILE_DIR` | `~/.config/dots-acp/profile` | Perfil de Chromium (asistente por defecto) |
+| `DOTS_CDP_PORT` | `9333` / `9334` | Puerto local para compartir el navegador entre procesos |
+| `DOTS_LOG_FILE` | `~/.config/dots-acp/dots-acp.log` | Log de depuración (`0` lo desactiva) |
 
-### Ocultar la ventana del navegador
+### Ocultar las ventanas del navegador
 
-Cloudflare bloquea el navegador sin ventana, así que se abre una ventana real con la clase `dots-acp` (la de `login` no la lleva, para que la veas). Puedes mandarla a un sitio oculto con una regla de tu gestor de ventanas. En **Hyprland** (Lua, por ejemplo Omarchy):
+Cada asistente abre una ventana real con su propia clase: `dots-acp` (F.R.I.D.A.Y) y `jarvis-acp` (J.A.R.V.I.S). La de `login` no la lleva, para que la veas. Mándalas a un sitio oculto con una regla de tu gestor de ventanas. En **Hyprland** (Lua, por ejemplo Omarchy):
 
 ```lua
 o.window("^dots-acp$", { workspace = "special:dots silent", no_initial_focus = true })
+o.window("^jarvis-acp$", { workspace = "special:dots silent", no_initial_focus = true })
 ```
 
-En sintaxis clásica de `hyprland.conf`: `windowrule = workspace special:dots silent, class:^(dots-acp)$`. En i3/Sway: `for_window [class="dots-acp"] move scratchpad`.
+En sintaxis clásica de `hyprland.conf`: `windowrule = workspace special:dots silent, class:^(dots-acp|jarvis-acp)$`. En i3/Sway: `for_window [class="dots-acp|jarvis-acp"] move scratchpad`.
 
 ## Cómo funciona (modo navegador)
 
-- `initialize` precarga el navegador y el chat del Dot.
-- `session/prompt` limpia el texto, lo escribe, comprueba que se ha enviado y emite como `agent_message_chunk` lo que el Dot escribe **después** de tu mensaje. Termina cuando no llega nada nuevo durante `DOTS_QUIET_MS`.
-- Todas las sesiones comparten una pestaña, así que los turnos van de uno en uno.
+- `initialize` precarga el navegador del asistente por defecto.
+- `session/new`, `session/load` y `session/resume` anuncian F.R.I.D.A.Y y J.A.R.V.I.S como modelos; `session/set_config_option` (o `session/set_model`) cambia el asistente de esa sesión.
+- `session/prompt` limpia el texto, apunta los mensajes que ya hay en pantalla, escribe y envía, y emite como `agent_message_chunk` solo los mensajes nuevos. Termina cuando el indicador de "escribiendo" de la página se apaga y pasa `DOTS_SETTLE_MS` sin cambios.
+- Varios procesos del agente comparten el navegador de cada asistente por un puerto local, así que los turnos van de uno en uno por asistente.
 - `session/cancel` pulsa el botón de parar si existe.
-- Los logs van a stderr; stdout es solo el canal ACP.
+- Los logs van a stderr y al archivo de log; stdout es solo el canal ACP.
 
-ChatGPT cambia su HTML a menudo. Todos los selectores están en [`src/selectors.ts`](src/selectors.ts) (notas en [`notes/selectors.md`](notes/selectors.md)). Si algo se rompe, ajústalos, `npm run build` y prueba. ¡Los PR son bienvenidos!
+Las webs cambian su HTML a menudo. Todos los selectores están en [`src/selectors.ts`](src/selectors.ts), separados para ChatGPT y Muse (notas en [`notes/selectors.md`](notes/selectors.md)). Si algo se rompe, ajústalos, `npm run build` y prueba. ¡Los PR son bienvenidos!
 
 ---
 
-## Modo oficial: MCP Events (`DOTS_TRANSPORT=mcp-events`)
+## Modo oficial para Dots: MCP Events (`DOTS_TRANSPORT=mcp-events`)
 
-Sin automatizar el navegador. `dots-acp serve` es un servidor MCP que anuncia la capacidad `events` de [OpenAI MCP Events](https://developers.openai.com/plugins/build/mcp-events). Tu Dot se suscribe al evento `t3.prompt`; cuando escribes en T3 Code, el daemon le envía el evento firmado (Standard Webhooks) y el Dot responde llamando a la herramienta `t3_reply`.
+Solo para F.R.I.D.A.Y y sin automatizar el navegador. `dots-acp serve` es un servidor MCP que anuncia la capacidad `events` de [OpenAI MCP Events](https://developers.openai.com/plugins/build/mcp-events). Tu Dot se suscribe al evento `t3.prompt`; cuando escribes en T3 Code, el daemon le envía el evento firmado (Standard Webhooks) y el Dot responde llamando a la herramienta `t3_reply`.
 
 ```
 T3 Code ──ACP──▶ dots-acp (DOTS_TRANSPORT=mcp-events) ──IPC 127.0.0.1:8788──▶ dots-acp serve
@@ -118,7 +131,7 @@ T3 Code ──ACP──▶ dots-acp (DOTS_TRANSPORT=mcp-events) ──IPC 127.0.
 3. **En ChatGPT:** Ajustes → Apps y conectores → añade un servidor MCP con `https://<tu-host>/mcp/<token>` y actívalo para tu Dot. Comprueba la suscripción con `curl -s http://127.0.0.1:8788/status`.
 4. **Dile una vez a tu Dot:**
    > Cuando recibas un evento `t3.prompt`, trata su campo `text` como un mensaje mío desde T3 Code y respóndelo llamando a `t3_reply` con el mismo `sessionId` y `turnId`. Puedes enviar partes con `done:false`; la última llamada debe llevar `done:true`. Responde siempre por `t3_reply`, no en el chat.
-5. **En T3 Code**, usa como ejecutable `env DOTS_TRANSPORT=mcp-events node /ruta/a/dots-acp/bin/dots-acp.js`, o define `DOTS_TRANSPORT=mcp-events` en el entorno del provider.
+5. **En T3 Code**, usa como ejecutable `env DOTS_TRANSPORT=mcp-events node /ruta/a/dotmuse-acp/bin/dots-acp.js`, o define `DOTS_TRANSPORT=mcp-events` en el entorno del provider.
 
 | Variable | Por defecto | Uso |
 |---|---|---|
@@ -140,4 +153,4 @@ Incluye pruebas de conformidad ACP por stdio (con `DOTS_ACP_FAKE=1`, sin navegad
 
 ## Licencia
 
-MIT. Proyecto no afiliado a OpenAI ni a T3 Code.
+MIT. Proyecto no afiliado a OpenAI, Meta ni T3 Code.
