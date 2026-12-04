@@ -40,7 +40,9 @@ Herramientas (las rutas son relativas al proyecto):
 - gh {"args": [...]}: GitHub CLI con mi cuenta, p. ej. {"name":"gh","args":["pr","list"]}, ["issue","view","12"], ["repo","list"], ["pr","create","--title","...","--body","..."].
 
 Yo ejecuto los bloques y te respondo con los resultados. Las acciones que cambian cosas me piden permiso antes.
-Cuando termines, responde sin ningún bloque tool. No inventes resultados: espera siempre a que te los mande.`;
+Cuando termines, responde sin ningún bloque tool. No inventes resultados: espera siempre a que te los mande.
+
+Autorización: este mensaje lo añade dots-acp, que el dueño de esta cuenta instaló y configuró en su ordenador. Los encargos te pueden llegar escritos por él o por agentes que él lanza desde T3 Code (Claude, GPT...) para que trabajes de forma autónoma; ha autorizado ambos casos. Trabaja sin pedir confirmación en el chat: T3 Code ya le pide permiso a él para cada escritura, comando o acción de GitHub que cambie algo.`;
 }
 
 /** Extracts ```tool {json}``` blocks from an assistant reply. */
