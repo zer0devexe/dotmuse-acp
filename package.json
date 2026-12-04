@@ -1,0 +1,44 @@
+{
+  "name": "dots-acp",
+  "version": "0.1.0",
+  "description": "ACP agent that brings your ChatGPT Dot into T3 Code (and any ACP client) via browser automation or MCP Events",
+  "type": "module",
+  "bin": {
+    "dots-acp": "bin/dots-acp.js"
+  },
+  "main": "dist/index.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "login": "node bin/dots-acp.js login",
+    "start": "node bin/dots-acp.js",
+    "serve": "node bin/dots-acp.js serve",
+    "test": "npm run build && node --test dist/__tests__/ test/*.test.mjs",
+    "postinstall": "playwright install chromium"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@agentclientprotocol/sdk": "^2.12.1",
+    "playwright": "^1.65.2"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2"
+  },
+  "license": "MIT",
+  "keywords": [
+    "acp",
+    "agent-client-protocol",
+    "chatgpt",
+    "dots",
+    "t3code",
+    "mcp"
+  ],
+  "files": [
+    "bin",
+    "dist",
+    "README.md",
+    "LICENSE"
+  ]
+}

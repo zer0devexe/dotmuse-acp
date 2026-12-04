@@ -1,0 +1,108 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import http from "node:http";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { createHmac, randomBytes } from "node:crypto";
+import { sign, verifySignature, secretKey, verifyCallback } from "../mcp/webhook.js";
+import { Daemon } from "../mcp/daemon.js";
+import { promptViaDaemon } from "../mcp/client.js";
+
+process.env.DOTS_ALLOW_HTTP_CALLBACK = "1";
+const SECRET = "whsec_" + randomBytes(32).toString("base64");
+
+test("secret validation", () => {
+  assert.equal(secretKey(SECRET).length, 32);
+  assert.throws(() => secretKey("abc"));
+  assert.throws(() => secretKey("whsec_" + randomBytes(10).toString("base64")));
+  assert.throws(() => secretKey("whsec_" + randomBytes(65).toString("base64")));
+});
+
+test("Standard Webhooks signature", () => {
+  const body = '{"a":1}';
+  const expected = "v1," + createHmac("sha256", secretKey(SECRET)).update(`evt_1.1700000000.${body}`).digest("base64");
+  assert.equal(sign(SECRET, "evt_1", 1700000000, body), expected);
+  assert.ok(verifySignature(SECRET, "evt_1", "1700000000", body, `v1,bogus ${expected}`));
+  assert.ok(!verifySignature(SECRET, "evt_1", "1700000000", body + " ", expected));
+});
+
+type Got = { headers: http.IncomingHttpHeaders; body: string };
+function fakeCallback(behave: (j: any, res: http.ServerResponse) => void, got: Got[] = []) {
+  const srv = http.createServer((req, res) => {
+    let b = ""; req.on("data", (c) => (b += c)); req.on("end", () => {
+      got.push({ headers: req.headers, body: b });
+      const h = req.headers;
+      assert.ok(verifySignature(SECRET, String(h["webhook-id"]), String(h["webhook-timestamp"]), b, String(h["webhook-signature"])));
+      behave(JSON.parse(b), res);
+    });
+  });
+  return new Promise<{ url: string; srv: http.Server; got: Got[] }>((r) => srv.listen(0, "127.0.0.1", () => r({ url: `http://127.0.0.1:${(srv.address() as any).port}/cb`, srv, got })));
+}
+const echo = (j: any, res: http.ServerResponse) => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ challenge: j.challenge }));
+
+test("verification challenge", async () => {
+  const ok = await fakeCallback(echo);
+  assert.equal(await verifyCallback(ok.url, SECRET, "sub_x"), null);
+  assert.equal(JSON.parse(ok.got[0].body).type, "verification");
+  assert.equal(ok.got[0].headers["x-mcp-subscription-id"], "sub_x");
+  const bad = await fakeCallback((_j, res) => res.writeHead(200).end('{"challenge":"nope"}'));
+  assert.equal(await verifyCallback(bad.url, SECRET, "sub_x"), "challenge_failed");
+  const slow = await fakeCallback(() => {});
+  assert.equal(await verifyCallback(slow.url, SECRET, "sub_x", 200), "timeout");
+  for (const s of [ok, bad, slow]) { s.srv.closeAllConnections(); s.srv.close(); }
+});
+
+test("event/reply round trip", async () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "dots-acp-"));
+  const d = new Daemon({ token: "tok", stateDir, mcpPort: 0, ipcPort: 0, host: "127.0.0.1", retryBaseMs: 10 });
+  const { mcpPort, ipcPort } = await d.start();
+  const rpc = async (method: string, params: any, auth = "/mcp/tok") => {
+    const r = await fetch(`http://127.0.0.1:${mcpPort}${auth}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) });
+    return r.status === 200 ? r.json() : r.status;
+  };
+  assert.equal(await rpc("tools/list", {}, "/mcp/wrong"), 401);
+  const init: any = await rpc("initialize", { protocolVersion: "2025-03-26" });
+  assert.deepEqual(init.result.capabilities.events, {});
+  const list: any = await rpc("events/list", {});
+  assert.equal(list.result.events[0].name, "t3.prompt");
+
+  // No subscription -> clear error
+  const ac = new AbortController();
+  await assert.rejects(async () => { for await (const _ of promptViaDaemon("s", "t0", "hi", ac.signal, ipcPort)); }, /suscripción/);
+
+  // The fake ChatGPT: echoes challenges, and answers t3.prompt events by calling t3_reply twice.
+  const cb = await fakeCallback((j, res) => {
+    if (j.type === "verification") return echo(j, res);
+    res.writeHead(202).end();
+    const { sessionId, turnId, text } = j.data;
+    assert.equal(j.name, "t3.prompt");
+    setTimeout(async () => {
+      await rpc("tools/call", { name: "t3_reply", arguments: { sessionId, turnId, text: "eco: ", done: false } });
+      await rpc("tools/call", { name: "t3_reply", arguments: { sessionId, turnId, text, done: true } });
+    }, 20);
+  });
+  const failSub: any = await rpc("events/subscribe", { name: "t3.prompt", arguments: {}, delivery: { mode: "webhook", url: cb.url, secret: "bad" }, cursor: null });
+  assert.equal(failSub.error.code, -32602);
+  const sub: any = await rpc("events/subscribe", { name: "t3.prompt", arguments: {}, delivery: { mode: "webhook", url: cb.url, secret: SECRET }, cursor: null, ttlMs: 3600_000 });
+  assert.match(sub.result.id, /^sub_/);
+  assert.ok(sub.result.refreshBefore);
+  assert.ok(JSON.parse(fs.readFileSync(path.join(stateDir, "subscriptions.json"), "utf8")).length === 1);
+
+  let out = "";
+  for await (const m of promptViaDaemon("sess1", "turn1", "hola", new AbortController().signal, ipcPort)) out += m.text;
+  assert.equal(out, "eco: hola");
+  const ev = cb.got.find((g) => g.body.includes("t3.prompt"))!;
+  assert.equal(ev.headers["webhook-id"], JSON.parse(ev.body).eventId);
+
+  // reply after the turn ended is rejected as a tool error
+  const late: any = await rpc("tools/call", { name: "t3_reply", arguments: { sessionId: "sess1", turnId: "turn1", text: "x", done: true } });
+  assert.equal(late.result.isError, true);
+
+  // persisted subscriptions reload
+  assert.equal(new Daemon({ token: "tok", stateDir, mcpPort: 0, ipcPort: 0 }).activeSubs().length, 1);
+  assert.deepEqual((await rpc("events/unsubscribe", { name: "t3.prompt", arguments: {}, delivery: { mode: "webhook", url: cb.url } }) as any).result, {});
+  assert.equal(d.activeSubs().length, 0);
+  cb.srv.closeAllConnections(); cb.srv.close();
+  await d.close();
+});

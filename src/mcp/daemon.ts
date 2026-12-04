@@ -1,0 +1,228 @@
+import http from "node:http";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { randomBytes, randomUUID } from "node:crypto";
+import { deliver, safeEqual, secretKey, verifyCallback } from "./webhook.js";
+import { log } from "../log.js";
+
+export const CONFIG_DIR = process.env.DOTS_CONFIG_DIR ?? path.join(os.homedir(), ".config", "dots-acp");
+export const IPC_PORT = Number(process.env.DOTS_IPC_PORT ?? 8788);
+const DEFAULT_TTL_MS = 24 * 3600_000;
+const MIN_TTL_MS = 60_000;
+
+const EVENT_DEF = {
+  name: "t3.prompt",
+  description: "A user prompt sent from T3 Code. Answer it by calling the t3_reply tool with the same sessionId and turnId, and done:true on the last call.",
+  delivery: ["webhook"],
+  inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  payloadSchema: {
+    type: "object", required: ["sessionId", "turnId", "text"],
+    properties: { sessionId: { type: "string" }, turnId: { type: "string" }, text: { type: "string" } },
+  },
+};
+const REPLY_TOOL = {
+  name: "t3_reply",
+  description: "Send (part of) the answer to a t3.prompt event back to T3 Code. Set done:true on the final call to end the turn.",
+  inputSchema: {
+    type: "object", required: ["sessionId", "turnId", "text", "done"],
+    properties: { sessionId: { type: "string" }, turnId: { type: "string" }, text: { type: "string" }, done: { type: "boolean" } },
+  },
+};
+
+export type Subscription = { id: string; name: string; arguments: unknown; url: string; secret: string; expiresAt: number | null };
+export type DaemonOptions = { token: string; stateDir: string; mcpPort: number; ipcPort: number; host?: string; verifyTimeoutMs?: number; retryBaseMs?: number };
+
+class RpcError extends Error { constructor(public code: number, msg: string, public data?: unknown) { super(msg); } }
+
+export function loadOrCreateToken(dir = CONFIG_DIR): { token: string; created: boolean } {
+  if (process.env.DOTS_MCP_TOKEN) return { token: process.env.DOTS_MCP_TOKEN, created: false };
+  const f = path.join(dir, "mcp-token");
+  try { return { token: fs.readFileSync(f, "utf8").trim(), created: false }; } catch {}
+  fs.mkdirSync(dir, { recursive: true });
+  const token = randomBytes(24).toString("base64url");
+  fs.writeFileSync(f, token + "\n", { mode: 0o600 });
+  return { token, created: true };
+}
+
+function readBody(req: http.IncomingMessage, max = 1 << 20): Promise<string> {
+  return new Promise((res, rej) => {
+    let n = 0; const chunks: Buffer[] = [];
+    req.on("data", (c: Buffer) => { n += c.length; if (n > max) { rej(new Error("too large")); req.destroy(); } else chunks.push(c); });
+    req.on("end", () => res(Buffer.concat(chunks).toString("utf8")));
+    req.on("error", rej);
+  });
+}
+
+type Waiter = (msg: { text: string; done: boolean }) => void;
+
+export class Daemon {
+  subs = new Map<string, Subscription>();
+  private waiters = new Map<string, Waiter>(); // key sessionId/turnId
+  private mcp?: http.Server;
+  private ipc?: http.Server;
+  private subsFile: string;
+  constructor(private o: DaemonOptions) {
+    this.subsFile = path.join(o.stateDir, "subscriptions.json");
+    try {
+      for (const s of JSON.parse(fs.readFileSync(this.subsFile, "utf8")) as Subscription[]) this.subs.set(s.id, s);
+    } catch {}
+  }
+
+  private persist() {
+    fs.mkdirSync(this.o.stateDir, { recursive: true });
+    fs.writeFileSync(this.subsFile, JSON.stringify([...this.subs.values()], null, 2), { mode: 0o600 });
+  }
+
+  activeSubs(): Subscription[] {
+    const now = Date.now();
+    return [...this.subs.values()].filter((s) => s.name === "t3.prompt" && (s.expiresAt === null || s.expiresAt > now));
+  }
+
+  async start(): Promise<{ mcpPort: number; ipcPort: number }> {
+    const host = this.o.host ?? process.env.DOTS_MCP_HOST ?? "127.0.0.1";
+    this.mcp = http.createServer((q, r) => void this.handleMcp(q, r));
+    this.ipc = http.createServer((q, r) => void this.handleIpc(q, r));
+    await new Promise<void>((r) => this.mcp!.listen(this.o.mcpPort, host, r));
+    await new Promise<void>((r) => this.ipc!.listen(this.o.ipcPort, "127.0.0.1", r));
+    return { mcpPort: (this.mcp.address() as any).port, ipcPort: (this.ipc.address() as any).port };
+  }
+
+  async close() {
+    for (const s of [this.mcp, this.ipc]) if (s) { s.closeAllConnections(); await new Promise((r) => s.close(r)); }
+  }
+
+  private authorized(req: http.IncomingMessage): boolean {
+    const url = new URL(req.url ?? "/", "http://x");
+    if (url.pathname === `/mcp/${this.o.token}`) return true;
+    const auth = req.headers.authorization ?? "";
+    return url.pathname === "/mcp" && auth.startsWith("Bearer ") && safeEqual(auth.slice(7), this.o.token);
+  }
+
+  private async handleMcp(req: http.IncomingMessage, res: http.ServerResponse) {
+    if (!this.authorized(req)) { res.writeHead(401).end(); return; }
+    if (req.method !== "POST") { res.writeHead(405, { allow: "POST" }).end(); return; }
+    let msg: any;
+    try { msg = JSON.parse(await readBody(req)); } catch {
+      res.writeHead(400, { "content-type": "application/json" })
+        .end(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "parse error" } }));
+      return;
+    }
+    const handleOne = async (m: any) => {
+      if (m?.id === undefined || m?.id === null) { await this.rpc(m?.method, m?.params ?? {}).catch(() => {}); return undefined; }
+      try { return { jsonrpc: "2.0", id: m.id, result: await this.rpc(m.method, m.params ?? {}) }; }
+      catch (e: any) {
+        const err = e instanceof RpcError ? { code: e.code, message: e.message, ...(e.data ? { data: e.data } : {}) } : { code: -32603, message: String(e?.message ?? e) };
+        return { jsonrpc: "2.0", id: m.id, error: err };
+      }
+    };
+    const out = Array.isArray(msg) ? (await Promise.all(msg.map(handleOne))).filter(Boolean) : await handleOne(msg);
+    if (!out || (Array.isArray(out) && !out.length)) { res.writeHead(202).end(); return; }
+    const headers: Record<string, string> = { "content-type": "application/json" };
+    if (!Array.isArray(msg) && msg.method === "initialize") headers["mcp-session-id"] = randomUUID();
+    res.writeHead(200, headers).end(JSON.stringify(out));
+  }
+
+  async rpc(method: string, p: any): Promise<any> {
+    switch (method) {
+      case "initialize":
+        return {
+          protocolVersion: p.protocolVersion ?? "2025-03-26",
+          capabilities: { tools: {}, events: {} },
+          serverInfo: { name: "dots-acp", version: "0.2.0" },
+          instructions: "When you receive a t3.prompt event, answer the text by calling t3_reply with its sessionId and turnId; set done:true on the last call.",
+        };
+      case "server/discover":
+        return { resultType: "complete", supportedVersions: ["2026-07-28", "2025-06-18", "2025-03-26"], capabilities: { tools: {}, events: {} }, serverInfo: { name: "dots-acp", version: "0.2.0" } };
+      case "ping": case "notifications/initialized": return {};
+      case "tools/list": return { tools: [REPLY_TOOL] };
+      case "tools/call": {
+        if (p.name !== "t3_reply") throw new RpcError(-32602, `unknown tool ${p.name}`);
+        const a = p.arguments ?? {};
+        if (typeof a.sessionId !== "string" || typeof a.turnId !== "string" || typeof a.text !== "string")
+          return { isError: true, content: [{ type: "text", text: "sessionId, turnId and text are required strings" }] };
+        const w = this.waiters.get(`${a.sessionId}/${a.turnId}`);
+        if (!w) return { isError: true, content: [{ type: "text", text: "No pending T3 turn with that sessionId/turnId (it may have finished, timed out or been cancelled)." }] };
+        w({ text: a.text, done: a.done === true });
+        return { content: [{ type: "text", text: a.done ? "Delivered; turn ended." : "Delivered." }] };
+      }
+      case "events/list": return { events: [EVENT_DEF], nextCursor: null };
+      case "events/subscribe": return this.subscribe(p);
+      case "events/unsubscribe": {
+        for (const [id, s] of this.subs) if (s.name === p.name && s.url === p.delivery?.url) this.subs.delete(id);
+        this.persist();
+        return {};
+      }
+      default: throw new RpcError(-32601, `method not found: ${method}`);
+    }
+  }
+
+  private async subscribe(p: any) {
+    if (p.name !== "t3.prompt") throw new RpcError(-32602, `unknown event ${p.name}`);
+    const d = p.delivery ?? {};
+    if (d.mode !== "webhook" || typeof d.url !== "string") throw new RpcError(-32602, "delivery.mode must be webhook with a url");
+    try { secretKey(d.secret); } catch (e: any) { throw new RpcError(-32602, e.message); }
+    if (!d.url.startsWith("https://") && !process.env.DOTS_ALLOW_HTTP_CALLBACK) throw new RpcError(-32602, "callback url must be https");
+    const existing = [...this.subs.values()].find((s) => s.name === p.name && s.url === d.url);
+    const id = existing?.id ?? "sub_" + randomUUID();
+    if (!existing || existing.secret !== d.secret) {
+      const reason = await verifyCallback(d.url, d.secret, id, this.o.verifyTimeoutMs);
+      if (reason) throw new RpcError(-32015, "callback verification failed", { reason });
+    }
+    const ttl = p.ttlMs === null ? null : Math.max(MIN_TTL_MS, typeof p.ttlMs === "number" ? p.ttlMs : DEFAULT_TTL_MS);
+    const sub: Subscription = { id, name: p.name, arguments: p.arguments ?? {}, url: d.url, secret: d.secret, expiresAt: ttl === null ? null : Date.now() + ttl };
+    this.subs.set(id, sub);
+    this.persist();
+    log(`suscripción activa ${id} -> ${d.url}`);
+    return { id, refreshBefore: sub.expiresAt === null ? null : new Date(sub.expiresAt).toISOString(), cursor: null, truncated: false };
+  }
+
+  /** Deliver a t3.prompt to every active subscription. Returns number of successful deliveries. */
+  async emitPrompt(payload: { sessionId: string; turnId: string; text: string }): Promise<number> {
+    let ok = 0;
+    for (const s of this.activeSubs()) {
+      const eventId = "evt_" + randomUUID();
+      const body = JSON.stringify({ eventId, name: "t3.prompt", timestamp: new Date().toISOString(), data: payload, cursor: null });
+      const r = await deliver(s.url, s.secret, s.id, body, eventId, 5, this.o.retryBaseMs ?? 500);
+      if (r.ok) ok++;
+      else {
+        log(`entrega a ${s.id} falló: ${r.status} ${r.error ?? ""}`);
+        if (r.status === 410) { this.subs.delete(s.id); this.persist(); }
+      }
+    }
+    return ok;
+  }
+
+  /** IPC: POST /prompt {sessionId, turnId, text} -> NDJSON stream of {text, done} or {error}. */
+  private async handleIpc(req: http.IncomingMessage, res: http.ServerResponse) {
+    if (req.method === "GET" && req.url === "/status") {
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ subscriptions: this.activeSubs().length }));
+      return;
+    }
+    if (req.method !== "POST" || req.url !== "/prompt") { res.writeHead(404).end(); return; }
+    let p: any;
+    try { p = JSON.parse(await readBody(req)); } catch { res.writeHead(400).end(); return; }
+    const key = `${p.sessionId}/${p.turnId}`;
+    res.writeHead(200, { "content-type": "application/x-ndjson" });
+    if (!this.activeSubs().length) {
+      res.end(JSON.stringify({ error: "No hay ninguna suscripción activa a t3.prompt. ¿Está el conector MCP añadido y conectado a tu DotA.Y. en ChatGPT?" }) + "\n");
+      return;
+    }
+    const cleanup = () => this.waiters.delete(key);
+    this.waiters.set(key, (m) => { res.write(JSON.stringify(m) + "\n"); if (m.done) { cleanup(); res.end(); } });
+    res.on("close", cleanup);
+    const n = await this.emitPrompt({ sessionId: p.sessionId, turnId: p.turnId, text: p.text });
+    if (!n && this.waiters.has(key)) { cleanup(); res.end(JSON.stringify({ error: "No se pudo entregar el evento t3.prompt a ChatGPT (ver logs del daemon)." }) + "\n"); }
+  }
+}
+
+export async function runServe() {
+  const { token, created } = loadOrCreateToken();
+  const mcpPort = Number(process.env.DOTS_MCP_PORT ?? 8787);
+  const d = new Daemon({ token, stateDir: CONFIG_DIR, mcpPort, ipcPort: IPC_PORT });
+  await d.start();
+  if (created) log(`Token MCP generado y guardado en ${path.join(CONFIG_DIR, "mcp-token")}`);
+  log(`MCP escuchando en http://127.0.0.1:${mcpPort}/mcp/${token}  (o /mcp con Authorization: Bearer <token>)`);
+  log(`IPC local en http://127.0.0.1:${IPC_PORT}; suscripciones activas: ${d.activeSubs().length}`);
+  await new Promise(() => {});
+}
