@@ -1,10 +1,11 @@
 {
-  "name": "dots-acp",
+  "name": "dotmuse-acp",
   "version": "0.1.0",
-  "description": "ACP agent that brings your ChatGPT Dot into T3 Code (and any ACP client) via browser automation or MCP Events",
+  "description": "ACP agent that brings your ChatGPT Dot and muse.ai assistant into T3 Code (and any ACP client) via browser automation or MCP Events",
   "type": "module",
   "bin": {
-    "dots-acp": "bin/dots-acp.js"
+    "dots-acp": "bin/dots-acp.js",
+    "jarvis-acp": "bin/jarvis-acp.js"
   },
   "main": "dist/index.js",
   "scripts": {

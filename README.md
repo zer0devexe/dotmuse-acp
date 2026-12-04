@@ -1,12 +1,15 @@
-# dots-acp
+# dotmuse-acp
 
-Usa tu **Dot de ChatGPT** como un agente más dentro de [T3 Code](https://t3.codes) o de cualquier cliente [ACP (Agent Client Protocol)](https://agentclientprotocol.com).
+Usa tu **Dot de ChatGPT** (F.R.I.D.A.Y) y tu asistente de **Muse** (J.A.R.V.I.S) como agentes dentro de [T3 Code](https://t3.codes) o de cualquier cliente [ACP (Agent Client Protocol)](https://agentclientprotocol.com).
 
-*English summary: an ACP agent that bridges your ChatGPT Dot (OpenAI's personal agent) into T3 Code or any ACP client. Dots have no public API, so it either drives your own logged-in chatgpt.com session with Playwright, or uses OpenAI's official MCP Events. See the steps below.*
+*English summary: an ACP agent that bridges your ChatGPT Dot and your muse.ai (Meta) assistant into T3 Code or any ACP client. Dots have no public API, so it either drives your own logged-in chatgpt.com session with Playwright, or uses OpenAI's official MCP Events. See the steps below.*
 
 > ⚠️ **No oficial.** Dots no tiene API pública. El modo navegador automatiza tu propia sesión de chatgpt.com, lo que puede incumplir los Términos de OpenAI y poner en riesgo tu cuenta. Úsalo bajo tu responsabilidad. El modo **MCP Events** usa solo la vía oficial.
 
 ## Qué hace
+
+- Un solo agente con dos asistentes en el selector de modelos: **F.R.I.D.A.Y** (tu Dot en chatgpt.com) y **J.A.R.V.I.S** (tu chat en muse.ai). Puedes cambiar entre ellos en el mismo chat; cada uno usa su propio navegador y perfil.
+- Retoma sesiones anteriores y solo te devuelve las respuestas nuevas a cada mensaje, aunque el asistente envíe varios mensajes seguidos.
 
 - Envía lo que escribes en T3 Code a tu Dot y te devuelve sus respuestas en streaming.
 - Filtra las instrucciones internas que T3 Code añade a cada mensaje; tu Dot solo ve tu texto.
@@ -19,11 +22,15 @@ Usa tu **Dot de ChatGPT** como un agente más dentro de [T3 Code](https://t3.cod
 - Una cuenta de ChatGPT con Dots activado.
 - Linux, macOS o Windows con entorno gráfico (Cloudflare bloquea el navegador oculto, así que se abre una ventana de Chromium).
 
+## J.A.R.V.I.S (muse.ai)
+
+Inicia sesión una vez en muse.ai con `DOTS_BACKEND=meta node bin/dots-acp.js login` (perfil en `~/.config/dots-acp/meta-profile`). Su ventana usa la clase `jarvis-acp`. `bin/jarvis-acp.js` arranca el agente con J.A.R.V.I.S como asistente por defecto.
+
 ## Instalación
 
 ```bash
-git clone https://github.com/zer0devexe/dots-acp.git
-cd dots-acp
+git clone https://github.com/zer0devexe/dotmuse-acp.git
+cd dotmuse-acp
 npm install      # dependencias + Chromium de Playwright
 npm run build
 ```
@@ -68,7 +75,7 @@ Por defecto abre **tu Dot principal** (`chatgpt.com/dots/home`). Variables de en
 |---|---|---|
 | `DOTS_NAME` | — | Nombre del Dot en la barra lateral, si tienes varios |
 | `DOTS_CONVERSATION_URL` | — | URL directa del chat del Dot |
-| `DOTS_QUIET_MS` | `3000` | Silencio tras el último mensaje antes de dar la respuesta por terminada |
+| `DOTS_QUIET_MS` | `20000` | Silencio tras el último mensaje antes de dar la respuesta por terminada (los Dots suelen mandar un "voy a mirarlo" y luego la respuesta) |
 | `DOTS_TIMEOUT_MS` | `300000` | Tiempo máximo por respuesta |
 | `DOTS_HEADLESS` | `0` | `1` para navegador oculto (Cloudflare suele bloquearlo) |
 | `DOTS_PROFILE_DIR` | `~/.config/dots-acp/profile` | Perfil persistente de Chromium |

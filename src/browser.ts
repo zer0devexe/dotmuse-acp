@@ -2,11 +2,9 @@ import { chromium, type BrowserContext, type Page } from "playwright";
 import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
-import { CHATGPT_URL, selectors } from "./selectors.js";
+import { BACKEND, urlFor, selectorsFor, type Backend } from "./selectors.js";
 import { log } from "./log.js";
 
-export const PROFILE_DIR =
-  process.env.DOTS_PROFILE_DIR ?? path.join(os.homedir(), ".config", "dots-acp", "profile");
 /** Optional: which Dot to open by its sidebar name. Unset = your default Dot (chatgpt.com/dots/home). */
 export const DOTS_NAME = process.env.DOTS_NAME?.trim() || "";
 export const DOTS_HOME_URL = "https://chatgpt.com/dots/home";
@@ -14,30 +12,62 @@ export const RESPONSE_TIMEOUT_MS = Number(process.env.DOTS_TIMEOUT_MS ?? 300_000
 // Headless Chromium gets a Cloudflare challenge on chatgpt.com, so default to headed.
 const HEADLESS = process.env.DOTS_HEADLESS === "1";
 
-let ctxPromise: Promise<BrowserContext> | null = null;
+export type BackendApi = ReturnType<typeof createBackend>;
 
-export async function getContext(headless = HEADLESS, visible = false): Promise<BrowserContext> {
+/** One browser (own profile, port and window class) driving one web chat. */
+export function createBackend(kind: Backend) {
+const IS_META = kind === "meta";
+const CHATGPT_URL = urlFor(kind);
+const selectors = selectorsFor(kind);
+const PROFILE_DIR =
+  (kind === BACKEND && process.env.DOTS_PROFILE_DIR) || path.join(os.homedir(), ".config", "dots-acp", IS_META ? "meta-profile" : "profile");
+
+const CDP_PORT = (kind === BACKEND && Number(process.env.DOTS_CDP_PORT)) || (IS_META ? 9334 : 9333);
+const WINDOW_CLASS = IS_META ? "jarvis-acp" : "dots-acp";
+let ctxPromise: Promise<BrowserContext> | null = null;
+/** True when attached to another process's browser: use our own tab and never close it. */
+let sharedBrowser = false;
+
+async function getContext(headless = HEADLESS, visible = false): Promise<BrowserContext> {
   if (!ctxPromise) {
     fs.mkdirSync(PROFILE_DIR, { recursive: true });
-    ctxPromise = chromium.launchPersistentContext(PROFILE_DIR, {
-      headless,
-      viewport: { width: 1280, height: 900 },
-      // Own window class so window managers can hide it (e.g. Hyprland special workspace).
-      args: ["--disable-blink-features=AutomationControlled", ...(visible ? [] : ["--class=dots-acp"])],
-    });
+    ctxPromise = chromium
+      .launchPersistentContext(PROFILE_DIR, {
+        headless,
+        viewport: { width: 1280, height: 900 },
+        // Own window class so window managers can hide it (e.g. Hyprland special workspace).
+        // The debugging port lets other dots-acp processes (one per T3 chat) share this browser.
+        args: [
+          "--disable-blink-features=AutomationControlled",
+          `--remote-debugging-port=${CDP_PORT}`,
+          ...(visible ? [] : [`--class=${WINDOW_CLASS}`]),
+        ],
+      })
+      .catch(async (e) => {
+        if (!/existing browser session|ProcessSingleton|in use/i.test(String(e?.message ?? e))) throw e;
+        // Another dots-acp already owns the profile: attach to its browser instead.
+        log(`perfil en uso; me conecto al navegador existente (puerto ${CDP_PORT})`);
+        const browser = await chromium.connectOverCDP(`http://127.0.0.1:${CDP_PORT}`);
+        sharedBrowser = true;
+        return browser.contexts()[0] ?? (await browser.newContext());
+      });
     ctxPromise.then((c) => c.on("close", () => (ctxPromise = null))).catch(() => (ctxPromise = null));
   }
   return ctxPromise;
 }
 
-export async function closeContext() {
-  if (ctxPromise) await (await ctxPromise).close().catch(() => {});
+async function closeContext() {
+  if (ctxPromise) {
+    const ctx = await ctxPromise.catch(() => null);
+    if (sharedBrowser) await ctx?.browser()?.close().catch(() => {}); // only disconnects
+    else await ctx?.close().catch(() => {});
+  }
   ctxPromise = null;
 }
 
 let dotPage: Promise<Page> | null = null;
 /** Returns the warm Dot tab, opening it once per process. */
-export function openDot(): Promise<Page> {
+function openDot(): Promise<Page> {
   if (!dotPage) {
     dotPage = openDotFresh();
     dotPage.then((p) => p.on("close", () => (dotPage = null))).catch(() => (dotPage = null));
@@ -47,17 +77,24 @@ export function openDot(): Promise<Page> {
 
 async function openDotFresh(): Promise<Page> {
   const ctx = await getContext();
-  const page = ctx.pages()[0] ?? (await ctx.newPage());
+  // Reuse the site's tab if one is already open (shared browser), drop stray blank tabs.
+  const site = new URL(CHATGPT_URL).hostname;
+  const pages = ctx.pages();
+  for (const p of pages) if (p.url() === "about:blank" && pages.length > 1) await p.close().catch(() => {});
+  const page = ctx.pages().find((p) => { try { return new URL(p.url()).hostname === site; } catch { return false; } })
+    ?? ctx.pages()[0] ?? (await ctx.newPage());
   await page.goto(CHATGPT_URL, { waitUntil: "domcontentloaded" });
   const composerOrLogin = await Promise.race([
     page.waitForSelector(selectors.composer, { timeout: 30_000 }).then(() => "composer"),
     page.waitForSelector(selectors.loginButton, { timeout: 30_000 }).then(() => "login"),
   ]).catch(() => "unknown");
   if (composerOrLogin === "login")
-    throw new Error("No hay sesión de ChatGPT. Ejecuta `dots-acp login` primero.");
+    throw new Error(`No hay sesión en ${CHATGPT_URL}. Ejecuta \`dots-acp login\`${IS_META ? " con DOTS_BACKEND=meta" : ""} primero.`);
 
-  if (process.env.DOTS_CONVERSATION_URL) {
-    await page.goto(process.env.DOTS_CONVERSATION_URL, { waitUntil: "domcontentloaded" });
+  if ((kind === BACKEND && process.env.DOTS_CONVERSATION_URL)) {
+    await page.goto(process.env.DOTS_CONVERSATION_URL!, { waitUntil: "domcontentloaded" });
+  } else if (IS_META) {
+    // muse.ai: chat on the home page; the conversation continues in this tab.
   } else if (!DOTS_NAME) {
     await page.goto(DOTS_HOME_URL, { waitUntil: "domcontentloaded" });
   } else {
@@ -112,10 +149,28 @@ async function repliesAfter(page: Page, sent: string): Promise<{ id: string; tex
         .filter((el) => anchor.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING)
         .map((el, i) => {
           const body = (el.querySelector(md) as HTMLElement | null) ?? (el as HTMLElement);
-          return { id: `r${i}`, text: body.innerText ?? "" };
+          return { id: el.getAttribute("data-message-id") || `r${i}`, text: (body.innerText ?? "").replace(/^\s*Assistant message:\s*/, "") };
         });
     },
     { msg: selectors.assistantMessage, md: selectors.assistantMarkdown, self: selectors.userMessage, sent },
+  );
+}
+
+/** True if a loading/typing indicator is visible after our latest message (Dot still working). */
+async function busyAfter(page: Page, sent: string): Promise<boolean> {
+  return page.evaluate(
+    ({ self, busy, sent }) => {
+      const norm = (t: string) => t.replace(/\s+/g, " ").trim();
+      const want = norm(sent).slice(0, 200);
+      const mine = Array.from(document.querySelectorAll(self)).filter((e) => norm((e as HTMLElement).innerText ?? "").includes(want));
+      const anchor = mine[mine.length - 1];
+      if (!anchor) return false;
+      return Array.from(document.querySelectorAll(busy)).some((el) => {
+        const r = (el as HTMLElement).getBoundingClientRect();
+        return r.width > 0 && r.height > 0 && !!(anchor.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING);
+      });
+    },
+    { self: selectors.userMessage, busy: selectors.busyIndicator, sent },
   );
 }
 
@@ -125,7 +180,7 @@ async function repliesAfter(page: Page, sent: string): Promise<{ id: string; tex
  */
 // All sessions share one Dot tab, so turns run one at a time.
 let turnLock: Promise<unknown> = Promise.resolve();
-export function sendAndStream(
+function sendAndStream(
   page: Page,
   text: string,
   onDelta: (chunk: string) => void,
@@ -143,7 +198,19 @@ async function sendAndStreamNow(
   signal: AbortSignal,
 ): Promise<"end_turn" | "cancelled"> {
   // Let lazily-loaded history settle, then remember every message already on screen.
-  const seen = new Set<string>();
+  // Wait for history to stop loading, then remember every Dot message already on screen:
+  // only messages that appear after we send are part of this turn.
+  let prevCount = -1;
+  for (let i = 0; i < 15; i++) {
+    const n = await page.locator(selectors.assistantMessage).count();
+    if (n === prevCount && n > 0) break;
+    prevCount = n;
+    await page.waitForTimeout(400);
+  }
+  const seen = new Set<string>(await page.evaluate(
+    (msg) => Array.from(document.querySelectorAll(msg)).map((el, i) => el.getAttribute("data-message-id") || `old${i}`),
+    selectors.assistantMessage,
+  ));
   const mineBefore = await countMine(page, text);
   // Type, making sure the text actually landed (the page may still be hydrating).
   const composer = page.locator(selectors.composer).first();
@@ -154,7 +221,8 @@ async function sendAndStreamNow(
     await page.keyboard.press("Delete");
     await page.keyboard.insertText(text);
     const ok = await send.isEnabled({ timeout: 0 }).catch(() => false);
-    const typed = ((await composer.innerText().catch(() => "")) ?? "").trim();
+    // Textareas keep their text in .value, contenteditables in innerText.
+    const typed = ((await composer.evaluate((e: any) => e.value ?? e.innerText ?? "").catch(() => "")) as string).trim();
     if (ok && typed.length > 0) break;
     if (typed.length > 0 && attempt >= 3) { await page.keyboard.press("Enter"); break; }
     if (attempt % 5 === 4) log(`escribiendo: intento ${attempt} enviado=${ok} texto=${JSON.stringify(typed.slice(0, 40))}`);
@@ -171,8 +239,12 @@ async function sendAndStreamNow(
   }
 
   const deadline = Date.now() + RESPONSE_TIMEOUT_MS;
-  // Dots may send several messages and pause between steps: wait for a quiet period.
-  const quietMs = Number(process.env.DOTS_QUIET_MS ?? 3_000);
+  // Dots often send a short "on it" message, run tools with no visible streaming, then send
+  // the real answer. So after a message we wait a long quiet period before ending the turn.
+  const quietMs = Number(process.env.DOTS_QUIET_MS ?? 20_000);
+  // Once the Dots page's own "working" indicator has been seen, trust it: end shortly after it goes off.
+  const settleMs = Number(process.env.DOTS_SETTLE_MS ?? 4_000);
+  let sawBusy = false;
   const emitted = new Map<string, string>(); // message id -> text already sent
   let stableSince = 0;
   while (Date.now() < deadline) {
@@ -193,9 +265,34 @@ async function sendAndStreamNow(
         emitted.set(m.id, m.text); stableSince = Date.now();
       }
     }
-    const streaming = await page.locator(selectors.stopButton).first().isVisible().catch(() => false);
-    if (emitted.size > 0 && !streaming && Date.now() - stableSince > quietMs) return "end_turn";
+    const streaming = (await page.locator(selectors.stopButton).first().isVisible().catch(() => false))
+      || (await busyAfter(page, text));
+    if (streaming) { stableSince = Date.now(); sawBusy = true; }
+    if (emitted.size > 0 && !streaming && Date.now() - stableSince > (sawBusy ? settleMs : quietMs)) {
+      log(`fin de turno: ${emitted.size} mensaje(s) del Dot (indicador ${sawBusy ? "visto" : "no visto"})`);
+      return "end_turn";
+    }
   }
   log("timeout esperando respuesta");
   return "end_turn";
 }
+
+return { kind, PROFILE_DIR, getContext, closeContext, openDot, sendAndStream };
+}
+
+const backends = new Map<Backend, BackendApi>();
+/** Lazily created, one per backend per process. */
+export function backend(kind: Backend): BackendApi {
+  let b = backends.get(kind);
+  if (!b) backends.set(kind, (b = createBackend(kind)));
+  return b;
+}
+export async function closeAll() { for (const b of backends.values()) await b.closeContext(); }
+
+// Default backend (DOTS_BACKEND) for login and older callers.
+const def = backend(BACKEND);
+export const PROFILE_DIR = def.PROFILE_DIR;
+export const getContext = def.getContext;
+export const openDot = def.openDot;
+export const sendAndStream = def.sendAndStream;
+export const closeContext = closeAll;

@@ -1,8 +1,14 @@
 // All ChatGPT DOM selectors live here. ChatGPT's UI changes often: fix them here.
 // See notes/selectors.md (researched separately) if present.
-export const CHATGPT_URL = process.env.DOTS_URL ?? "https://chatgpt.com/";
+/** Which web chat to drive: "chatgpt" (Dots, F.R.I.D.A.Y) or "meta" (muse.ai, J.A.R.V.I.S). */
+export type Backend = "chatgpt" | "meta";
+/** Default backend for this process (DOTS_BACKEND); the agent can switch per session. */
+export const BACKEND: Backend = process.env.DOTS_BACKEND === "meta" ? "meta" : "chatgpt";
+export const IS_META = BACKEND === "meta";
+export const urlFor = (b: Backend) => process.env.DOTS_URL ?? (b === "meta" ? "https://muse.ai/" : "https://chatgpt.com/");
+export const CHATGPT_URL = urlFor(BACKEND);
 
-export const selectors = {
+const chatgptSelectors = {
   /** Present only when logged in (the composer). */
   composer: 'div[role="textbox"][aria-label="Message"]:visible, .ProseMirror[contenteditable="true"]:visible, #prompt-textarea, div[contenteditable="true"][id="prompt-textarea"], textarea[data-testid="prompt-textarea"]',
   /** Send button. */
@@ -15,6 +21,8 @@ export const selectors = {
   assistantMessage: 'article.message-row[data-dot-message="true"], [data-message-author-role="assistant"]',
   /** The user's own message rows (Dots page / regular chats). */
   userMessage: 'article.message-row.self, [data-message-author-role="user"]',
+  /** Loading/typing indicators shown while the Dot is still working on a turn. */
+  busyIndicator: '.typing-indicator[data-visible="true"], .working-indicator[data-visible="true"], .typing-bubble[data-active="true"]',
   /** Markdown body inside an assistant message (fallback to the container). */
   assistantMarkdown: '.message-text, .markdown, .prose',
   /** Login markers (shown when logged out). */
@@ -23,3 +31,20 @@ export const selectors = {
   sidebarEntry: (name: string) =>
     `nav a:has-text("${name.replace(/"/g, '\\"')}"), nav [role="link"]:has-text("${name.replace(/"/g, '\\"')}"), aside a:has-text("${name.replace(/"/g, '\\"')}")`,
 };
+
+/** muse.ai (Meta). Checked against the live page on 2026-12-04. */
+const metaSelectors: typeof chatgptSelectors = {
+  composer: 'textarea[aria-label="Message"]:visible, [contenteditable="true"][aria-label="Message"]:visible',
+  sendButton: 'button[aria-label="Send" i], button[aria-label*="Send message" i]',
+  stopButton: 'button[aria-label*="Stop" i]',
+  assistantMessage: '[data-message-item="true"][data-message-role="assistant"]',
+  userMessage: '[data-message-item="true"][data-message-role="user"]',
+  busyIndicator: '[role="log"][aria-label="Chat messages"] [aria-busy="true"]',
+  // Plain-text copy of each message (screen-reader surrogate), prefixed with "Assistant message: ".
+  assistantMarkdown: '[data-message-accessibility-surrogate="true"]',
+  loginButton: 'a[href*="login" i]:visible, button:has-text("Log in"):visible',
+  sidebarEntry: chatgptSelectors.sidebarEntry,
+};
+
+export const selectorsFor = (b: Backend) => (b === "meta" ? metaSelectors : chatgptSelectors);
+export const selectors = selectorsFor(BACKEND);

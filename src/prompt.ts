@@ -2,17 +2,21 @@
 
 /** Harness blocks some clients (e.g. T3 Code) wrap around the user's words. */
 const HARNESS_TAGS = [
-  "runtime_info", "pull_request_linking", "system-reminder", "system_reminder",
+  "runtime_info", "t3_code_instructions", "pull_request_linking", "system-reminder", "system_reminder",
   "t3_context", "environment_context", "context", "instructions",
 ];
 
 /** Keeps only the user's own text: unwraps <user_request> and drops harness blocks. */
 export function cleanPrompt(raw: string): string {
   // T3 Code context handoff (switching provider mid-thread): keep only the new user message.
-  const handoff = raw.match(/^Context handoff[\s\S]*\nUser message:\n([\s\S]*)$/);
-  if (handoff) raw = handoff[1];
   const req = raw.match(/<user_request>([\s\S]*?)<\/user_request>/);
-  if (req) return req[1].trim();
+  if (req) raw = req[1];
+  // T3 Code context handoff (switching provider mid-thread): keep only the new user message.
+  if (/^\s*Context handoff/.test(raw)) {
+    const at = raw.lastIndexOf("User message:");
+    if (at >= 0) raw = raw.slice(at + "User message:".length);
+  }
+  if (req) return raw.trim();
   let out = raw;
   for (const tag of HARNESS_TAGS) {
     out = out.replace(new RegExp(`<${tag}(\\s[^>]*)?>[\\s\\S]*?</${tag}>`, "g"), "");
