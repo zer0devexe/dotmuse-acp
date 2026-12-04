@@ -1,0 +1,197 @@
+// `delegate` / `delegate_status`: an assistant hands a subtask to another assistant (or to itself in
+// a new conversation). The runner that actually starts the internal session lives in agent.ts; this
+// module owns the bookkeeping: limits, waiting, timeouts, cancellation and the text the caller sees.
+
+import type { ToolCall } from "./tools.js";
+
+const posInt = (v: string | undefined, def: number, max: number) => {
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 1 ? Math.min(Math.floor(n), max) : def;
+};
+/** How long one delegated task may run before it is cancelled (DOTS_DELEGATE_TIMEOUT_MS, default 20 min). */
+export const DELEGATE_TIMEOUT_MS = posInt(process.env.DOTS_DELEGATE_TIMEOUT_MS, 20 * 60_000, 24 * 3_600_000);
+/** Delegated tasks running (or queued) at once per session (DOTS_DELEGATE_MAX_ACTIVE, default 2). */
+export const MAX_ACTIVE_DELEGATIONS = posInt(process.env.DOTS_DELEGATE_MAX_ACTIVE, 2, 8);
+/** A delegated session cannot delegate again. */
+export const MAX_DELEGATE_DEPTH = 1;
+const MAX_RESULT_CHARS = 12_000;
+const MAX_KEPT = 20;
+
+export type DelegateState = "queued" | "running" | "done" | "failed" | "cancelled" | "timeout";
+export type Delegation = {
+  id: string;
+  assistant: string;
+  name: string;
+  task: string;
+  state: DelegateState;
+  createdAt: number;
+  startedAt?: number;
+  endedAt?: number;
+  output: string;
+  /** The assistant's web conversation was shared, so this task waited for its turn instead of running in parallel. */
+  shared: boolean;
+  error?: string;
+  abort: AbortController;
+  done: Promise<void>;
+};
+
+/** The delegating session's bookkeeping (kept on the ACP Session). */
+export type DelegationHost = {
+  depth: number;
+  delegations: Map<string, Delegation>;
+  delegateSeq: number;
+};
+
+export type DelegateTarget = { id: string; name: string };
+export type DelegateRunHooks = {
+  /** The internal session got its web conversation and started working; `shared` as in Delegation. */
+  started: (shared: boolean) => void;
+};
+export type DelegateRunner = (d: Delegation, signal: AbortSignal, hooks: DelegateRunHooks) => Promise<{ reason: "end_turn" | "cancelled"; text: string }>;
+
+export type DelegateDeps = {
+  resolve: (assistant: unknown) => DelegateTarget | undefined;
+  /** Valid values for "assistant", for error messages. */
+  choices: string[];
+  /** Why waiting here for a task of `target` would block on this very turn (it holds the conversation the task needs). */
+  blocksInline: (targetId: string) => string | undefined;
+  run: DelegateRunner;
+  timeoutMs?: number;
+  maxActive?: number;
+};
+
+const ACTIVE: DelegateState[] = ["queued", "running"];
+const isActive = (d: Delegation) => ACTIVE.includes(d.state);
+const seconds = (ms: number) => (ms < 60_000 ? `${Math.max(1, Math.round(ms / 1000))} s` : `${Math.round(ms / 60_000)} min`);
+
+function stateLabel(d: Delegation, timeoutMs: number): string {
+  const now = Date.now();
+  switch (d.state) {
+    case "queued": return "en cola";
+    case "running": return `trabajando desde hace ${seconds(now - (d.startedAt ?? d.createdAt))}`;
+    case "done": return `terminado en ${seconds((d.endedAt ?? now) - d.createdAt)}`;
+    case "failed": return "falló";
+    case "cancelled": return "cancelado";
+    case "timeout": return `tiempo agotado (${seconds(timeoutMs)})`;
+  }
+}
+
+const sharedNote = (d: Delegation) =>
+  `Nota: ${d.name} comparte una sola conversación web, así que este encargo esperó su turno y se ejecutó en serie, no en paralelo.`;
+
+function cap(text: string): string {
+  return text.length > MAX_RESULT_CHARS ? `${text.slice(0, MAX_RESULT_CHARS)}\n… [recortado, ${text.length - MAX_RESULT_CHARS} caracteres más]` : text;
+}
+
+/** What the delegating assistant reads back for one task. Failures start with "error:" so the tool shows as failed. */
+export function describe(d: Delegation, timeoutMs = DELEGATE_TIMEOUT_MS): string {
+  const failed = d.state === "failed" || d.state === "cancelled" || d.state === "timeout";
+  const head = `${failed ? "error: " : ""}[encargo ${d.id} · ${d.name} · ${stateLabel(d, timeoutMs)}]`;
+  const parts = [head];
+  if (d.state === "queued") parts.push(`Esperando a que ${d.name} quede libre; empezará en cuanto termine lo que está haciendo.`);
+  if (d.state === "running") parts.push(`Sigue trabajando. Consulta otra vez con delegate_status {"id": "${d.id}", "wait": true} para esperar el resultado.`);
+  if (d.error) parts.push(d.error);
+  if (!isActive(d)) parts.push(d.output.trim() ? cap(d.output.trim()) : "(sin respuesta)");
+  if (d.shared && d.state !== "queued") parts.push(sharedNote(d));
+  return parts.join("\n\n");
+}
+
+/** Cancels every queued or running task of this session (the client cancelled it, or the agent is closing). */
+export function cancelDelegations(host: DelegationHost) {
+  for (const d of host.delegations.values()) if (isActive(d)) d.abort.abort();
+}
+
+/** Resolves when `d` ends or `signal` aborts (waiting is abandoned, the task keeps running). */
+function waitFor(d: Delegation, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  let onAbort!: () => void;
+  const aborted = new Promise<void>((r) => { onAbort = r; signal.addEventListener("abort", onAbort, { once: true }); });
+  return Promise.race([d.done, aborted]).finally(() => signal.removeEventListener("abort", onAbort));
+}
+
+function prune(host: DelegationHost) {
+  const finished = [...host.delegations.values()].filter((d) => !isActive(d));
+  for (const d of finished.slice(0, Math.max(0, host.delegations.size - MAX_KEPT))) host.delegations.delete(d.id);
+}
+
+function start(host: DelegationHost, target: DelegateTarget, task: string, deps: DelegateDeps): Delegation {
+  const timeoutMs = deps.timeoutMs ?? DELEGATE_TIMEOUT_MS;
+  const d: Delegation = {
+    id: `d${++host.delegateSeq}`, assistant: target.id, name: target.name, task, state: "queued",
+    createdAt: Date.now(), output: "", shared: false, abort: new AbortController(), done: Promise.resolve(),
+  };
+  const timeout = AbortSignal.timeout(timeoutMs);
+  const signal = AbortSignal.any([d.abort.signal, timeout]);
+  d.done = (async () => {
+    try {
+      const r = await deps.run(d, signal, {
+        started: (shared) => {
+          if (d.state !== "queued") return;
+          d.state = "running";
+          d.startedAt = Date.now();
+          d.shared = shared;
+        },
+      });
+      d.output = r.text;
+      d.state = timeout.aborted ? "timeout" : d.abort.signal.aborted || r.reason === "cancelled" ? "cancelled" : "done";
+    } catch (e: any) {
+      d.state = timeout.aborted ? "timeout" : d.abort.signal.aborted ? "cancelled" : "failed";
+      if (d.state === "failed") d.error = String(e?.message ?? e);
+    } finally {
+      d.endedAt = Date.now();
+    }
+  })();
+  host.delegations.set(d.id, d);
+  prune(host);
+  return d;
+}
+
+async function delegate(host: DelegationHost, call: ToolCall, signal: AbortSignal, deps: DelegateDeps): Promise<string> {
+  if (host.depth >= MAX_DELEGATE_DEPTH) {
+    return "error: estás haciendo un encargo de otro asistente y un encargado no puede delegar (profundidad máxima 1). Hazlo tú o explica en tu respuesta qué falta.";
+  }
+  const target = deps.resolve(call.assistant);
+  if (!target) return `error: "assistant" debe ser ${deps.choices.map((c) => `"${c}"`).join(" o ")}`;
+  const task = typeof call.task === "string" ? call.task.trim() : "";
+  if (!task) return `error: "task" debe ser un texto con la tarea`;
+  const wait = call.wait !== false && call.wait !== "false";
+  const active = [...host.delegations.values()].filter(isActive);
+  const max = deps.maxActive ?? MAX_ACTIVE_DELEGATIONS;
+  if (active.length >= max) {
+    return `error: ya hay ${active.length} encargos en marcha (${active.map((d) => `${d.id} → ${d.name}`).join(", ")}); el máximo es ${max}. Espera a que acabe uno con delegate_status {"id", "wait": true}.`;
+  }
+  if (wait) {
+    const blocked = deps.blocksInline(target.id);
+    if (blocked) return `error: ${blocked}`;
+  }
+  const d = start(host, target, task, deps);
+  if (!wait) {
+    return `Encargo ${d.id} enviado a ${d.name}. Sigue con lo tuyo y recoge el resultado con delegate_status {"id": "${d.id}"} (añade "wait": true para esperar a que termine).`;
+  }
+  await waitFor(d, signal);
+  return isActive(d)
+    ? `error: dejaste de esperar al encargo ${d.id}, pero ${d.name} sigue trabajando. Recógelo con delegate_status {"id": "${d.id}", "wait": true}.`
+    : describe(d, deps.timeoutMs);
+}
+
+async function status(host: DelegationHost, call: ToolCall, signal: AbortSignal, deps: DelegateDeps): Promise<string> {
+  const id = typeof call.id === "string" ? call.id.trim() : "";
+  if (!id) {
+    if (!host.delegations.size) return "No hay encargos en esta sesión.";
+    return [...host.delegations.values()].map((d) => `- ${d.id} → ${d.name}: ${stateLabel(d, deps.timeoutMs ?? DELEGATE_TIMEOUT_MS)} — ${d.task.replace(/\s+/g, " ").slice(0, 80)}`).join("\n");
+  }
+  const d = host.delegations.get(id);
+  if (!d) return `error: no hay ningún encargo "${id}"${host.delegations.size ? ` (hay: ${[...host.delegations.keys()].join(", ")})` : ""}`;
+  if (call.wait === true || call.wait === "true") {
+    // A queued task waiting for the conversation this very turn holds would never start: answer now.
+    if (!(d.state === "queued" && deps.blocksInline(d.assistant))) await waitFor(d, signal);
+  }
+  return describe(d, deps.timeoutMs);
+}
+
+/** Runs a delegate or delegate_status call for `host` and returns the text for the assistant. */
+export function runDelegateTool(host: DelegationHost, call: ToolCall, signal: AbortSignal, deps: DelegateDeps): Promise<string> {
+  if (call.name === "delegate") return delegate(host, call, signal, deps);
+  if (call.name === "delegate_status") return status(host, call, signal, deps);
+  return Promise.resolve(`error: herramienta desconocida "${call.name}"`);
+}

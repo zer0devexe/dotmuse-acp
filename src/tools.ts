@@ -21,7 +21,22 @@ const SENSITIVE = /(^|[\/\\])(\.env(\..*)?|\.npmrc|\.netrc|\.pypirc|id_[a-z0-9]+
 export type ToolCall = { name: string; [k: string]: unknown };
 export type ToolKind = "read" | "edit" | "execute" | "search" | "fetch" | "other";
 
-export function toolInstructions(cwd: string): string {
+/** Who this session can hand work to; omitted for delegated sessions, which cannot delegate. */
+export type TeamInfo = { self: string; members: { id: string; name: string; site: string }[]; maxActive: number };
+export const DELEGATE_TOOL_NAMES = ["delegate", "delegate_status"];
+export const isDelegateTool = (c: ToolCall) => DELEGATE_TOOL_NAMES.includes(c.name);
+
+/** How and when to use delegate/delegate_status; shared by the text tool prompt and the MCP notice. */
+export function delegateGuide(team: TeamInfo): string {
+  const who = team.members.map((m) => `"${m.id}" (${m.name}, ${m.site}${m.name === team.self ? ", tú en otra conversación" : ""})`).join(" o ");
+  return `Trabajo en equipo: puedes encargar una subtarea a ${who} con delegate {"assistant", "task", "wait"?}. El encargado trabaja en esta misma carpeta, en una conversación nueva y con las mismas herramientas; sus acciones y permisos le aparecen al usuario en este chat. Escribe "task" autocontenida (qué hacer, qué archivos, cómo comprobarlo), porque el encargado no ve esta conversación.
+- Úsalo para repartir trabajo en paralelo (p. ej. "jarvis: escribe la API en src/api mientras yo hago los modelos") o para pedir una revisión al compañero ("friday: revisa mi cambio en src/db.ts y busca errores"). No lo uses para cosas que puedes hacer tú en uno o dos pasos.
+- Con "wait": true (por defecto) esperas y recibes su respuesta final. Con "wait": false recibes un id y sigues trabajando; luego delegate_status {"id", "wait"?} da el estado o recoge el resultado ("wait": true espera a que acabe). Repartid archivos distintos para no pisaros.
+- Máximo ${team.maxActive} encargos a la vez; un encargado no puede delegar a su vez.`;
+}
+
+/** `team`: the delegate tools this session may use; "delegated" for a session doing someone else's task. */
+export function toolInstructions(cwd: string, team?: TeamInfo | "delegated"): string {
   return `[dots-acp] Ahora trabajas como agente de programación en mi ordenador, dentro del proyecto ${cwd}.
 Puedes usar herramientas. Para usar una, escribe un bloque así (puedes poner varios en un mensaje):
 
@@ -37,7 +52,13 @@ Herramientas (las rutas son relativas al proyecto):
 - edit_file {"path", "old", "new"}: reemplaza un fragmento exacto que aparece una sola vez.
 - run {"command"}: ejecuta un comando de shell en el proyecto (git, pnpm, tests...).
 - gh {"args": [...]}: GitHub CLI con mi cuenta, p. ej. {"name":"gh","args":["pr","list"]}, ["issue","view","12"], ["repo","list"], ["pr","create","--title","...","--body","..."].
+${typeof team === "object" ? `- delegate {"assistant", "task", "wait"?}: encarga una subtarea a otro asistente (ver abajo).
+- delegate_status {"id", "wait"?}: estado o resultado de un encargo hecho con "wait": false.
 
+${delegateGuide(team)}
+` : team === "delegated" ? `
+Estás haciendo un encargo de otro asistente: no puedes usar delegate. Termina con un resumen breve de lo que hiciste y lo que queda pendiente.
+` : ""}
 Importante: estas herramientas NO pasan por tus conectores, apps ni navegador de ChatGPT/Meta, así que mi ordenador nunca aparecerá como "conectado" ahí y no tienes que comprobarlo. La única forma de usarlas es escribir el bloque tool en tu respuesta. Si dudas de que funcione, prueba con un list_dir: el resultado que te devuelva es la verificación.
 Yo ejecuto los bloques y te respondo con los resultados. Las acciones que cambian cosas me piden permiso antes.
 Cuando termines, responde sin ningún bloque tool. No inventes resultados: espera siempre a que te los mande.
@@ -74,7 +95,7 @@ function unfencedBlocks(text: string): string[] {
 }
 
 /** A reply that tried to call a tool but whose block the page mangled (e.g. Markdown rendered inside it). */
-const BROKEN_CALL = /"name"\s*:\s*"(list_dir|read_file|search|write_file|edit_file|run|gh)"|^tool[ \t]*$|\\n\\n/m;
+const BROKEN_CALL = /"name"\s*:\s*"(list_dir|read_file|search|write_file|edit_file|run|gh|delegate|delegate_status)"|^tool[ \t]*$|\\n\\n/m;
 const BROKEN_HINT = `parecía una llamada a herramienta pero no se pudo leer (la web pudo renderizar su contenido). Repítela dentro de un bloque \`\`\`tool con JSON válido. Para archivos largos o con Markdown (tablas, imágenes, \`\`\`), escríbelos en varias partes: write_file con la primera y edit_file para añadir el resto.`;
 
 export function parseToolCalls(text: string): { calls: ToolCall[]; errors: string[] } {
@@ -124,6 +145,7 @@ export function toolKind(c: ToolCall): ToolKind {
     case "search": return "search";
     case "write_file": case "edit_file": return "edit";
     case "gh": return ghReadOnly(c) ? "fetch" : "execute";
+    case "delegate": case "delegate_status": return "other";
     default: return "execute";
   }
 }
@@ -138,7 +160,8 @@ function ghReadOnly(c: ToolCall): boolean {
 /** Normalized path (no trailing "/" or "/.") so ".env/" still counts as sensitive. */
 const normPath = (p: unknown) => path.posix.normalize(String(p ?? ".").replace(/\\/g, "/")).replace(/\/+$/, "");
 const touchesSensitive = (c: ToolCall) => ["read_file", "list_dir", "search"].includes(c.name) && SENSITIVE.test(normPath(c.path));
-export const needsPermission = (c: ToolCall) => !["read", "search", "fetch"].includes(toolKind(c)) || touchesSensitive(c);
+export const needsPermission = (c: ToolCall) =>
+  c.name === "delegate_status" ? false : !["read", "search", "fetch"].includes(toolKind(c)) || touchesSensitive(c);
 
 export function toolTitle(c: ToolCall): string {
   const s = (v: unknown) => String(v ?? "");
@@ -146,6 +169,8 @@ export function toolTitle(c: ToolCall): string {
     case "run": return `run: ${s(c.command).slice(0, 120)}`;
     case "gh": return `gh ${(Array.isArray(c.args) ? c.args.map(String).join(" ") : "").slice(0, 120)}`;
     case "search": return `search: ${s(c.pattern)}`;
+    case "delegate": return `delegate → ${s(c.assistant)}: ${s(c.task).replace(/\s+/g, " ").slice(0, 160)}`;
+    case "delegate_status": return `delegate_status: ${s(c.id || "todos")}`;
     default: return `${c.name}: ${s(c.path || ".")}`;
   }
 }
