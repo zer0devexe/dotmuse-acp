@@ -75,6 +75,392 @@ export function looksLikePendingReply(text: string): boolean {
 
   return PENDING_REPLY_RE.test(normalized);
 }
+/** Known tool names recognized when upgrading an untagged JSON code block to ```tool. */
+const KNOWN_TOOL_NAMES = [
+  "list_dir",
+  "read_file",
+  "search",
+  "write_file",
+  "edit_file",
+  "run",
+  "gh",
+  "delegate",
+  "delegate_status",
+];
+
+/**
+ * Returns the prefix of `text` that can be streamed incrementally right now.
+ * Holds back a trailing fenced code block (closed or still open) because subsequent DOM polls
+ * may append code inside the `<pre>` before its closing ``` fence, which would otherwise make
+ * the next serialized snapshot non-incremental.
+ */
+export function safeStreamingPrefix(text: string): string {
+  const lines = text.split("\n");
+  let inFence = false;
+  let lastFenceStart = -1;
+  let lastFenceEnd = -1;
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trimStart();
+    if (!inFence) {
+      if (/^`{3,}[^`]*$/.test(trimmed)) {
+        inFence = true;
+        lastFenceStart = i;
+        lastFenceEnd = -1;
+      }
+    } else if (/^`{3,}\s*$/.test(trimmed)) {
+      inFence = false;
+      lastFenceEnd = i;
+    }
+  }
+  if (inFence && lastFenceStart >= 0) {
+    return lines.slice(0, lastFenceStart).join("\n").replace(/\n+$/, "");
+  }
+  if (lastFenceStart >= 0 && lastFenceEnd >= 0) {
+    const after = lines.slice(lastFenceEnd + 1).join("\n").trim();
+    if (after === "") {
+      return lines.slice(0, lastFenceStart).join("\n").replace(/\n+$/, "");
+    }
+  }
+  return text;
+}
+
+export type ExtractRepliesArgs = {
+  msg: string;
+  md: string;
+  surrogate: string;
+  self: string;
+  sent: string;
+  toolNames: string[];
+};
+
+/**
+ * Self-contained DOM extractor executed inside `page.evaluate`.
+ * Serializes assistant messages after our latest sent message while preserving `<pre>` and block
+ * `<code>` elements literally as fenced code blocks using raw `textContent` (not `innerText`).
+ * IMPORTANT: Must not reference any outer module bindings (Playwright serializes `fn.toString()`).
+ */
+export function extractRepliesInPage({
+  msg,
+  md,
+  surrogate,
+  self,
+  sent,
+  toolNames,
+}: ExtractRepliesArgs): { id: string; text: string }[] {
+  const norm = (t: string) => t.replace(/\s+/g, " ").trim();
+  const want = norm(sent).slice(0, 200);
+  const mine = Array.from(document.querySelectorAll(self)).filter((e) =>
+    norm((e as HTMLElement).innerText ?? e.textContent ?? "").includes(want),
+  );
+  const anchor = mine[mine.length - 1];
+  if (!anchor) return [];
+
+  const toolNameRe = new RegExp(
+    '^\\s*(?:\\[\\s*)?\\{\\s*"name"\\s*:\\s*"(?:' + toolNames.join("|") + ')"',
+  );
+  const SKIP_TAGS = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "SVG"]);
+  const INLINE_TAGS = new Set([
+    "SPAN", "STRONG", "EM", "B", "I", "U", "S", "DEL", "INS", "A", "CODE",
+    "SMALL", "SUB", "SUP", "MARK", "ABBR", "TIME", "Q", "CITE", "KBD", "VAR", "SAMP",
+  ]);
+  const LANG_TOKEN_RE = /^[a-z][a-z0-9_+-]{0,19}$/i;
+  const COPY_WORD_RE = /^(copy|copied|copy code)$/i;
+
+  const tagOf = (el: Element): string => (el.tagName || "").toUpperCase();
+
+  const langFromEl = (el: Element | null): string => {
+    if (!el) return "";
+    const cls = typeof (el as HTMLElement).className === "string"
+      ? (el as HTMLElement).className
+      : (el.getAttribute?.("class") ?? "");
+    const m = cls.match(/(?:^|\s)(?:language|lang)-([a-z0-9_+-]+)/i);
+    if (m) return m[1].toLowerCase();
+    const attr = el.getAttribute?.("data-language") || el.getAttribute?.("data-lang") || "";
+    if (attr.trim()) return attr.trim().toLowerCase();
+    return "";
+  };
+
+  const isSoleContentChild = (el: Element): boolean => {
+    const parent = el.parentNode;
+    if (!parent) return true;
+    for (const sib of Array.from(parent.childNodes)) {
+      if (sib === el) continue;
+      if (sib.nodeType === 3) {
+        if ((sib.textContent ?? "").trim() !== "") return false;
+      } else if (sib.nodeType === 1) {
+        const sTag = tagOf(sib as Element);
+        if (!SKIP_TAGS.has(sTag) && sTag !== "BUTTON") return false;
+      }
+    }
+    return true;
+  };
+
+  const isBlockCode = (el: Element): boolean => {
+    const tag = tagOf(el);
+    if (tag === "PRE") return true;
+    if (tag !== "CODE") return false;
+    if (langFromEl(el)) return true;
+    const raw = el.textContent ?? "";
+    if (raw.includes("\n")) return true;
+    if (typeof getComputedStyle === "function") {
+      try {
+        const display = getComputedStyle(el)?.display;
+        if (display === "block" || display === "grid" || display === "flex") return true;
+      } catch {}
+    }
+    if (toolNameRe.test(raw) && isSoleContentChild(el)) return true;
+    return false;
+  };
+
+  const serializeCodeBlock = (el: Element, fallbackLang = ""): string => {
+    const isPre = tagOf(el) === "PRE";
+    let codeEl: Element | null = isPre ? null : el;
+    if (isPre) {
+      const codes = Array.from(el.querySelectorAll("code"));
+      if (codes.length === 1) {
+        codeEl = codes[0];
+      } else if (codes.length > 1) {
+        const top = codes.filter((c) => !codes.some((o) => o !== c && o.contains?.(c)));
+        if (top.length === 1) codeEl = top[0];
+      }
+    }
+    let raw = (codeEl ? codeEl.textContent : el.textContent) ?? "";
+    raw = raw.replace(/\r\n/g, "\n").replace(/\n$/, "");
+
+    let lang = langFromEl(codeEl) || langFromEl(el);
+    if (!lang && isPre && codeEl) {
+      for (const c of Array.from(el.querySelectorAll("span, div, p"))) {
+        if (c === codeEl || c.contains?.(codeEl) || codeEl.contains?.(c)) continue;
+        if (c.closest?.("button") || c.querySelector?.("button")) continue;
+        const t = (c.textContent ?? "").trim();
+        if (LANG_TOKEN_RE.test(t) && !COPY_WORD_RE.test(t)) {
+          lang = t.toLowerCase();
+          break;
+        }
+      }
+    }
+    if (!lang && fallbackLang) lang = fallbackLang;
+    if (lang === "tool" || toolNameRe.test(raw)) lang = "tool";
+    return "```" + lang + "\n" + raw + "\n```";
+  };
+
+  const nonButtonText = (el: Element): string => {
+    let acc = "";
+    for (const child of Array.from(el.childNodes)) {
+      if (child.nodeType === 3) acc += child.textContent ?? "";
+      else if (child.nodeType === 1) {
+        const ce = child as Element;
+        const t = tagOf(ce);
+        if (t === "BUTTON" || SKIP_TAGS.has(t)) continue;
+        acc += nonButtonText(ce);
+      }
+    }
+    return acc.trim();
+  };
+
+  const serializeRoot = (root: Element, skipNode: Element | null, skipChrome: boolean): string => {
+    const isSkipped = (el: Element): boolean => {
+      if (skipNode && (el === skipNode || skipNode.contains?.(el))) return true;
+      const t = tagOf(el);
+      if (SKIP_TAGS.has(t)) return true;
+      if (skipChrome) {
+        if (t === "BUTTON") return true;
+        const role = (el.getAttribute?.("role") || "").toLowerCase();
+        if (role === "toolbar" || role === "menu") return true;
+        if (surrogate && el.matches?.(surrogate)) return true;
+      }
+      return false;
+    };
+
+    const isInsideSkipped = (el: Element, stopAt: Element): boolean => {
+      let cur: Node | null = el;
+      while (cur && cur !== stopAt) {
+        if (cur.nodeType === 1 && isSkipped(cur as Element)) return true;
+        cur = cur.parentNode;
+      }
+      return false;
+    };
+
+    const hasBlockCode = (el: Element): boolean => {
+      if (isSkipped(el)) return false;
+      if (isBlockCode(el)) return true;
+      for (const p of Array.from(el.querySelectorAll("pre"))) {
+        if (!isInsideSkipped(p, el)) return true;
+      }
+      for (const c of Array.from(el.querySelectorAll("code"))) {
+        if (!isInsideSkipped(c, el) && isBlockCode(c)) return true;
+      }
+      return false;
+    };
+
+    const readPlainText = (el: Element): string => {
+      if (
+        skipChrome &&
+        (el.querySelector?.("button, [role='toolbar'], [role='menu']") ||
+          (skipNode && el.contains?.(skipNode)))
+      ) {
+        const parts: string[] = [];
+        const collect = (n: Node) => {
+          if (n.nodeType === 3) {
+            parts.push(n.textContent ?? "");
+            return;
+          }
+          if (n.nodeType !== 1) return;
+          const ce = n as Element;
+          if (isSkipped(ce)) return;
+          const h = ce as HTMLElement;
+          if (
+            !ce.querySelector?.("button, [role='toolbar'], [role='menu']") &&
+            !(skipNode && ce.contains?.(skipNode))
+          ) {
+            parts.push(h.innerText !== undefined ? h.innerText : (ce.textContent ?? ""));
+            return;
+          }
+          for (const ch of Array.from(ce.childNodes)) collect(ch);
+        };
+        for (const ch of Array.from(el.childNodes)) collect(ch);
+        return parts.join("").trim();
+      }
+      const h = el as HTMLElement;
+      return (h.innerText !== undefined ? h.innerText : (el.textContent ?? "")).trim();
+    };
+
+    // Fast path: no block code anywhere and no skipped surrogate -> preserve exact innerText behavior.
+    if (!skipNode && !skipChrome && !hasBlockCode(root)) {
+      const h = root as HTMLElement;
+      return h.innerText !== undefined ? h.innerText : (root.textContent ?? "");
+    }
+
+    const out: string[] = [];
+
+    const walk = (el: Element, pendingLang: { value: string }): void => {
+      if (isSkipped(el)) return;
+      if (isBlockCode(el)) {
+        out.push(serializeCodeBlock(el, pendingLang.value));
+        pendingLang.value = "";
+        return;
+      }
+      if (!hasBlockCode(el)) {
+        const t = readPlainText(el);
+        if (t) {
+          out.push(t);
+          pendingLang.value = "";
+        }
+        return;
+      }
+
+      let inlineBuf = "";
+      const flushInline = () => {
+        const t = inlineBuf.trim();
+        if (t) {
+          out.push(t);
+          pendingLang.value = "";
+        }
+        inlineBuf = "";
+      };
+
+      const children = Array.from(el.childNodes);
+      for (let idx = 0; idx < children.length; idx++) {
+        const child = children[idx];
+        if (child.nodeType === 3) {
+          inlineBuf += child.textContent ?? "";
+          continue;
+        }
+        if (child.nodeType !== 1) continue;
+        const ce = child as Element;
+        if (isSkipped(ce)) continue;
+        const cTag = tagOf(ce);
+
+        if (cTag === "BR") {
+          inlineBuf += "\n";
+          continue;
+        }
+
+        if (isBlockCode(ce)) {
+          flushInline();
+          out.push(serializeCodeBlock(ce, pendingLang.value));
+          pendingLang.value = "";
+          continue;
+        }
+
+        const childHasCode = hasBlockCode(ce);
+        if (!childHasCode && INLINE_TAGS.has(cTag)) {
+          const h = ce as HTMLElement;
+          inlineBuf += h.innerText !== undefined ? h.innerText : (ce.textContent ?? "");
+          continue;
+        }
+
+        flushInline();
+
+        // Detect code-card header bar right before a code block inside the same wrapper
+        // (e.g. `<div><span>python</span><button>Copy</button></div><pre>...</pre>`).
+        if (!childHasCode && (cTag === "BUTTON" || ce.querySelector?.("button"))) {
+          const nextBlockHasCode = children.slice(idx + 1).some(
+            (n) => n.nodeType === 1 && !isSkipped(n as Element) && hasBlockCode(n as Element),
+          );
+          if (nextBlockHasCode) {
+            const label = nonButtonText(ce);
+            if (!label || COPY_WORD_RE.test(label)) continue;
+            if (LANG_TOKEN_RE.test(label)) {
+              pendingLang.value = label.toLowerCase();
+              continue;
+            }
+          }
+        }
+
+        if (childHasCode) {
+          walk(ce, pendingLang);
+        } else {
+          const t = readPlainText(ce);
+          if (t) {
+            out.push(t);
+            pendingLang.value = "";
+          }
+        }
+      }
+      flushInline();
+    };
+
+    walk(root, { value: "" });
+    return out.join("\n\n");
+  };
+
+  const hasAnyBlockCode = (container: Element, exclude: Element | null): boolean => {
+    const excluded = (n: Element): boolean =>
+      Boolean(exclude && (n === exclude || exclude.contains?.(n)));
+    for (const p of Array.from(container.querySelectorAll("pre"))) {
+      if (!excluded(p)) return true;
+    }
+    for (const c of Array.from(container.querySelectorAll("code"))) {
+      if (!excluded(c) && isBlockCode(c)) return true;
+    }
+    return false;
+  };
+
+  return Array.from(document.querySelectorAll(msg))
+    .filter((el) => anchor.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING)
+    .map((el, i) => {
+      const matched = md ? (el.querySelector(md) as HTMLElement | null) : null;
+      let text: string;
+      if (
+        matched &&
+        surrogate &&
+        matched.matches?.(surrogate) &&
+        !hasAnyBlockCode(matched, null) &&
+        hasAnyBlockCode(el, matched)
+      ) {
+        text = serializeRoot(el, matched, true);
+      } else {
+        const body = matched ?? (el as HTMLElement);
+        text = serializeRoot(body, null, false);
+      }
+      return {
+        id: el.getAttribute("data-message-id") || `r${i}`,
+        text: text.replace(/^\s*Assistant message:\s*/, ""),
+      };
+    });
+}
+
 // Headless Chromium gets a Cloudflare challenge on chatgpt.com, so default to headed.
 const HEADLESS = process.env.DOTS_HEADLESS === "1";
 const VIEWPORT = { width: 1280, height: 900 };
@@ -474,24 +860,14 @@ async function countMine(page: Page, sent: string): Promise<number> {
  * Anchoring on our own message avoids picking up history that loads lazily.
  */
 async function repliesAfter(page: Page, sent: string): Promise<{ id: string; text: string }[]> {
-  return page.evaluate(
-    ({ msg, md, self, sent }) => {
-      const norm = (t: string) => t.replace(/\s+/g, " ").trim();
-      const want = norm(sent).slice(0, 200);
-      const mine = Array.from(document.querySelectorAll(self)).filter((e) =>
-        norm((e as HTMLElement).innerText ?? "").includes(want),
-      );
-      const anchor = mine[mine.length - 1];
-      if (!anchor) return [];
-      return Array.from(document.querySelectorAll(msg))
-        .filter((el) => anchor.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING)
-        .map((el, i) => {
-          const body = (el.querySelector(md) as HTMLElement | null) ?? (el as HTMLElement);
-          return { id: el.getAttribute("data-message-id") || `r${i}`, text: (body.innerText ?? "").replace(/^\s*Assistant message:\s*/, "") };
-        });
-    },
-    { msg: selectors.assistantMessage, md: selectors.assistantMarkdown, self: selectors.userMessage, sent },
-  );
+  return page.evaluate(extractRepliesInPage, {
+    msg: selectors.assistantMessage,
+    md: selectors.assistantMarkdown,
+    surrogate: selectors.assistantSurrogate,
+    self: selectors.userMessage,
+    sent,
+    toolNames: KNOWN_TOOL_NAMES,
+  });
 }
 
 /** True if a loading/typing indicator is visible after our latest message (Dot still working). */
@@ -602,7 +978,39 @@ async function sendAndStreamNow(
   let lastToolRefreshAt = 0;
   const toolRefreshIntervalMs = Math.min(2_000, Math.max(50, mcpToolQuietMs));
   const emitted = new Map<string, string>(); // message id -> text already sent
+  const latest = new Map<string, string>(); // message id -> latest serialized DOM text
+  const messageOrder: string[] = [];
+  let hasEmittedAny = false;
   let stableSince = 0;
+
+  const emitMessageUpTo = (id: string, target: string) => {
+    const prev = emitted.get(id);
+    if (prev === undefined) {
+      if (!target) return;
+      if (hasEmittedAny) onDelta("\n\n");
+      onDelta(target);
+      emitted.set(id, target);
+      hasEmittedAny = true;
+    } else if (target !== prev) {
+      if (target.startsWith(prev)) {
+        onDelta(target.slice(prev.length));
+        emitted.set(id, target);
+      } else if (prev.startsWith(target)) {
+        // Safe prefix shrank only because trailing whitespace/fence was held back; wait for full flush.
+      } else {
+        log("re-render detectado; texto no incremental");
+        emitted.set(id, target);
+      }
+    }
+  };
+
+  const flushPending = () => {
+    for (const id of messageOrder) {
+      const full = latest.get(id);
+      if (full !== undefined) emitMessageUpTo(id, full);
+    }
+  };
+
   while (Date.now() < deadline) {
     if (signal.aborted) {
       await page.locator(selectors.stopButton).first().click({ timeout: 2000 }).catch(() => {});
@@ -615,15 +1023,19 @@ async function sendAndStreamNow(
     }
     const fresh = (await repliesAfter(page, text)).filter((m) => !seen.has(m.id) && m.text.trim());
     for (const m of fresh) {
-      const prev = emitted.get(m.id);
-      if (prev === undefined) {
-        if (emitted.size > 0) onDelta("\n\n");
-        onDelta(m.text); emitted.set(m.id, m.text); stableSince = Date.now();
-      } else if (m.text !== prev) {
-        if (m.text.startsWith(prev)) onDelta(m.text.slice(prev.length));
-        else log("re-render detectado; texto no incremental");
-        emitted.set(m.id, m.text); stableSince = Date.now();
+      const prevLatest = latest.get(m.id);
+      if (prevLatest === undefined) {
+        flushPending();
+        messageOrder.push(m.id);
+        latest.set(m.id, m.text);
+        stableSince = Date.now();
+      } else if (m.text !== prevLatest) {
+        latest.set(m.id, m.text);
+        stableSince = Date.now();
       }
+      const isLatestMessage = messageOrder[messageOrder.length - 1] === m.id;
+      const target = isLatestMessage ? safeStreamingPrefix(m.text) : m.text;
+      emitMessageUpTo(m.id, target);
       lastMessageText = m.text;
     }
     const streaming = (await page.locator(selectors.stopButton).first().isVisible().catch(() => false))
@@ -648,7 +1060,7 @@ async function sendAndStreamNow(
       mcpBusy = isMcpBusy(activity, now);
     }
 
-    if (emitted.size > 0 && !streaming && !mcpBusy) {
+    if (latest.size > 0 && !streaming && !mcpBusy) {
       const looksPending = looksLikePendingReply(lastMessageText);
       const baseWaitMs = sawBusy ? settleMs : quietMs;
       const requiredWaitMs = looksPending ? Math.max(baseWaitMs, continuationMs) : baseWaitMs;
@@ -660,8 +1072,9 @@ async function sendAndStreamNow(
           if (confirmed.activeCalls > 0 || confirmed.lastCallAt !== null) sawMcpTool = true;
           if (isMcpBusy(confirmed, Date.now())) continue;
         }
+        flushPending();
         log(
-          `fin de turno: ${emitted.size} mensaje(s) del Dot ` +
+          `fin de turno: ${latest.size} mensaje(s) del Dot ` +
           `(indicador ${sawBusy ? "visto" : "no visto"}` +
           `${looksPending ? ", espera extendida" : ""}` +
           `${sawMcpTool ? ", MCP usado" : ""})`,
@@ -670,6 +1083,7 @@ async function sendAndStreamNow(
       }
     }
   }
+  flushPending();
   log("timeout esperando respuesta");
   return "end_turn";
 }
