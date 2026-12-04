@@ -80,7 +80,7 @@ export class Daemon {
   constructor(private o: DaemonOptions) {
     this.ipcToken = o.ipcToken ?? loadOrCreateIpcToken(o.stateDir);
     const timeout = o.permissionTimeoutMs ?? Number(process.env.DOTS_MCP_PERMISSION_TIMEOUT_MS);
-    this.tools = new ToolSessions(Number.isSafeInteger(timeout) && timeout > 0 && timeout <= 2_147_483_647 ? timeout : 300_000);
+    this.tools = new ToolSessions(Number.isSafeInteger(timeout) && timeout > 0 && timeout <= 2_147_483_647 ? timeout : 90_000);
     this.subsFile = path.join(o.stateDir, "subscriptions.json");
     try {
       for (const s of JSON.parse(fs.readFileSync(this.subsFile, "utf8")) as Subscription[]) this.subs.set(s.id, s);
@@ -100,8 +100,11 @@ export class Daemon {
   async start(): Promise<{ mcpPort: number; ipcPort: number }> {
     const host = this.o.host ?? process.env.DOTS_MCP_HOST ?? "127.0.0.1";
     if (!/^(127\.|::1$|localhost$)/.test(host)) log(`AVISO: MCP expuesto en ${host} (fuera de loopback); protégelo con TLS/proxy.`);
-    this.mcp = http.createServer((q, r) => void this.handleMcp(q, r));
-    this.ipc = http.createServer((q, r) => void this.handleIpc(q, r));
+    // A thrown handler must never take the daemon down (unauthenticated requests reach handleMcp).
+    const guard = (h: (q: http.IncomingMessage, r: http.ServerResponse) => Promise<void>) => (q: http.IncomingMessage, r: http.ServerResponse) =>
+      void h(q, r).catch((e) => { log("petición falló:", e?.message ?? e); if (!r.headersSent) r.writeHead(500); if (!r.writableEnded) r.end(); });
+    this.mcp = http.createServer(guard((q, r) => this.handleMcp(q, r)));
+    this.ipc = http.createServer(guard((q, r) => this.handleIpc(q, r)));
     await new Promise<void>((r) => this.mcp!.listen(this.o.mcpPort, host, r));
     await new Promise<void>((r) => this.ipc!.listen(this.o.ipcPort, "127.0.0.1", r));
     return { mcpPort: (this.mcp.address() as any).port, ipcPort: (this.ipc.address() as any).port };
@@ -113,7 +116,8 @@ export class Daemon {
   }
 
   private authorized(req: http.IncomingMessage): boolean {
-    const url = new URL(req.url ?? "/", "http://x");
+    let url: URL;
+    try { url = new URL(req.url ?? "/", "http://x"); } catch { return false; }
     if (url.pathname.startsWith("/mcp/")) return safeEqual(url.pathname.slice(5), this.o.token);
     const auth = req.headers.authorization ?? "";
     return url.pathname === "/mcp" && auth.startsWith("Bearer ") && safeEqual(auth.slice(7), this.o.token);
@@ -142,6 +146,7 @@ export class Daemon {
         return { jsonrpc: "2.0", id: m.id, error: err };
       }
     };
+    if (Array.isArray(msg) && msg.length > 16) { res.writeHead(413).end(); return; }
     const out = Array.isArray(msg) ? (await Promise.all(msg.map(handleOne))).filter(Boolean) : await handleOne(msg);
     if (res.destroyed) return;
     if (!out || (Array.isArray(out) && !out.length)) { res.writeHead(202).end(); return; }
@@ -269,6 +274,10 @@ export class Daemon {
       }
       case "/tools/decision":
         return send({ accepted: this.tools.decide(p, p.toolCallId, p.allowed) });
+      case "/tools/status": {
+        const activity = this.tools.activity(p);
+        return activity ? send(activity) : send({ error: "Registro de sesión inactivo." }, 409);
+      }
       case "/tools/unregister": {
         const batch = this.tools.unregister(p, p.cursor);
         return batch ? send(batch) : send({ error: "Registro de sesión inactivo o cursor no válido." }, 409);

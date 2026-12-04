@@ -50,17 +50,19 @@ function result(text: string, failed = false): ToolResult {
 }
 
 export type ToolRegistration = { sessionId: string; registrationId: string };
+export type ToolActivity = { activeCalls: number; lastCallAt: number | null };
 export type ToolEvent =
   | { type: "started"; toolCallId: string; call: ToolCall; permissionDeadline?: number }
   | { type: "running"; toolCallId: string }
   | { type: "finished"; toolCallId: string; failed: boolean; output: string };
-export type ToolEvents = { cursor: number; events: ToolEvent[] };
+export type ToolEvents = { cursor: number; events: ToolEvent[]; activity: ToolActivity };
 
 type ToolSession = {
   registrationId: string;
   cwd: string;
   abort: AbortController;
   active: Set<string>;
+  lastCallAt: number | null;
   permissions: Map<string, (allowed: boolean) => boolean>;
   events: ToolEvent[];
   cursor: number;
@@ -83,7 +85,7 @@ export class ToolSessions {
     } catch { return; }
     const registrationId = randomUUID();
     const session: ToolSession = { registrationId, cwd: realCwd, abort: new AbortController(),
-      active: new Set(), permissions: new Map(), events: [], cursor: 0 };
+      active: new Set(), lastCallAt: null, permissions: new Map(), events: [], cursor: 0 };
     this.sessions.set(sessionId, session);
     this.renew(sessionId, session);
     return registrationId;
@@ -120,8 +122,23 @@ export class ToolSessions {
     return true;
   }
 
+  private snapshotActivity(session: ToolSession): ToolActivity {
+    return { activeCalls: session.active.size, lastCallAt: session.lastCallAt };
+  }
+
   private events(session: ToolSession): ToolEvents {
-    return { cursor: session.cursor + session.events.length, events: session.events.slice() };
+    return {
+      cursor: session.cursor + session.events.length,
+      events: session.events.slice(),
+      activity: this.snapshotActivity(session),
+    };
+  }
+
+  activity(registration: ToolRegistration): ToolActivity | undefined {
+    const session = this.get(registration);
+    if (!session) return;
+    this.renew(registration.sessionId, session);
+    return this.snapshotActivity(session);
   }
 
   async poll(registration: ToolRegistration, cursor: number, signal: AbortSignal): Promise<ToolEvents | undefined> {
@@ -162,7 +179,10 @@ export class ToolSessions {
   }
 
   private finish(session: ToolSession, toolCallId: string, output: string, failed: boolean) {
-    if (session.active.delete(toolCallId)) this.emit(session, { type: "finished", toolCallId, failed, output: output.slice(0, 4000) });
+    if (session.active.delete(toolCallId)) {
+      session.lastCallAt = Date.now();
+      this.emit(session, { type: "finished", toolCallId, failed, output: output.slice(0, 4000) });
+    }
   }
 
   private ask(session: ToolSession, id: string, signal: AbortSignal, deadline: number): Promise<boolean> {
@@ -203,6 +223,7 @@ export class ToolSessions {
     const toolCallId = randomUUID();
     const permissionDeadline = needsPermission(call) ? Date.now() + this.permissionTimeoutMs : undefined;
     session.active.add(toolCallId);
+    session.lastCallAt = Date.now();
     this.emit(session, { type: "started", toolCallId, call, permissionDeadline });
     const allowed = permissionDeadline === undefined || await this.ask(session, toolCallId, signal, permissionDeadline);
     if (!allowed || signal.aborted) {
@@ -212,6 +233,7 @@ export class ToolSessions {
       this.finish(session, toolCallId, output, true);
       return result(output, true);
     }
+    session.lastCallAt = Date.now();
     this.emit(session, { type: "running", toolCallId });
     const output = await runTool(call, session.cwd, signal);
     const failed = signal.aborted || output.startsWith("error:");

@@ -2,12 +2,12 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { CONFIG_DIR } from "../paths.js";
 import { IPC_PORT, loadOrCreateIpcToken } from "./daemon.js";
-import { TOOL_POLL_MS, type ToolEvent, type ToolEvents, type ToolRegistration } from "./tool-sessions.js";
+import { TOOL_POLL_MS, type ToolActivity, type ToolEvent, type ToolEvents, type ToolRegistration } from "./tool-sessions.js";
 
 const IPC_TIMEOUT_MS = 2000;
 
-async function postIpc<T>(token: string, route: string, body: object, signal: AbortSignal): Promise<T> {
-  const res = await fetch(`http://127.0.0.1:${IPC_PORT}/tools/${route}`, {
+async function postIpc<T>(token: string, route: string, body: object, signal: AbortSignal, port = IPC_PORT): Promise<T> {
+  const res = await fetch(`http://127.0.0.1:${port}/tools/${route}`, {
     method: "POST", signal, headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
     body: JSON.stringify(body),
   });
@@ -20,24 +20,48 @@ async function postIpc<T>(token: string, route: string, body: object, signal: Ab
 
 export class ToolSessionClient {
   private cursor = 0;
+  private lastActivity: ToolActivity = { activeCalls: 0, lastCallAt: null };
 
-  constructor(private token: string, private registration: ToolRegistration) {}
+  constructor(private token: string, private registration: ToolRegistration, private ipcPort = IPC_PORT) {}
+
+  get activity(): ToolActivity {
+    return { ...this.lastActivity };
+  }
+
+  private recordActivity(activity?: ToolActivity) {
+    if (activity) this.lastActivity = { activeCalls: activity.activeCalls, lastCallAt: activity.lastCallAt };
+  }
 
   async poll(signal: AbortSignal): Promise<ToolEvent[]> {
     const timeout = AbortSignal.timeout(TOOL_POLL_MS + IPC_TIMEOUT_MS);
-    const batch = await postIpc<ToolEvents>(this.token, "poll", { ...this.registration, cursor: this.cursor }, AbortSignal.any([signal, timeout]));
+    const batch = await postIpc<ToolEvents>(this.token, "poll", { ...this.registration, cursor: this.cursor }, AbortSignal.any([signal, timeout]), this.ipcPort);
     this.cursor = batch.cursor;
+    this.recordActivity(batch.activity);
     return batch.events;
+  }
+
+  async status(signal?: AbortSignal): Promise<ToolActivity> {
+    const timeout = AbortSignal.timeout(IPC_TIMEOUT_MS);
+    const activity = await postIpc<ToolActivity>(
+      this.token,
+      "status",
+      this.registration,
+      signal ? AbortSignal.any([signal, timeout]) : timeout,
+      this.ipcPort,
+    );
+    this.recordActivity(activity);
+    return this.activity;
   }
 
   async decide(toolCallId: string, allowed: boolean, signal: AbortSignal): Promise<boolean> {
     const deadline = AbortSignal.timeout(IPC_TIMEOUT_MS);
-    const response = await postIpc<{ accepted: boolean }>(this.token, "decision", { ...this.registration, toolCallId, allowed }, AbortSignal.any([signal, deadline]));
+    const response = await postIpc<{ accepted: boolean }>(this.token, "decision", { ...this.registration, toolCallId, allowed }, AbortSignal.any([signal, deadline]), this.ipcPort);
     return response.accepted;
   }
 
   async unregister(): Promise<ToolEvent[]> {
-    const batch = await postIpc<ToolEvents>(this.token, "unregister", { ...this.registration, cursor: this.cursor }, AbortSignal.timeout(IPC_TIMEOUT_MS));
+    const batch = await postIpc<ToolEvents>(this.token, "unregister", { ...this.registration, cursor: this.cursor }, AbortSignal.timeout(IPC_TIMEOUT_MS), this.ipcPort);
+    this.recordActivity(batch.activity);
     return batch.events;
   }
 }
