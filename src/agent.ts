@@ -40,7 +40,11 @@ const modelConfig = (current: string) => [{
   id: "model", name: "Model", category: "model", type: "select" as const,
   currentValue: current, options: ASSISTANTS.map((a) => ({ value: a.id, name: a.name })),
 }];
-const MCP = process.env.DOTS_TRANSPORT === "mcp-events";
+/** Transport for Friday: env wins, then config.json {"transport": "mcp-events"}. Muse always uses the browser. */
+function configTransport(): string | undefined {
+  try { return JSON.parse(fs.readFileSync(path.join(DATA_DIR, "config.json"), "utf8"))?.transport; } catch { return undefined; }
+}
+const MCP = (process.env.DOTS_TRANSPORT ?? configTransport()) === "mcp-events";
 const MCP_TOOLS = process.env.DOTS_MCP_TOOLS;
 /** Test mode (see test/README.md): no browser, echo the prompt back. */
 const FAKE = process.env.DOTS_ACP_FAKE === "1";
@@ -366,8 +370,9 @@ export async function runAgent(shutdown = new AbortController().signal) {
           return !TOOLS_ENABLED || FAKE ? turn(text, onChunk) : agentLoop(client, sessionId, s, assistantId, text, turn, onChunk, signal, opts);
         };
         let reason: "end_turn" | "cancelled";
-        if (MCP) {
-          reason = await mcpTurn(sessionId, text, onChunk, signal);
+        if (MCP && assistantBackend === "chatgpt") {
+          // Signed MCP Events: the Dot answers through t3_reply and needs the session registered for tools too.
+          reason = await browserTurn((t, cb) => mcpTurn(sessionId, t, cb, signal));
         } else if (FAKE) {
           reason = (await fakeLock.withLock(assistantId, signal, () => browserTurn((t, cb) => fakeTurn(t, cb, signal)))) ?? "cancelled";
         } else {
