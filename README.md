@@ -176,3 +176,18 @@ Incluye pruebas de conformidad ACP por stdio (con `DOTS_ACP_FAKE=1`, sin navegad
 ## Licencia
 
 MIT. Proyecto no afiliado a OpenAI, Meta ni T3 Code.
+
+## Modo agente: acceso a tus proyectos y GitHub
+
+Dot y Muse pueden leer y editar el proyecto abierto en T3 Code, ejecutar comandos y usar GitHub con tu `gh`. Como no tienen herramientas nativas, escriben bloques ```` ```tool {json} ``` ````; dots-acp los ejecuta en la carpeta de la sesión y les devuelve el resultado hasta que terminan.
+
+- **Sin permiso:** `list_dir`, `read_file`, `search` y `gh` de solo lectura (`pr list`, `issue view`, `search`…).
+- **Con permiso** (T3 Code te pregunta, con opción "permitir siempre en este chat"): `write_file`, `edit_file`, `run` y el resto de `gh` (`pr create`, `api`…).
+- Las rutas no pueden salir de la carpeta del proyecto.
+
+| Variable | Por defecto | |
+|---|---|---|
+| `DOTS_TOOLS` | `1` | `0` desactiva el modo agente |
+| `DOTS_MAX_TOOL_STEPS` | `25` | Rondas máximas de herramientas por mensaje |
+| `DOTS_TOOL_OUTPUT_CHARS` | `12000` | Tamaño máximo de cada resultado |
+| `DOTS_TOOL_TIMEOUT_MS` | `120000` | Tiempo máximo de cada comando |

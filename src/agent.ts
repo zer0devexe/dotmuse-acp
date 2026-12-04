@@ -7,6 +7,7 @@ import { agent, ndJsonStream, PROTOCOL_VERSION, RequestError } from "@agentclien
 import { toDotText, AVAILABLE_COMMANDS } from "./prompt.js";
 import { backend, closeContext, DOTS_NAME, RESPONSE_TIMEOUT_MS } from "./browser.js";
 import { promptViaDaemon } from "./mcp/client.js";
+import { TOOLS_ENABLED, MAX_TOOL_STEPS, toolInstructions, parseToolCalls, runTool, formatResults, needsPermission, toolKind, toolTitle, type ToolCall } from "./tools.js";
 
 /** The assistants offered in the client's model picker, each driving its own web chat. */
 /**
@@ -63,7 +64,7 @@ import { DATA_DIR } from "./paths.js";
 import { StringDecoder } from "node:string_decoder";
 import { BACKEND, type Backend } from "./selectors.js";
 
-type Session = { assistant: string; abort?: AbortController; busy: Promise<unknown> };
+type Session = { assistant: string; abort?: AbortController; busy: Promise<unknown>; cwd: string; primed: Set<string>; alwaysAllow: Set<string> };
 const sessions = new Map<string, Session>();
 
 /** Logs the method (and error replies) of each incoming JSON-RPC line, to debug client handshakes. */
@@ -92,8 +93,11 @@ function tapStdin() {
 }
 
 /** Registers a session (new or reattached) and advertises slash commands to the client. */
-function openSession(client: any, sessionId: string): string {
-  if (!sessions.has(sessionId)) sessions.set(sessionId, { assistant: DEFAULT_ASSISTANT, busy: Promise.resolve() });
+function openSession(client: any, sessionId: string, cwd?: string): string {
+  const dir = typeof cwd === "string" && cwd ? cwd : process.cwd();
+  const s = sessions.get(sessionId);
+  if (!s) sessions.set(sessionId, { assistant: DEFAULT_ASSISTANT, busy: Promise.resolve(), cwd: dir, primed: new Set(), alwaysAllow: new Set() });
+  else if (cwd) s.cwd = dir;
   setTimeout(() => {
     void client?.notify?.("session/update", {
       sessionId,
@@ -109,6 +113,64 @@ async function sendTo(id: string, text: string, onChunk: (t: string) => void, si
   return b.sendAndStream(await b.openDot(), text, onChunk, signal);
 }
 
+type Turn = (text: string, onChunk: (t: string) => void) => Promise<"end_turn" | "cancelled">;
+
+/** Asks the client to approve a tool call; "allow always" is remembered per tool kind for the session. */
+async function approve(client: any, sessionId: string, s: Session, call: ToolCall, toolCallId: string): Promise<boolean> {
+  if (!needsPermission(call) || s.alwaysAllow.has(call.name)) return true;
+  try {
+    const r: any = await client.request("session/request_permission", {
+      sessionId,
+      toolCall: { toolCallId, title: toolTitle(call), kind: toolKind(call), status: "pending", rawInput: call },
+      options: [
+        { optionId: "allow", name: "Permitir", kind: "allow_once" },
+        { optionId: "always", name: `Permitir siempre ${call.name} en este chat`, kind: "allow_always" },
+        { optionId: "reject", name: "Rechazar", kind: "reject_once" },
+      ],
+    });
+    const id = r?.outcome?.outcome === "selected" ? r.outcome.optionId : "reject";
+    if (id === "always") s.alwaysAllow.add(call.name);
+    return id === "allow" || id === "always";
+  } catch (e: any) {
+    log("permiso falló:", e?.message ?? e);
+    return false;
+  }
+}
+
+/** Sends the prompt, runs any ```tool``` blocks in the reply and feeds results back until the assistant stops. */
+async function agentLoop(client: any, sessionId: string, s: Session, text: string, turn: Turn, onChunk: (t: string) => void, signal: AbortSignal) {
+  const update = (u: any) => void client.notify("session/update", { sessionId, update: u });
+  let msg = text;
+  if (!s.primed.has(s.assistant)) { msg = `${toolInstructions(s.cwd)}\n\n---\n\n${text}`; s.primed.add(s.assistant); }
+  for (let step = 0; ; step++) {
+    let reply = "";
+    const reason = await turn(msg, (c) => { reply += c; onChunk(c); });
+    if (reason === "cancelled" || signal.aborted) return "cancelled";
+    const { calls, errors } = parseToolCalls(reply);
+    if (!calls.length && !errors.length) return reason;
+    if (step >= MAX_TOOL_STEPS) { onChunk(`\n\n[dots-acp] Límite de ${MAX_TOOL_STEPS} pasos con herramientas alcanzado.`); return "end_turn"; }
+    const results: { call: ToolCall; output: string }[] = [];
+    for (const call of calls) {
+      if (signal.aborted) return "cancelled";
+      const toolCallId = randomUUID();
+      update({ sessionUpdate: "tool_call", toolCallId, title: toolTitle(call), kind: toolKind(call), status: "pending", rawInput: call });
+      if (!(await approve(client, sessionId, s, call, toolCallId))) {
+        update({ sessionUpdate: "tool_call_update", toolCallId, status: "failed" });
+        results.push({ call, output: "rechazado por el usuario" });
+        continue;
+      }
+      update({ sessionUpdate: "tool_call_update", toolCallId, status: "in_progress" });
+      const output = await runTool(call, s.cwd, signal);
+      log(`herramienta ${call.name}: ${output.length} caracteres`);
+      update({ sessionUpdate: "tool_call_update", toolCallId, status: output.startsWith("error:") ? "failed" : "completed",
+        content: [{ type: "content", content: { type: "text", text: output.slice(0, 4000) } }] });
+      results.push({ call, output });
+    }
+    onChunk("\n\n");
+    msg = formatResults(results, errors);
+  }
+}
+
 export async function runAgent() {
   const app = agent({ name: "dots-acp" })
     .onRequest("initialize", () => {
@@ -122,10 +184,10 @@ export async function runAgent() {
       };
     })
     .onRequest("authenticate", () => ({}))
-    .onRequest("session/new", async ({ client }: any) => ({ sessionId: openSession(client, randomUUID()), configOptions: modelConfig(DEFAULT_ASSISTANT), models: modelState(DEFAULT_ASSISTANT) }))
+    .onRequest("session/new", async ({ params, client }: any) => ({ sessionId: openSession(client, randomUUID(), params?.cwd), configOptions: modelConfig(DEFAULT_ASSISTANT), models: modelState(DEFAULT_ASSISTANT) }))
     // The Dot keeps its own history in the browser, so loading/resuming a session just reattaches to it.
-    .onRequest("session/load", async ({ params, client }: any) => { openSession(client, params.sessionId); const cur = sessions.get(params.sessionId)!.assistant; return { configOptions: modelConfig(cur), models: modelState(cur) }; })
-    .onRequest("session/resume", async ({ params, client }: any) => { openSession(client, params.sessionId); const cur = sessions.get(params.sessionId)!.assistant; return { configOptions: modelConfig(cur), models: modelState(cur) }; })
+    .onRequest("session/load", async ({ params, client }: any) => { openSession(client, params.sessionId, params.cwd); const cur = sessions.get(params.sessionId)!.assistant; return { configOptions: modelConfig(cur), models: modelState(cur) }; })
+    .onRequest("session/resume", async ({ params, client }: any) => { openSession(client, params.sessionId, params.cwd); const cur = sessions.get(params.sessionId)!.assistant; return { configOptions: modelConfig(cur), models: modelState(cur) }; })
     .onRequest("session/prompt", async ({ params, client }) => {
       const s = sessions.get(params.sessionId);
       if (!s) throw RequestError.invalidParams?.(undefined, "unknown session") ?? new Error("unknown session");
@@ -147,11 +209,12 @@ export async function runAgent() {
             update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: chunk } },
           });
         };
-        const reason = MCP
-          ? await mcpTurn(params.sessionId, text, onChunk, s.abort.signal)
-          : FAKE
-          ? await fakeTurn(text, onChunk, s.abort.signal)
-          : await sendTo(s.assistant, text, onChunk, s.abort.signal);
+        const signal = s.abort.signal;
+        const turn = (t: string, cb: (c: string) => void) => MCP ? mcpTurn(params.sessionId, t, cb, signal)
+          : FAKE ? fakeTurn(t, cb, signal) : sendTo(s.assistant, t, cb, signal);
+        const reason = TOOLS_ENABLED && !MCP && !FAKE
+          ? await agentLoop(client, params.sessionId, s, text, turn, onChunk, signal)
+          : await turn(text, onChunk);
         s.abort = undefined;
         return { stopReason: reason };
       } catch (e: any) { log("turno falló:", e?.message ?? e); throw e; }
