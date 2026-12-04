@@ -98,3 +98,12 @@ test("delegate asks permission (kind other); delegate_status does not; instructi
 test("the tail of a mangled write_file counts as a broken call", () => {
   assert.equal(parseToolCalls('\\n"}').errors.length, 1);
 });
+
+test("toolInstructions documents chunked writes and JSON escaping for long or Markdown files", async () => {
+  const { toolInstructions } = await import("../tools.js");
+  const prompt = toolInstructions("/p");
+  assert.match(prompt, /40 líneas/);
+  assert.match(prompt, /write_file.*edit_file/);
+  assert.match(prompt, /JSON-escapado/);
+  assert.match(prompt, /```tool/);
+});

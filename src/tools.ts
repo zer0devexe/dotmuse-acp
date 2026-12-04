@@ -61,6 +61,7 @@ ${delegateGuide(team)}
 Estás haciendo un encargo de otro asistente: no puedes usar delegate. Termina con un resumen breve de lo que hiciste y lo que queda pendiente.
 ` : ""}
 Importante: estas herramientas NO pasan por tus conectores, apps ni navegador de ChatGPT/Meta, así que mi ordenador nunca aparecerá como "conectado" ahí y no tienes que comprobarlo. La única forma de usarlas es escribir el bloque tool en tu respuesta. Si dudas de que funcione, prueba con un list_dir: el resultado que te devuelva es la verificación.
+Archivos largos o con Markdown: si un archivo tiene más de ~40 líneas o contiene tablas, imágenes o bloques de código (\`\`\`), escríbelo en partes (write_file para la primera y edit_file para añadir el resto). Todo el contenido debe ir JSON-escapado (p. ej. \\n para saltos de línea y \\" para comillas) dentro de un bloque \`\`\`tool.
 Yo ejecuto los bloques y te respondo con los resultados. Las acciones que cambian cosas me piden permiso antes.
 Cuando termines, responde sin ningún bloque tool. No inventes resultados: espera siempre a que te los mande.
 
