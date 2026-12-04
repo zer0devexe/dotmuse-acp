@@ -41,11 +41,14 @@ export const PROJECT_TOOLS = [
  */
 export const DELEGATE_TOOLS = [
   tool("delegate",
-    "Hand a subtask to another assistant (\"friday\" = ChatGPT, \"jarvis\" = Meta), or to yourself in a new conversation. " +
+    "Hand a subtask to the other assistant (\"friday\" = ChatGPT, \"jarvis\" = Meta). " +
     "It works in this same project folder with the same tools, and its actions and permission prompts show up in the user's T3 Code chat. " +
-    "Use it to split work in parallel (e.g. jarvis writes the API while you write the models) or to ask your teammate for a review. " +
+    "Use it to split work with your teammate while you do your part (e.g. jarvis writes the API while you write the models) or to ask it for a review. " +
+    "Do not delegate to yourself when your web conversation is shared (ChatGPT Dot always is): it is refused, do that part yourself. " +
     "Write a self-contained task: the assistant does not see this conversation. With wait=true (default) you get its final answer; " +
-    "for long tasks prefer wait=false, keep working and collect the result with delegate_status. Only a couple of tasks may run at once (2 by default); a delegated assistant cannot delegate.",
+    "with wait=false keep working and collect the result with delegate_status wait=true before your final answer. " +
+    "Never end your turn saying tasks are queued: the turn does not close while tasks run, dots-acp waits for them and sends you their results to integrate, test and finish. " +
+    "Only a couple of tasks may run at once (2 by default); a delegated assistant cannot delegate.",
     {
       assistant: { type: "string", description: "\"friday\" or \"jarvis\"" },
       task: { type: "string", description: "Self-contained instructions: what to do, which files, how to check it." },
@@ -53,7 +56,7 @@ export const DELEGATE_TOOLS = [
     },
     ["assistant", "task"]),
   tool("delegate_status",
-    "Status or result of a task started with delegate wait=false. Without id, lists this chat's tasks. wait=true blocks until it finishes.",
+    "Status or result of a task started with delegate wait=false. Without id, lists this chat's tasks. wait=true blocks until it finishes; collect every result this way before your final answer.",
     { id: string, wait: { type: "boolean" } }),
 ];
 

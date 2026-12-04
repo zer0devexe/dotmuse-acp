@@ -31,6 +31,8 @@ export type Delegation = {
   /** The assistant's web conversation was shared, so this task waited for its turn instead of running in parallel. */
   shared: boolean;
   error?: string;
+  /** The delegating assistant already received this task's final result. */
+  collected?: boolean;
   abort: AbortController;
   done: Promise<void>;
 };
@@ -53,7 +55,10 @@ export type DelegateDeps = {
   resolve: (assistant: unknown) => DelegateTarget | undefined;
   /** Valid values for "assistant", for error messages. */
   choices: string[];
-  /** Why waiting here for a task of `target` would block on this very turn (it holds the conversation the task needs). */
+  /**
+   * Why a task for `target` cannot run alongside this turn: the target is this same assistant and its
+   * one web conversation is shared, so the task would only start once this turn is over.
+   */
   blocksInline: (targetId: string) => string | undefined;
   run: DelegateRunner;
   timeoutMs?: number;
@@ -94,6 +99,44 @@ export function describe(d: Delegation, timeoutMs = DELEGATE_TIMEOUT_MS): string
   if (!isActive(d)) parts.push(d.output.trim() ? cap(d.output.trim()) : "(sin respuesta)");
   if (d.shared && d.state !== "queued") parts.push(sharedNote(d));
   return parts.join("\n\n");
+}
+
+/** describe(), noting that the assistant got the final result (so the end of the turn does not resend it). */
+function report(d: Delegation, timeoutMs?: number): string {
+  if (!isActive(d)) d.collected = true;
+  return describe(d, timeoutMs);
+}
+
+/**
+ * Tasks the delegating assistant still has to hear about: queued or running, or finished since `since`
+ * (the start of the client's turn) without their result reaching it.
+ */
+export function unsettledDelegations(host: DelegationHost, since: number): Delegation[] {
+  return [...host.delegations.values()].filter((d) => !d.collected && (isActive(d) || (d.endedAt ?? 0) >= since));
+}
+
+/** One line per task with its state, for progress shown to the user. */
+export function progressLines(ds: Delegation[], timeoutMs = DELEGATE_TIMEOUT_MS): string {
+  return ds.map((d) => `- ${d.id} → ${d.name}: ${stateLabel(d, timeoutMs)} — ${d.task.replace(/\s+/g, " ").slice(0, 80)}`).join("\n");
+}
+
+/**
+ * Waits until every task in `ds` ended or `signal` aborts, calling `onProgress` when one ends and
+ * every `tickMs` meanwhile.
+ */
+export async function waitDelegations(ds: Delegation[], signal: AbortSignal, onProgress: () => void, tickMs = 15_000): Promise<void> {
+  const tick = setInterval(onProgress, tickMs);
+  try {
+    await Promise.all(ds.map((d) => waitFor(d, signal).then(() => { if (!signal.aborted) onProgress(); })));
+  } finally {
+    clearInterval(tick);
+  }
+}
+
+/** The message that hands the results of `ds` (all finished) back to the delegating assistant. */
+export function finishedMessage(ds: Delegation[], timeoutMs?: number): string {
+  const results = ds.map((d) => report(d, timeoutMs)).join("\n\n---\n\n");
+  return `[dots-acp] Encargos terminados:\n\n${results}\n\nIntegra, verifica (ejecuta tests) y termina el trabajo.`;
 }
 
 /** Cancels every queued or running task of this session (the client cancelled it, or the agent is closing). */
@@ -160,20 +203,20 @@ async function delegate(host: DelegationHost, call: ToolCall, signal: AbortSigna
   if (active.length >= max) {
     return `error: ya hay ${active.length} encargos en marcha (${active.map((d) => `${d.id} → ${d.name}`).join(", ")}); el máximo es ${max}. Espera a que acabe uno con delegate_status {"id", "wait": true}.`;
   }
-  if (wait) {
-    const blocked = deps.blocksInline(target.id);
-    if (blocked) return `error: ${blocked}`;
-  }
+  // Refused with or without wait: waiting would deadlock, and not waiting would leave a task that only
+  // starts after this turn, when nobody is there to collect it or answer its permission prompts.
+  const blocked = deps.blocksInline(target.id);
+  if (blocked) return `error: ${blocked}`;
   const d = start(host, target, task, deps);
   if (!wait) {
-    return `Encargo ${d.id} enviado a ${d.name}. Sigue con lo tuyo y recoge el resultado con delegate_status {"id": "${d.id}"} (añade "wait": true para esperar a que termine).`;
+    return `Encargo ${d.id} enviado a ${d.name}. Sigue con lo tuyo y recoge el resultado con delegate_status {"id": "${d.id}", "wait": true} antes de dar tu respuesta final. Si terminas antes, dots-acp esperará a que acabe y te enviará el resultado para que lo integres y lo verifiques.`;
   }
   await waitFor(d, signal);
   // Cancelled along with this turn: let it settle so the answer says so.
   if (isActive(d) && d.abort.signal.aborted) await Promise.race([d.done, new Promise((r) => setTimeout(r, 2000).unref())]);
   return isActive(d)
     ? `error: dejaste de esperar al encargo ${d.id}, pero ${d.name} sigue trabajando. Recógelo con delegate_status {"id": "${d.id}", "wait": true}.`
-    : describe(d, deps.timeoutMs);
+    : report(d, deps.timeoutMs);
 }
 
 async function status(host: DelegationHost, call: ToolCall, signal: AbortSignal, deps: DelegateDeps): Promise<string> {
@@ -188,7 +231,7 @@ async function status(host: DelegationHost, call: ToolCall, signal: AbortSignal,
     // A queued task waiting for the conversation this very turn holds would never start: answer now.
     if (!(d.state === "queued" && deps.blocksInline(d.assistant))) await waitFor(d, signal);
   }
-  return describe(d, deps.timeoutMs);
+  return report(d, deps.timeoutMs);
 }
 
 /** Runs a delegate or delegate_status call for `host` and returns the text for the assistant. */

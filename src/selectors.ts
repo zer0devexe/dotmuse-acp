@@ -37,6 +37,8 @@ const chatgptSelectors = {
    * Empty for ChatGPT Dots: each Dot has a single continuous conversation (chatgpt.com/dots/home).
    */
   newChatButton: "",
+  /** Optional menu entry to pick when `newChatButton` opens a "create" menu instead of a chat. */
+  newChatMenuItem: "",
   /** Optional button to reveal the sidebar/menu if `newChatButton` lives inside it. */
   sidebarToggle: 'button[aria-label*="Open sidebar" i]:visible, button[aria-label*="Toggle sidebar" i]:visible',
   /** Sidebar entry for the Dot, found by visible name. */
@@ -46,7 +48,7 @@ const chatgptSelectors = {
   },
 };
 
-/** muse.ai (Meta). Core selectors checked against the live page on 2026-12-04; new-chat selectors proposed. */
+/** muse.ai (Meta). Core selectors checked against the live page on 2026-12-04; new-chat selectors proposed (see newChatButton). */
 const metaSelectors: typeof chatgptSelectors = {
   composer: 'textarea[aria-label="Message"]:visible, [contenteditable="true"][aria-label="Message"]:visible',
   sendButton: 'button[aria-label="Send" i], button[aria-label*="Send message" i]',
@@ -59,19 +61,37 @@ const metaSelectors: typeof chatgptSelectors = {
   assistantMarkdown: '[data-message-accessibility-surrogate="true"]',
   assistantSurrogate: '[data-message-accessibility-surrogate="true"]',
   loginButton: 'a[href*="login" i]:visible, button:has-text("Log in"):visible',
-  // Proposed selectors for Muse's side chats / new chat control (falls back to shared chat if absent).
+  // New chat. Not verified against the live page (the browser was busy): candidates for the "+" in a
+  // square in the left icon rail (under chats / search / notes / ideas / tasks / apps), most specific
+  // first. Playwright picks the first visible match in page order. If none matches, openSessionConversation
+  // logs "no_button" and falls back to the shared conversation (turns run one at a time). See notes/selectors.md.
   newChatButton: [
-    'button[aria-label*="New side chat" i]:visible',
-    'button[aria-label*="New chat" i]:visible',
-    'button[aria-label*="Side chat" i]:visible',
-    'button[aria-label*="New conversation" i]:visible',
-    'button[aria-label*="New thread" i]:visible',
-    'a[aria-label*="New side chat" i]:visible',
-    'a[aria-label*="New chat" i]:visible',
+    // Accessible name of the "+" (English / Spanish UI).
+    ...["New chat", "New side chat", "New conversation", "Start a new chat", "Start new chat", "Nuevo chat", "Nueva conversación", "Nuevo chat lateral"]
+      .flatMap((n) => [`button[aria-label*="${n}" i]:visible`, `a[aria-label*="${n}" i]:visible`, `[role="button"][aria-label*="${n}" i]:visible`, `[title*="${n}" i]:visible`]),
+    // Bare "New" / "Create" only inside the side navigation, where they can only mean a new item.
+    ...["New", "Create", "Nuevo", "Nueva", "Crear"]
+      .map((n) => `:is(nav, aside, [role="navigation"]) :is(button, a, [role="button"])[aria-label="${n}" i]:visible`),
+    // Test ids and links commonly used for the same control.
+    '[data-testid*="new-chat" i]:visible', '[data-testid*="new_chat" i]:visible', '[data-testid*="newchat" i]:visible',
+    'a[href="/new"]:visible', 'a[href*="/chat/new"]:visible', 'a[href*="/chats/new"]:visible',
+    // Icon-only "+" button in the side navigation.
+    ':is(nav, aside, [role="navigation"]) :is(button, a, [role="button"]):has(svg[aria-label*="plus" i], svg[data-icon*="plus" i], [data-icon-name*="plus" i], svg[class*="plus" i], svg[class*="add" i]):visible',
+    // Visible text.
     'button:has-text("New side chat"):visible',
     'button:has-text("New chat"):visible',
+    'button:has-text("Nuevo chat"):visible',
     'a:has-text("New side chat"):visible',
     'a:has-text("New chat"):visible',
+    'a:has-text("Nuevo chat"):visible',
+  ].join(", "),
+  // If the "+" opens a create menu (chat / note / idea / task...), the chat entry.
+  newChatMenuItem: [
+    ...["New chat", "Nuevo chat", "Chat"].flatMap((n) => [
+      `[role="menu"] [role="menuitem"]:has-text("${n}"):visible`,
+      `[role="menu"] :is(button, a):has-text("${n}"):visible`,
+      `[role="dialog"] :is(button, a, [role="menuitem"]):has-text("${n}"):visible`,
+    ]),
   ].join(", "),
   sidebarToggle: [
     'button[aria-label*="Menu" i]:visible',
@@ -79,6 +99,8 @@ const metaSelectors: typeof chatgptSelectors = {
     'button[aria-label*="Toggle sidebar" i]:visible',
     'button[aria-label*="Sidebar" i]:visible',
     'button[aria-label*="Chats" i]:visible',
+    // The "Chats" button at the top of the sidebar opens the chat list, which may hold "New chat".
+    'button:has-text("Chats"):visible',
   ].join(", "),
   sidebarEntry: chatgptSelectors.sidebarEntry,
 };

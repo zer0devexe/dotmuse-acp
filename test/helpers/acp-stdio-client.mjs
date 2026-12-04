@@ -328,6 +328,10 @@ export function spawnAcpAgent(options = {}) {
     writeJsonRpc({ jsonrpc: "2.0", id, result });
   }
 
+  function respondError(id, error) {
+    writeJsonRpc({ jsonrpc: "2.0", id, error });
+  }
+
   function assertStdoutPure() {
     assert.deepEqual(
       stdoutViolations,
@@ -378,6 +382,7 @@ export function spawnAcpAgent(options = {}) {
     call,
     notify,
     respond,
+    respondError,
     waitForNotification,
     waitForRequest,
     assertStdoutPure,

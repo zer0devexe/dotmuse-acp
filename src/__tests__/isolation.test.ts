@@ -18,6 +18,8 @@ type FakePageOpts = {
   initialMessages?: number;
   onNewChat?: (page: FakePageState) => void;
   invalidSavedUrls?: Set<string>;
+  /** The new-chat button opens a create menu; the chat starts from its menu entry. */
+  newChatMenu?: boolean;
 };
 
 type FakePageState = {
@@ -27,6 +29,7 @@ type FakePageState = {
   messages: number;
   sidebarOpen: boolean;
   newChatClicks: number;
+  menuOpen: boolean;
   gotoHistory: string[];
   closeListeners: (() => void)[];
   page: Page;
@@ -45,6 +48,7 @@ function createFakeBrowser(opts: FakePageOpts) {
       messages: opts.initialMessages ?? 0,
       sidebarOpen: !opts.newChatInSidebar,
       newChatClicks: 0,
+      menuOpen: false,
       gotoHistory: [],
       closeListeners: [],
       page: null as unknown as Page,
@@ -94,6 +98,7 @@ function createFakeBrowser(opts: FakePageOpts) {
             if (selector === sel.sidebarToggle && sel.sidebarToggle) {
               return Boolean(opts.newChatInSidebar && !state.sidebarOpen);
             }
+            if (selector === sel.newChatMenuItem && sel.newChatMenuItem) return state.menuOpen;
             return false;
           },
           waitFor: async () => {
@@ -106,6 +111,11 @@ function createFakeBrowser(opts: FakePageOpts) {
             }
             if (selector === sel.newChatButton && sel.newChatButton) {
               state.newChatClicks++;
+              if (opts.newChatMenu) state.menuOpen = true;
+              else opts.onNewChat?.(state);
+            }
+            if (selector === sel.newChatMenuItem && state.menuOpen) {
+              state.menuOpen = false;
               opts.onNewChat?.(state);
             }
           },
@@ -625,4 +635,59 @@ test("agentLoop does not present a stale, unexecuted tool call as the final answ
   assert.equal(reason, "end_turn");
   assert.equal(sends, 2, "the repeated tool call must not be executed again");
   assert.match(out, /\[dots-acp\] Error: el asistente no respondió a los resultados de las herramientas/);
+});
+
+test("Muse new-chat selectors cover the sidebar \"+\" (English and Spanish labels) and its create menu", () => {
+  const sel = selectorsFor("meta");
+  for (const label of ["New chat", "Nuevo chat", "New conversation"]) assert.ok(sel.newChatButton.includes(`[aria-label*="${label}" i]`), label);
+  assert.match(sel.newChatButton, /:is\(nav, aside, \[role="navigation"\]\) :is\(button, a, \[role="button"\]\)\[aria-label="Create" i\]:visible/);
+  assert.match(sel.newChatButton, /svg\[aria-label\*="plus" i\]/);
+  assert.match(sel.newChatMenuItem, /\[role="menu"\] \[role="menuitem"\]:has-text\("New chat"\):visible/);
+  assert.match(sel.sidebarToggle, /button:has-text\("Chats"\):visible/);
+  // Every alternative is filtered to visible elements, so a hidden match never wins.
+  for (const part of sel.newChatButton.split(/, (?![^(]*\))/)) assert.match(part, /:visible$/, part);
+  assert.equal(selectorsFor("chatgpt").newChatButton, "", "the Dot has a single conversation");
+});
+
+test("Muse picks the chat entry when the new-chat button opens a create menu", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-menu-muse-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const browser = createFakeBrowser({
+    backend: "meta", hasNewChatButton: true, newChatMenu: true, initialMessages: 2,
+    onNewChat: (state) => { state.messages = 0; state.url = "https://muse.ai/c/from-menu"; },
+  });
+  const muse = createBackend("meta", {
+    dataDir: root, profileDir: path.join(root, "meta-profile"), newChatSettleMs: 30, lockPollMs: 5,
+    getContext: async () => browser.ctx,
+    sendRaw: async (_page, _text, onDelta) => { onDelta("ok"); return "end_turn"; },
+  });
+  let url = "";
+  await muse.runTurn("sess-menu", new AbortController().signal, async (conv) => {
+    assert.equal(conv.isolated, true);
+    url = conv.url;
+    return "end_turn";
+  });
+  assert.equal(url, "https://muse.ai/c/from-menu");
+});
+
+test("Muse can open a new chat by URL (opt-in) and refuses one that shows old messages", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-url-muse-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const run = async (initialMessages: number, sessionId: string) => {
+    const browser = createFakeBrowser({ backend: "meta", hasNewChatButton: false, initialMessages });
+    const muse = createBackend("meta", {
+      dataDir: root, profileDir: path.join(root, `meta-profile-${sessionId}`), newChatSettleMs: 30, lockPollMs: 5,
+      newChatUrl: "https://muse.ai/new",
+      getContext: async () => browser.ctx,
+      sendRaw: async (_page, _text, onDelta) => { onDelta("ok"); return "end_turn"; },
+    });
+    let isolated: boolean | undefined;
+    await muse.runTurn(sessionId, new AbortController().signal, async (conv) => { isolated = conv.isolated; return "end_turn"; });
+    return { isolated, gotos: browser.states.flatMap((st) => st.gotoHistory) };
+  };
+  const empty = await run(0, "sess-empty");
+  assert.equal(empty.isolated, true);
+  assert.ok(empty.gotos.includes("https://muse.ai/new"));
+  const shared = await run(4, "sess-shared");
+  assert.equal(shared.isolated, false, "a page with old messages is the shared conversation");
 });

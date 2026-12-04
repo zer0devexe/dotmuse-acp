@@ -23,16 +23,27 @@ export type ToolCall = { name: string; [k: string]: unknown };
 export type ToolKind = "read" | "edit" | "execute" | "search" | "fetch" | "other";
 
 /** Who this session can hand work to; omitted for delegated sessions, which cannot delegate. */
-export type TeamInfo = { self: string; members: { id: string; name: string; site: string }[]; maxActive: number };
+export type TeamInfo = {
+  self: string;
+  members: { id: string; name: string; site: string }[];
+  maxActive: number;
+  /** This assistant has one web conversation for every chat (the Dot): it cannot delegate to itself. */
+  selfShared?: boolean;
+};
 export const DELEGATE_TOOL_NAMES = ["delegate", "delegate_status"];
 export const isDelegateTool = (c: ToolCall) => DELEGATE_TOOL_NAMES.includes(c.name);
 
 /** How and when to use delegate/delegate_status; shared by the text tool prompt and the MCP notice. */
 export function delegateGuide(team: TeamInfo): string {
-  const who = team.members.map((m) => `"${m.id}" (${m.name}, ${m.site}${m.name === team.self ? ", tú en otra conversación" : ""})`).join(" o ");
+  const members = team.members.filter((m) => !(team.selfShared && m.name === team.self));
+  const who = members.map((m) => `"${m.id}" (${m.name}, ${m.site}${m.name === team.self ? ", tú en otra conversación" : ""})`).join(" o ");
+  const self = team.selfShared
+    ? `No te delegues a ti mismo: tienes una sola conversación web, así que el encargo no empezaría hasta que acabe tu turno. Lo que te tocaría a ti, hazlo tú.`
+    : `Delegarte a ti mismo solo funciona si tu web abre un chat nuevo; si no, se rechaza y lo haces tú.`;
   return `Trabajo en equipo: puedes encargar una subtarea a ${who} con delegate {"assistant", "task", "wait"?}. El encargado trabaja en esta misma carpeta, en una conversación nueva y con las mismas herramientas; sus acciones y permisos le aparecen al usuario en este chat. Escribe "task" autocontenida (qué hacer, qué archivos, cómo comprobarlo), porque el encargado no ve esta conversación.
-- Úsalo para repartir trabajo en paralelo (p. ej. "jarvis: escribe la API en src/api mientras yo hago los modelos") o para pedir una revisión al compañero ("friday: revisa mi cambio en src/db.ts y busca errores"). No lo uses para cosas que puedes hacer tú en uno o dos pasos.
-- Con "wait": true (por defecto) esperas y recibes su respuesta final. Con "wait": false recibes un id y sigues trabajando; luego delegate_status {"id", "wait"?} da el estado o recoge el resultado ("wait": true espera a que acabe). Repartid archivos distintos para no pisaros.
+- Úsalo para repartir trabajo con el otro asistente mientras tú haces tu parte (p. ej. "jarvis: escribe la API en src/api mientras yo hago los modelos") o para pedirle una revisión ("friday: revisa mi cambio en src/db.ts y busca errores"). No lo uses para cosas que puedes hacer tú en uno o dos pasos. ${self}
+- Con "wait": true (por defecto) esperas y recibes su respuesta final. Con "wait": false recibes un id y sigues con tu parte; antes de tu respuesta final recoge el resultado con delegate_status {"id", "wait": true}. Repartid archivos distintos para no pisaros.
+- No termines el turno con encargos "en cola" ni sin haber comprobado su trabajo: tu turno no se cierra mientras haya encargos en marcha; dots-acp esperará y te mandará sus resultados para que los integres, ejecutes los tests y termines el trabajo.
 - Máximo ${team.maxActive} encargos a la vez; un encargado no puede delegar a su vez.`;
 }
 

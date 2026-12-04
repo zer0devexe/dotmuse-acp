@@ -92,6 +92,14 @@ test("delegate asks permission (kind other); delegate_status does not; instructi
   assert.match(lead, /"friday" \(F\.R\.I\.D\.A\.Y, ChatGPT, tú en otra conversación\)/);
   assert.match(lead, /Máximo 2 encargos a la vez/);
   assert.match(toolInstructions("/p", "delegated"), /no puedes usar delegate/);
+  // Spread work with the teammate and never end the turn with tasks left queued.
+  assert.match(lead, /No termines el turno con encargos "en cola"/);
+  assert.match(lead, /recoge el resultado con delegate_status \{"id", "wait": true\}/);
+  // The Dot has one conversation: it is not offered as a target for itself.
+  const dot = toolInstructions("/p", { ...team, selfShared: true });
+  assert.ok(!dot.includes('"friday" (F.R.I.D.A.Y'));
+  assert.match(dot, /puedes encargar una subtarea a "jarvis" \(J\.A\.R\.V\.I\.S, Meta\)/);
+  assert.match(dot, /No te delegues a ti mismo: tienes una sola conversación web/);
   assert.equal(parseToolCalls('```tool\n{"name":"delegate","assistant":"jarvis","task":"revisa"}\n```').calls[0].assistant, "jarvis");
 });
 

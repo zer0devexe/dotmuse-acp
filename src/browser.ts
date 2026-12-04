@@ -516,6 +516,11 @@ export type BackendOptions = {
   getContext?: () => Promise<BrowserContext>;
   sendRaw?: (page: Page, text: string, onDelta: (chunk: string) => void, signal: AbortSignal, opts?: SendOptions) => Promise<"end_turn" | "cancelled">;
   newChatSettleMs?: number;
+  /**
+   * Opt-in: a URL that opens a blank new chat, tried when no new-chat button is found
+   * (DOTS_MUSE_NEW_CHAT_URL for Muse, e.g. "https://muse.ai/" if its home page is always a fresh chat).
+   */
+  newChatUrl?: string;
   lockPollMs?: number;
   responseTimeoutMs?: number;
   quietMs?: number;
@@ -566,6 +571,7 @@ const PINNED_URL = opts?.pinnedUrl !== undefined
 const TURN_LOCK_FILE = path.join(PROFILE_DIR, TURN_LOCK_FILE_NAME);
 const supportsNewChat = Boolean(selectors.newChatButton) && !PINNED_URL;
 const newChatSettleMs = opts?.newChatSettleMs ?? 4_000;
+const newChatUrl = opts?.newChatUrl !== undefined ? opts.newChatUrl : (IS_META ? process.env.DOTS_MUSE_NEW_CHAT_URL?.trim() || "" : "");
 
 const CDP_PORT = (kind === BACKEND && Number(process.env.DOTS_CDP_PORT)) || (IS_META ? 9334 : 9333);
 const WINDOW_CLASS = IS_META ? "muse-acp" : "dots-acp";
@@ -645,13 +651,13 @@ async function countConversationMessages(page: Page): Promise<number> {
 
 /** Tries to start a brand-new isolated chat in `page` (e.g. Muse side chat). */
 async function tryStartNewChat(page: Page): Promise<{ ok: boolean; reason?: string }> {
-  if (!selectors.newChatButton) return { ok: false, reason: "unsupported" };
+  if (!selectors.newChatButton && !newChatUrl) return { ok: false, reason: "unsupported" };
   const beforeUrl = page.url();
   const beforeMsgs = await countConversationMessages(page);
 
-  const newChatBtn = page.locator(selectors.newChatButton).first();
-  let visible = await newChatBtn.isVisible().catch(() => false);
-  if (!visible && selectors.sidebarToggle) {
+  const newChatBtn = page.locator(selectors.newChatButton || "dots-acp-no-new-chat-button").first();
+  let visible = Boolean(selectors.newChatButton) && await newChatBtn.isVisible().catch(() => false);
+  if (!visible && selectors.newChatButton && selectors.sidebarToggle) {
     const toggle = page.locator(selectors.sidebarToggle).first();
     if (await toggle.isVisible().catch(() => false)) {
       await toggle.click({ timeout: 2_000 }).catch(() => {});
@@ -659,12 +665,19 @@ async function tryStartNewChat(page: Page): Promise<{ ok: boolean; reason?: stri
       visible = await newChatBtn.isVisible().catch(() => false);
     }
   }
-  if (!visible) return { ok: false, reason: "no_button" };
+  if (!visible) return newChatUrl ? openNewChatUrl(page) : { ok: false, reason: "no_button" };
 
   try {
     await newChatBtn.click({ timeout: 5_000 });
   } catch {
     return { ok: false, reason: "click_failed" };
+  }
+  // Some "+" buttons open a create menu (chat, note, task...) first.
+  if (selectors.newChatMenuItem) {
+    const item = page.locator(selectors.newChatMenuItem).first();
+    if (await item.waitFor({ state: "visible", timeout: 1_500 }).then(() => true, () => false)) {
+      await item.click({ timeout: 3_000 }).catch(() => {});
+    }
   }
 
   const deadline = Date.now() + newChatSettleMs;
@@ -680,6 +693,25 @@ async function tryStartNewChat(page: Page): Promise<{ ok: boolean; reason?: stri
   if (afterUrl !== beforeUrl && isConversationUrl(afterUrl, CHATGPT_URL)) return { ok: true };
   if (afterMsgs === 0) return { ok: true };
   return { ok: false, reason: "unchanged" };
+}
+
+/**
+ * Opt-in fallback: navigate to `newChatUrl` and accept it as a new chat only if it shows the composer
+ * and no message for the whole settle time (messages that load late mean it is the shared conversation).
+ */
+async function openNewChatUrl(page: Page): Promise<{ ok: boolean; reason?: string }> {
+  try {
+    await page.goto(newChatUrl, { waitUntil: "domcontentloaded" });
+  } catch {
+    return { ok: false, reason: "new_chat_url_failed" };
+  }
+  if ((await waitComposerOrLogin(page)) !== "composer") return { ok: false, reason: "new_chat_url_no_composer" };
+  const deadline = Date.now() + newChatSettleMs;
+  do {
+    if ((await countConversationMessages(page)) > 0) return { ok: false, reason: "new_chat_url_not_empty" };
+    await page.waitForTimeout(200);
+  } while (Date.now() < deadline);
+  return { ok: true };
 }
 
 async function claimBlankOrNewTab(ctx: BrowserContext): Promise<Page> {

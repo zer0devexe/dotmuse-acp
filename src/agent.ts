@@ -9,7 +9,7 @@ import { promptViaDaemon, registerToolSession, type ToolSessionClient } from "./
 import { PROJECT_TOOLS, type ToolActivity, type ToolEvent } from "./mcp/tool-sessions.js";
 import { TOOLS_ENABLED, MAX_TOOL_STEPS, toolInstructions, parseToolCalls, runTool, formatResults, needsPermission, toolKind, toolTitle, isDelegateTool, delegateGuide, type TeamInfo, type ToolCall } from "./tools.js";
 import { KeyedLock } from "./sessions.js";
-import { cancelDelegations, runDelegateTool, MAX_ACTIVE_DELEGATIONS, MAX_DELEGATE_DEPTH, type Delegation, type DelegateRunHooks, type DelegationHost } from "./delegate.js";
+import { cancelDelegations, runDelegateTool, unsettledDelegations, waitDelegations, finishedMessage, progressLines, MAX_ACTIVE_DELEGATIONS, MAX_DELEGATE_DEPTH, type Delegation, type DelegateRunHooks, type DelegationHost } from "./delegate.js";
 
 /** The assistants offered in the client's model picker, each driving its own web chat. */
 /**
@@ -191,6 +191,8 @@ export type AgentLoopOptions = {
   /** Delegate tools for this session: who it can delegate to ("delegated" when it is itself a delegated task) and the runner. */
   team?: TeamInfo | "delegated";
   delegate?: (call: ToolCall, signal: AbortSignal) => Promise<string>;
+  /** Why a delegate call would be refused anyway (checked before asking the user). */
+  delegateRefusal?: (call: ToolCall) => string | undefined;
   /** Called before each message sent to the assistant (each tool round). */
   onStep?: () => void;
 };
@@ -200,8 +202,12 @@ export function sessionSwitchNotice(sessionId: string, cwd: string): string {
   return `[dots-acp] Cambio de sesión (${sessionId.slice(0, 8)}): ahora trabajas en el proyecto ${cwd}. Ignora los mensajes y resultados de herramientas de otras sesiones anteriores.`;
 }
 
-/** Ask the client to approve a tool call, honoring approvals already granted in this session. */
-async function approve(client: any, sessionId: string, s: Session, call: ToolCall, toolCallId: string, signal: AbortSignal): Promise<"allow" | "always" | "reject"> {
+/**
+ * Ask the client to approve a tool call, honoring approvals already granted in this session.
+ * "failed": the client did not take the request (e.g. T3 Code refuses permission requests outside a turn);
+ * the user did not reject anything.
+ */
+async function approve(client: any, sessionId: string, s: Session, call: ToolCall, toolCallId: string, signal: AbortSignal): Promise<"allow" | "always" | "reject" | "failed"> {
   if (signal.aborted) return "reject";
   if (!needsPermission(call) || s.alwaysAllow.has(call.name)) return "allow";
   let onAbort: (() => void) | undefined;
@@ -226,8 +232,9 @@ async function approve(client: any, sessionId: string, s: Session, call: ToolCal
     const id = r?.outcome?.outcome === "selected" ? r.outcome.optionId : "reject";
     return id === "allow" || id === "always" ? id : "reject";
   } catch (e: any) {
-    if (!signal.aborted) log("permiso falló:", e?.message ?? e);
-    return "reject";
+    if (signal.aborted) return "reject";
+    log("permiso falló:", e?.message ?? e);
+    return "failed";
   } finally {
     if (onAbort) signal.removeEventListener("abort", onAbort);
   }
@@ -252,7 +259,7 @@ function startToolBridge(client: AgentContext, sessionId: string, s: Session, ip
     try {
       const decision = await approve(client, sessionId, s, call, toolCallId, permissionSignal);
       if (permissionSignal.aborted) return;
-      const accepted = await ipc.decide(toolCallId, decision !== "reject", stop.signal);
+      const accepted = await ipc.decide(toolCallId, decision === "allow" || decision === "always", stop.signal);
       if (accepted && decision === "always") s.alwaysAllow.add(call.name);
     } catch (e: any) {
       if (!permissionSignal.aborted) log("decisión MCP falló:", e?.message ?? e);
@@ -394,12 +401,13 @@ export async function agentLoop(
       const toolCallId = randomUUID();
       update({ sessionUpdate: "tool_call", toolCallId, title: toolTitle(call), kind: toolKind(call), status: "pending", rawInput: call });
       // A delegate call this session cannot make fails right away: no point asking the user first.
-      const refused = isDelegateTool(call) && typeof opts?.team !== "object";
+      const refused = isDelegateTool(call) && (typeof opts?.team !== "object" || opts?.delegateRefusal?.(call) !== undefined);
       const decision = refused ? "allow" : await approve(client, sessionId, s, call, toolCallId, signal);
       if (signal.aborted) { update({ sessionUpdate: "tool_call_update", toolCallId, status: "failed" }); return "cancelled"; }
-      if (decision === "reject") {
+      if (decision === "reject" || decision === "failed") {
         update({ sessionUpdate: "tool_call_update", toolCallId, status: "failed" });
-        results.push({ call, output: "rechazado por el usuario" });
+        results.push({ call, output: decision === "reject" ? "rechazado por el usuario"
+          : "error: no se pudo pedir permiso al usuario en T3 Code, así que no se ejecutó (no es un rechazo). Sigue con lo que no necesite permiso y explica en tu respuesta qué queda pendiente." });
         continue;
       }
       if (decision === "always") s.alwaysAllow.add(call.name);
@@ -433,10 +441,18 @@ type TurnHooks = {
 const teamId = (a: (typeof ASSISTANTS)[number]) => (a.backend === "chatgpt" ? "friday" : "jarvis");
 function teamInfo(s: Session): TeamInfo | "delegated" {
   if ((s.depth ?? 0) >= MAX_DELEGATE_DEPTH) return "delegated";
+  const self = assistant(s.assistant);
   return {
-    self: assistant(s.assistant).name, maxActive: MAX_ACTIVE_DELEGATIONS,
+    self: self.name, maxActive: MAX_ACTIVE_DELEGATIONS,
+    // The Dot is one continuous conversation: a task for itself would only start after this turn.
+    selfShared: self.backend === "chatgpt" || sharesConversation(self.backend),
     members: ASSISTANTS.map((a) => ({ id: teamId(a), name: a.name, site: a.backend === "chatgpt" ? "ChatGPT" : "Meta" })),
   };
+}
+/** Whether every session of backend `b` writes to one web conversation (known for sure only once a turn holds it). */
+function sharesConversation(b: Backend): boolean {
+  if (FAKE) return FAKE_SHARED.has(b);
+  return b === "chatgpt";
 }
 const squash = (v: string) => v.toLowerCase().replace(/[^a-z0-9]/g, "");
 function resolveDelegateTarget(v: unknown) {
@@ -450,7 +466,7 @@ function resolveDelegateTarget(v: unknown) {
  * The ACP client as seen by a delegated task: its tool calls and permission requests go to the
  * delegating chat, titled with the assistant's name; its own text is collected, not streamed.
  */
-function delegateClient(client: any, parentId: string, name: string) {
+function delegateClient(client: any, parentId: string, parent: Session, name: string) {
   const titled = (title: unknown) => `${name} › ${String(title ?? "")}`;
   return {
     notify(method: string, params: any): Promise<void> {
@@ -458,11 +474,37 @@ function delegateClient(client: any, parentId: string, name: string) {
       if (method !== "session/update" || (u?.sessionUpdate !== "tool_call" && u?.sessionUpdate !== "tool_call_update")) return Promise.resolve();
       return client.notify(method, { ...params, sessionId: parentId, update: u.sessionUpdate === "tool_call" ? { ...u, title: titled(u.title) } : u });
     },
-    request(method: string, params: any, opts?: any) {
+    async request(method: string, params: any, opts?: any) {
       const toolCall = params?.toolCall ? { ...params.toolCall, title: titled(params.toolCall.title) } : undefined;
-      return client.request(method, { ...params, sessionId: parentId, ...(toolCall ? { toolCall } : {}) }, opts);
+      const signal: AbortSignal | undefined = opts?.cancellationSignal;
+      for (;;) {
+        const inTurn = parent.abort !== undefined;
+        try {
+          return await client.request(method, { ...params, sessionId: parentId, ...(toolCall ? { toolCall } : {}) }, opts);
+        } catch (e) {
+          // T3 Code refuses permission requests when the delegating chat has no turn running. The parent
+          // turn normally waits for its tasks, so this is an edge case: wait for the chat's next turn
+          // instead of failing the task's tool call.
+          if (method !== "session/request_permission" || inTurn || !signal || signal.aborted) throw e;
+          log(`permiso de ${name} sin turno activo en el chat que delegó; esperando a su siguiente turno`);
+          if (!(await parentTurn(parent, signal))) throw e;
+        }
+      }
     },
   };
+}
+
+/** Resolves true once `s` has a turn running, false if `signal` aborts first. */
+async function parentTurn(s: Session, signal: AbortSignal): Promise<boolean> {
+  while (!signal.aborted) {
+    if (s.abort) return true;
+    await new Promise<void>((r) => {
+      const t = setTimeout(done, 200);
+      function done() { clearTimeout(t); signal.removeEventListener("abort", done); r(); }
+      signal.addEventListener("abort", done, { once: true });
+    });
+  }
+  return false;
 }
 
 /** Starts the internal session of a delegated task and returns the assistant's final answer. */
@@ -476,7 +518,7 @@ async function runDelegation(client: any, parentId: string, parent: Session, d: 
   log(`encargo ${d.id}: ${from} -> ${target.name} (sesión ${childId.slice(0, 8)})`);
   let all = "", last = "";
   try {
-    const reason = await runAssistantTurn(delegateClient(client, parentId, target.name), childId, child, prompt,
+    const reason = await runAssistantTurn(delegateClient(client, parentId, parent, target.name), childId, child, prompt,
       (c) => { all += c; last += c; }, signal, { onConversation: hooks.started, onStep: () => { last = ""; } });
     return { reason, text: last.trim() || all.trim() };
   } finally {
@@ -486,23 +528,89 @@ async function runDelegation(client: any, parentId: string, parent: Session, d: 
   }
 }
 
+/**
+ * Why session `s` cannot hand a task to `targetId`: it is the same assistant and its web conversation
+ * is shared, so the task would only start once this turn ends (and could not run in parallel).
+ */
+function selfDelegationRefusal(s: Session, targetId: string): string | undefined {
+  const target = assistant(targetId);
+  if (target.backend !== assistant(s.assistant).backend) return;
+  // Dot: always one conversation. Muse: shared unless this turn got a new chat of its own.
+  const shared = target.backend === "chatgpt" || (s.holding ? s.holding.shared : sharesConversation(target.backend));
+  if (!shared) return;
+  const other = ASSISTANTS.find((a) => a.backend !== target.backend)!;
+  return `no puedes delegarte a ti mismo: ${target.name} tiene una sola conversación web y este turno la está usando, así que el encargo no empezaría hasta que acabe tu turno y no avanzaría en paralelo. Hazlo tú mismo en este turno o encárgaselo a "${teamId(other)}" (${other.name}).`;
+}
+
 /** delegate / delegate_status for session `s`, or undefined when it cannot use them. */
 function delegateTools(client: any, sessionId: string, s: Session) {
   if (!TOOLS_ENABLED) return;
   return (call: ToolCall, signal: AbortSignal) => runDelegateTool(delegationHost(s), call, signal, {
     resolve: resolveDelegateTarget,
     choices: ASSISTANTS.map(teamId),
-    blocksInline: (targetId) => {
-      const target = assistant(targetId);
-      if (!s.holding?.shared || s.holding.backend !== target.backend) return;
-      return `${target.name} comparte una sola conversación web y este turno la está usando, así que esperar aquí bloquearía el turno. Usa "wait": false (empezará cuando acabe este turno) o encárgaselo al otro asistente.`;
-    },
+    blocksInline: (targetId) => selfDelegationRefusal(s, targetId),
     run: (d, signal, hooks) => runDelegation(client, sessionId, s, d, signal, hooks),
   });
 }
 
-/** One full turn of session `s` (prompt plus every tool round), for a client chat or a delegated task. */
+/** Rounds in which the assistant is sent the results of tasks it left running before it may end the turn. */
+const MAX_SETTLE_ROUNDS = 4;
+
+/**
+ * One full turn of session `s` (prompt plus every tool round), for a client chat or a delegated task.
+ * A chat's turn does not end while tasks it delegated are still running or their results never reached
+ * the assistant: it waits for them (showing progress in the chat), outside the web conversation so a
+ * task that needs it can run, and then sends the results back to the assistant to integrate and check.
+ * This keeps the tasks' permission prompts inside a live turn of the client.
+ */
 async function runAssistantTurn(
+  client: any,
+  sessionId: string,
+  s: Session,
+  text: string,
+  onChunk: (t: string) => void,
+  signal: AbortSignal,
+  hooks?: TurnHooks,
+): Promise<"end_turn" | "cancelled"> {
+  const since = Date.now();
+  let reason = await runAssistantTurnOnce(client, sessionId, s, text, onChunk, signal, hooks);
+  if ((s.depth ?? 0) >= MAX_DELEGATE_DEPTH) return reason;
+  const host = delegationHost(s);
+  for (let round = 0; reason === "end_turn"; round++) {
+    const pending = unsettledDelegations(host, since);
+    if (!pending.length) break;
+    if (!(await waitForTasks(client, sessionId, pending, signal))) return "cancelled";
+    const msg = finishedMessage(pending);
+    if (round >= MAX_SETTLE_ROUNDS) {
+      // The assistant keeps leaving tasks behind: show the results to the user instead of looping.
+      onChunk(`\n\n${msg.replace("Integra, verifica (ejecuta tests) y termina el trabajo.", "")}`.trimEnd());
+      break;
+    }
+    log(`turno con ${pending.length} encargo(s) sin recoger: se los devuelvo al asistente`);
+    onChunk("\n\n");
+    reason = await runAssistantTurnOnce(client, sessionId, s, msg, onChunk, signal, hooks);
+  }
+  return reason;
+}
+
+/** Waits for `ds`, shown as one tool call in the chat. False if the turn was cancelled meanwhile. */
+async function waitForTasks(client: any, sessionId: string, ds: Delegation[], signal: AbortSignal): Promise<boolean> {
+  const toolCallId = randomUUID();
+  const update = (u: any) => void client.notify("session/update", { sessionId, update: u }).catch(() => {});
+  const content = () => [{ type: "content", content: { type: "text", text: progressLines(ds) } }];
+  const running = ds.filter((d) => d.state === "queued" || d.state === "running");
+  if (running.length) {
+    log(`esperando ${running.length} encargo(s) antes de terminar el turno`);
+    update({ sessionUpdate: "tool_call", toolCallId, title: `Esperando encargos: ${running.map((d) => `${d.id} → ${d.name}`).join(", ")}`,
+      kind: "other", status: "in_progress", content: content() });
+    await waitDelegations(running, signal, () => update({ sessionUpdate: "tool_call_update", toolCallId, content: content() }));
+    update({ sessionUpdate: "tool_call_update", toolCallId, status: signal.aborted ? "failed" : "completed", content: content() });
+  }
+  return !signal.aborted;
+}
+
+/** One assistant turn: the prompt plus its tool rounds, holding the assistant's web conversation. */
+async function runAssistantTurnOnce(
   client: any,
   sessionId: string,
   s: Session,
@@ -536,7 +644,7 @@ async function runAssistantTurn(
           const notice = opts?.contextSwitched ? `${sessionSwitchNotice(sessionId, s.cwd)}\n\n` : "";
           // Explain delegation once per chat; later turns just remind which tools exist.
           const teamNote = typeof team === "object"
-            ? s.primed.has("delegate-guide") ? " Para repartir trabajo o pedir una revisión a otro asistente tienes delegate y delegate_status." : `\n\n${delegateGuide(team)}`
+            ? s.primed.has("delegate-guide") ? " Para repartir trabajo con el otro asistente o pedirle una revisión tienes delegate y delegate_status; recoge sus resultados (wait: true) antes de tu respuesta final y no termines con encargos en cola." : `\n\n${delegateGuide(team)}`
             : " Estás haciendo un encargo de otro asistente: no uses delegate y termina con un resumen de lo que hiciste y lo que queda pendiente.";
           s.primed.delete(assistantId);
           hooks?.onStep?.();
@@ -560,7 +668,14 @@ async function runAssistantTurn(
       hooks?.onStep?.();
       return turn(text, onChunk);
     }
-    return agentLoop(client, sessionId, s, assistantId, text, turn, onChunk, signal, { ...opts, team, delegate, onStep: hooks?.onStep });
+    return agentLoop(client, sessionId, s, assistantId, text, turn, onChunk, signal, {
+      ...opts, team, delegate, onStep: hooks?.onStep,
+      delegateRefusal: (call) => {
+        if (call.name !== "delegate") return;
+        const target = resolveDelegateTarget(call.assistant);
+        return target && selfDelegationRefusal(s, target.id);
+      },
+    });
   };
   try {
     if (MCP && assistantBackend === "chatgpt") {

@@ -127,7 +127,7 @@ test("delegate without waiting returns an id; delegate_status reports progress a
   assert.equal((await turn).stopReason, "end_turn");
   const [started] = toolOutputs("delegate → jarvis");
   assert.match(started, /Encargo d1 enviado a J\.A\.R\.V\.I\.S/);
-  assert.match(started, /delegate_status \{"id": "d1"\}/);
+  assert.match(started, /delegate_status \{"id": "d1", "wait": true\} antes de dar tu respuesta final/);
   const [running, finished] = toolOutputs("delegate_status: d1");
   assert.match(running, /\[encargo d1 · J\.A\.R\.V\.I\.S · (trabajando|en cola)/);
   assert.match(finished, /terminado/);
@@ -210,8 +210,8 @@ test("a delegated task cannot delegate (maximum depth 1) and is not asked about 
   assert.match(result, /no puede delegar/);
 });
 
-test("at most 2 delegated tasks at once; 'allow always' skips later prompts; cancelling the chat cancels them", async (t) => {
-  const { prompt, nextPermission, answer, client, sessionId, toolOutputs } = await setup(t);
+test("at most 2 delegated tasks at once; 'allow always' skips later prompts; the turn waits for them until the chat is cancelled", async (t) => {
+  const { prompt, nextPermission, answer, client, sessionId, toolOutputs, updates, waitFor } = await setup(t);
   const slow = script({ reply: "tarde", delay: 30_000 });
   const turn = prompt(script(
     tools(
@@ -225,20 +225,95 @@ test("at most 2 delegated tasks at once; 'allow always' skips later prompts; can
     "Visto.",
   ));
   answer(await nextPermission(), "always");
-  assert.equal((await turn).stopReason, "end_turn");
+  // The assistant answered, but its turn stays open while its tasks run.
+  const waiting = () => updates().find((u) => u.sessionUpdate === "tool_call" && u.title.startsWith("Esperando encargos"));
+  await waitFor(waiting, "the wait for the running tasks");
+  assert.equal(waiting().title, "Esperando encargos: d1 → J.A.R.V.I.S, d2 → J.A.R.V.I.S");
+  assert.equal(waiting().status, "in_progress");
+  assert.match(waiting().content[0].content.text, /- d1 → J\.A\.R\.V\.I\.S: (en cola|trabajando)/);
   assert.equal(client.messages.filter((m) => m.method === "session/request_permission").length, 1);
   const [first, second, third] = toolOutputs("delegate → jarvis");
   assert.match(first, /Encargo d1 enviado/);
   assert.match(second, /Encargo d2 enviado/);
   assert.match(third, /^error: ya hay 2 encargos en marcha \(d1 → J\.A\.R\.V\.I\.S, d2 → J\.A\.R\.V\.I\.S\); el máximo es 2/);
 
-  // The turn is over but the tasks still run; cancelling the chat stops them.
+  // Cancelling the chat ends the turn and stops the tasks.
   client.notify("session/cancel", { sessionId });
-  await delay(100);
+  assert.equal((await turn).stopReason, "cancelled");
+  const end = updates().filter((u) => u.toolCallId === waiting().toolCallId).pop();
+  assert.equal(end.status, "failed");
   assert.equal((await prompt("¿cómo van?")).stopReason, "end_turn");
   const [list] = toolOutputs("delegate_status: todos");
   assert.match(list, /- d1 → J\.A\.R\.V\.I\.S: cancelado/);
   assert.match(list, /- d2 → J\.A\.R\.V\.I\.S: cancelado/);
+});
+
+test("a turn that ends with tasks still running waits for them, keeps their permission prompts in the turn and hands the results back", async (t) => {
+  const { prompt, nextPermission, answer, client, cwd, sessionId, updates, toolOutputs, waitFor } = await setup(t);
+  const task = script({ reply: tools({ name: "write_file", path: "api.txt", content: "API" }), delay: 300 }, "API lista en api.txt.");
+  let settled = false;
+  const turn = prompt(script(
+    // "always" for write_file in the parent also covers its tasks.
+    tools({ name: "write_file", path: "modelo.txt", content: "M" }),
+    tools({ name: "delegate", assistant: "jarvis", task, wait: false }),
+    "Ambos encargos están en cola; aún no he verificado nada.",
+    { reply: "Integrado tras: ", echo: true },
+  ));
+  turn.then(() => { settled = true; });
+  answer(await nextPermission(), "always");
+  answer(await nextPermission());
+  // The assistant's "final" answer arrived, but the turn is still open.
+  await waitFor(() => updates().some((u) => u.sessionUpdate === "agent_message_chunk" && /en cola/.test(u.content.text)), "the premature answer");
+  assert.equal(settled, false);
+  assert.equal((await turn).stopReason, "end_turn");
+  assert.equal(fs.readFileSync(join(cwd, "api.txt"), "utf8"), "API");
+  // Only the parent's write_file and delegate asked: the task's write_file reused "allow always".
+  assert.equal(client.messages.filter((m) => m.method === "session/request_permission").length, 2);
+  const child = updates().find((u) => u.sessionUpdate === "tool_call" && u.title === "J.A.R.V.I.S › write_file: api.txt");
+  assert.equal(updates().filter((u) => u.toolCallId === child.toolCallId).pop().status, "completed");
+  // Progress was shown while waiting, and the results went back to the assistant.
+  const wait = updates().find((u) => u.sessionUpdate === "tool_call" && u.title === "Esperando encargos: d1 → J.A.R.V.I.S");
+  const last = updates().filter((u) => u.toolCallId === wait.toolCallId).pop();
+  assert.equal(last.status, "completed");
+  assert.match(last.content[0].content.text, /- d1 → J\.A\.R\.V\.I\.S: terminado/);
+  const said = updates().filter((u) => u.sessionUpdate === "agent_message_chunk").map((u) => u.content.text).join("");
+  assert.match(said, /Integrado tras: \[dots-acp\] Encargos terminados:/);
+  assert.match(said, /\[encargo d1 · J\.A\.R\.V\.I\.S · terminado en \d+ s\]/);
+  assert.match(said, /API lista en api\.txt\./);
+  assert.match(said, /Integra, verifica \(ejecuta tests\) y termina el trabajo\./);
+  assert.ok(updates().every((u) => u.sessionId === sessionId));
+  // Results handed back once are not resent on the next turn.
+  assert.equal((await prompt("¿algo más?")).stopReason, "end_turn");
+  assert.equal(updates().filter((u) => u.sessionUpdate === "tool_call" && u.title.startsWith("Esperando encargos")).length, 1);
+});
+
+test("a task finished but never collected is handed back before the turn ends", async (t) => {
+  const { prompt, nextPermission, answer, updates } = await setup(t);
+  const turn = prompt(script(
+    tools({ name: "delegate", assistant: "jarvis", task: script("Revisión: sin errores."), wait: false }),
+    { reply: "Listo.", delay: 300 },
+    { reply: "Visto: ", echo: true },
+  ));
+  answer(await nextPermission());
+  assert.equal((await turn).stopReason, "end_turn");
+  const said = updates().filter((u) => u.sessionUpdate === "agent_message_chunk").map((u) => u.content.text).join("");
+  assert.match(said, /Listo\.\n\nVisto: \[dots-acp\] Encargos terminados:/);
+  assert.match(said, /Revisión: sin errores\./);
+  // Nothing was running anymore: no wait was shown.
+  assert.ok(!updates().some((u) => u.sessionUpdate === "tool_call" && u.title.startsWith("Esperando encargos")));
+});
+
+test("a permission request the client fails is reported to the task as not run, not as rejected, and the task goes on", async (t) => {
+  const { prompt, nextPermission, answer, client, toolOutputs } = await setup(t);
+  const task = script(tools({ name: "write_file", path: "x.txt", content: "X" }), { reply: "Sin permiso: ", echo: true });
+  const turn = prompt(script(tools({ name: "delegate", assistant: "jarvis", task }), "Fin."));
+  answer(await nextPermission());
+  const write = await nextPermission();
+  client.respondError(write.id, { code: -32603, message: "ACP request handler failed for method 'session/request_permission'" });
+  assert.equal((await turn).stopReason, "end_turn");
+  const [result] = toolOutputs("delegate → jarvis");
+  assert.match(result, /^\[encargo d1 · J\.A\.R\.V\.I\.S · terminado/);
+  assert.match(result, /Sin permiso: .*no se pudo pedir permiso al usuario en T3 Code, así que no se ejecutó \(no es un rechazo\)/s);
 });
 
 test("cancelling a turn that waits for a task cancels the task", async (t) => {
@@ -260,34 +335,33 @@ test("cancelling a turn that waits for a task cancels the task", async (t) => {
   assert.match(status, /^error: \[encargo d1 · J\.A\.R\.V\.I\.S · cancelado\]/);
 });
 
-test("tasks of an assistant with one shared conversation run one after another and say so", async (t) => {
+test("an assistant whose web conversation is shared cannot delegate to itself, with or without waiting", async (t) => {
   // Every fake backend shares its chat here, like the real Dot.
-  const { prompt, nextPermission, answer, toolOutputs } = await setup(t, { DOTS_ACP_FAKE_SHARED: "chatgpt,meta" });
+  const { prompt, client, toolOutputs } = await setup(t, { DOTS_ACP_FAKE_SHARED: "chatgpt,meta" });
   const turn = prompt(script(
-    // Waiting here would deadlock: this very turn holds Jarvis's only conversation.
     tools({ name: "delegate", assistant: "jarvis", task: "x" }),
-    tools({ name: "delegate", assistant: "jarvis", task: script("uno"), wait: false }),
-    tools({ name: "delegate_status", id: "d1", wait: true }),
-    "Fin.",
-    // Second prompt:
-    tools({ name: "delegate_status", id: "d1", wait: true }),
-    "Visto.",
+    tools({ name: "delegate", assistant: "J.A.R.V.I.S", task: "x", wait: false }),
+    "Lo hago yo.",
   ));
-  answer(await nextPermission());
+  assert.equal((await turn).stopReason, "end_turn");
+  // Refused before asking the user.
+  assert.equal(client.messages.filter((m) => m.method === "session/request_permission").length, 0);
+  const outputs = toolOutputs("delegate → ");
+  assert.equal(outputs.length, 2);
+  for (const out of outputs) {
+    assert.match(out, /^error: no puedes delegarte a ti mismo: J\.A\.R\.V\.I\.S tiene una sola conversación web y este turno la está usando/);
+    assert.match(out, /Hazlo tú mismo en este turno o encárgaselo a "friday" \(F\.R\.I\.D\.A\.Y\)/);
+  }
+});
+
+test("Muse with a new chat of its own may still delegate to itself", async (t) => {
+  const { prompt, nextPermission, answer, toolOutputs } = await setup(t, { DOTS_ACP_FAKE_SHARED: "chatgpt" });
+  const turn = prompt(script(tools({ name: "delegate", assistant: "jarvis", task: script("hecho en paralelo") }), "Fin."));
   answer(await nextPermission());
   assert.equal((await turn).stopReason, "end_turn");
-  const [blocked, queued] = toolOutputs("delegate → jarvis");
-  assert.match(blocked, /^error: J\.A\.R\.V\.I\.S comparte una sola conversación web y este turno la está usando/);
-  assert.match(queued, /Encargo d1 enviado/);
-  // Still queued behind this turn: the status answers instead of waiting forever.
-  const [status] = toolOutputs("delegate_status: d1");
-  assert.match(status, /en cola/);
-  // Once the turn ends, the task gets the conversation and its result notes it ran serially.
-  assert.equal((await prompt("¿y ahora?")).stopReason, "end_turn");
-  const [, done] = toolOutputs("delegate_status: d1");
-  assert.match(done, /^\[encargo d1 · J\.A\.R\.V\.I\.S · terminado/);
-  assert.match(done, /uno/);
-  assert.match(done, /comparte una sola conversación web, así que este encargo esperó su turno y se ejecutó en serie/);
+  const [result] = toolOutputs("delegate → jarvis");
+  assert.match(result, /^\[encargo d1 · J\.A\.R\.V\.I\.S · terminado/);
+  assert.match(result, /hecho en paralelo/);
 });
 
 test("a task that outlives DOTS_DELEGATE_TIMEOUT_MS is cancelled and reported as timed out", async (t) => {
@@ -297,4 +371,37 @@ test("a task that outlives DOTS_DELEGATE_TIMEOUT_MS is cancelled and reported as
   assert.equal((await turn).stopReason, "end_turn");
   const [result] = toolOutputs("delegate → jarvis");
   assert.match(result, /^error: \[encargo d1 · J\.A\.R\.V\.I\.S · tiempo agotado \(1 s\)\]/);
+});
+
+test("Friday through MCP: delegating to itself is refused, and its turn waits for Jarvis and gets the results back", async (t) => {
+  const { client, sessionId, prompt, nextPermission, answer, registrations, mcp, updates } = await setup(t, {
+    DOTS_ACP_FAKE_DELAY_MS: "300", DOTS_MCP_TOOL_QUIET_MS: "200",
+  });
+  await client.call("session/set_config_option", { sessionId, configId: "model", value: "friday" });
+  let settled = false;
+  const turn = prompt(script("Encargos en cola; aún no he verificado nada.", { reply: "Friday integra: ", echo: true }), 15_000);
+  turn.then(() => { settled = true; });
+  const parent = await waitForRegistration(registrations, sessionId);
+
+  const self = mcp("delegate", { toolToken: parent.toolToken, assistant: "friday", task: "entrena el modelo", wait: false });
+  answer(await nextPermission());
+  const refused = await self;
+  assert.equal(refused.isError, true);
+  assert.match(refused.content[0].text, /no puedes delegarte a ti mismo: F\.R\.I\.D\.A\.Y tiene una sola conversación web/);
+  assert.match(refused.content[0].text, /encárgaselo a "jarvis" \(J\.A\.R\.V\.I\.S\)/);
+
+  const queued = mcp("delegate", { toolToken: parent.toolToken, assistant: "jarvis", task: script({ reply: "Jarvis: web lista.", delay: 500 }), wait: false });
+  answer(await nextPermission());
+  assert.match((await queued).content[0].text, /Encargo d1 enviado a J\.A\.R\.V\.I\.S/);
+
+  assert.equal((await turn).stopReason, "end_turn");
+  assert.equal(settled, true);
+  const said = updates().filter((u) => u.sessionUpdate === "agent_message_chunk").map((u) => u.content.text).join("");
+  assert.match(said, /Encargos en cola/);
+  // Second round of the same turn: a fresh tool token and the results of the task.
+  assert.equal(registrations.filter((r) => r.sessionId === sessionId).length, 2);
+  assert.match(said, /Friday integra: \[dots-acp\] Usa las herramientas MCP de dots-acp .*toolToken=/s);
+  assert.match(said, /\[dots-acp\] Encargos terminados:\n\n\[encargo d1 · J\.A\.R\.V\.I\.S · terminado en \d+ s\]\n\nJarvis: web lista\./);
+  const wait = updates().find((u) => u.sessionUpdate === "tool_call" && u.title === "Esperando encargos: d1 → J.A.R.V.I.S");
+  assert.ok(wait, "progress was shown in the chat");
 });
