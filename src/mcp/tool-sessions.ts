@@ -1,0 +1,221 @@
+import { randomUUID } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { needsPermission, runTool, type ToolCall } from "../tools.js";
+
+const MAX_ARGUMENT_BYTES = 64 * 1024;
+const MAX_SESSION_ID_LENGTH = 256;
+const MAX_QUEUED_EVENTS = 48;
+export const TOOL_POLL_MS = 15_000;
+const LEASE_MS = 2 * TOOL_POLL_MS + 5_000;
+
+type Field = { type: "string" } | { type: "integer"; minimum: number } | { type: "array"; items: { type: "string" } };
+const string: Field = { type: "string" };
+const line: Field = { type: "integer", minimum: 1 };
+
+function tool(name: string, description: string, properties: Record<string, Field>, required: string[] = []) {
+  return { name, description, inputSchema: {
+    type: "object", properties: { sessionId: string, ...properties },
+    required: ["sessionId", ...required], additionalProperties: false,
+  } };
+}
+
+export const PROJECT_TOOLS = [
+  tool("list_dir", "List a directory in the project (defaults to the project root).", { path: string }),
+  tool("read_file", "Read a project file, optionally starting at a 1-based line and limiting the number of lines.",
+    { path: string, offset: line, limit: line }, ["path"]),
+  tool("search", "Search project files with a regular expression.", { pattern: string, path: string }, ["pattern"]),
+  tool("write_file", "Create or overwrite a project file with the given content.", { path: string, content: string }, ["path", "content"]),
+  tool("edit_file", "Replace an exact fragment that occurs once in a project file.", { path: string, old: string, new: string }, ["path", "old", "new"]),
+  tool("run", "Run a shell command in the project's working directory.", { command: string }, ["command"]),
+  tool("gh", "Run GitHub CLI in the project's working directory with the given argument list.",
+    { args: { type: "array", items: string } }, ["args"]),
+];
+
+function validField(field: Field, value: unknown): boolean {
+  switch (field.type) {
+    case "string": return typeof value === "string";
+    case "integer": return typeof value === "number" && Number.isSafeInteger(value) && value >= field.minimum;
+    case "array": return Array.isArray(value) && value.every((item) => typeof item === "string");
+  }
+}
+
+function validSessionId(value: unknown): value is string {
+  return typeof value === "string" && value.length <= MAX_SESSION_ID_LENGTH && value.trim().length > 0;
+}
+
+type ToolResult = { content: { type: "text"; text: string }[]; isError?: true };
+function result(text: string, failed = false): ToolResult {
+  return { content: [{ type: "text", text }], ...(failed ? { isError: true } : {}) };
+}
+
+export type ToolRegistration = { sessionId: string; registrationId: string };
+export type ToolEvent =
+  | { type: "started"; toolCallId: string; call: ToolCall; permissionDeadline?: number }
+  | { type: "running"; toolCallId: string }
+  | { type: "finished"; toolCallId: string; failed: boolean; output: string };
+export type ToolEvents = { cursor: number; events: ToolEvent[] };
+
+type ToolSession = {
+  registrationId: string;
+  cwd: string;
+  abort: AbortController;
+  active: Set<string>;
+  permissions: Map<string, (allowed: boolean) => boolean>;
+  events: ToolEvent[];
+  cursor: number;
+  wake?: () => void;
+  lease?: NodeJS.Timeout;
+};
+
+export class ToolSessions {
+  private sessions = new Map<string, ToolSession>();
+
+  constructor(private permissionTimeoutMs: number) {}
+
+  register(sessionId: unknown, cwd: unknown): string | undefined {
+    if (!validSessionId(sessionId) || typeof cwd !== "string" || !path.isAbsolute(cwd)) return;
+    if (this.sessions.has(sessionId)) return;
+    let realCwd: string;
+    try {
+      realCwd = fs.realpathSync(cwd);
+      if (!fs.statSync(realCwd).isDirectory()) return;
+    } catch { return; }
+    const registrationId = randomUUID();
+    const session: ToolSession = { registrationId, cwd: realCwd, abort: new AbortController(),
+      active: new Set(), permissions: new Map(), events: [], cursor: 0 };
+    this.sessions.set(sessionId, session);
+    this.renew(sessionId, session);
+    return registrationId;
+  }
+
+  private renew(sessionId: string, session: ToolSession) {
+    clearTimeout(session.lease);
+    session.lease = setTimeout(() => this.remove(sessionId, session), LEASE_MS).unref();
+  }
+
+  private remove(sessionId: string, session: ToolSession) {
+    this.sessions.delete(sessionId);
+    clearTimeout(session.lease);
+    session.abort.abort();
+    for (const id of session.active) this.finish(session, id, "La sesión ACP terminó o se canceló.", true);
+    session.wake?.();
+  }
+
+  close() {
+    for (const [id, session] of this.sessions) this.remove(id, session);
+  }
+
+  private get(registration: ToolRegistration): ToolSession | undefined {
+    const session = this.sessions.get(registration.sessionId);
+    return session && session.registrationId === registration.registrationId ? session : undefined;
+  }
+
+  private acknowledge(session: ToolSession, cursor: number): boolean {
+    if (!Number.isSafeInteger(cursor)) return false;
+    const count = cursor - session.cursor;
+    if (count < 0 || count > session.events.length) return false;
+    session.events.splice(0, count);
+    session.cursor = cursor;
+    return true;
+  }
+
+  private events(session: ToolSession): ToolEvents {
+    return { cursor: session.cursor + session.events.length, events: session.events.slice() };
+  }
+
+  async poll(registration: ToolRegistration, cursor: number, signal: AbortSignal): Promise<ToolEvents | undefined> {
+    const session = this.get(registration);
+    if (!session || session.wake || !this.acknowledge(session, cursor)) return;
+    this.renew(registration.sessionId, session);
+    if (!session.events.length && !signal.aborted) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(wake, TOOL_POLL_MS);
+        function wake() {
+          clearTimeout(timer);
+          signal.removeEventListener("abort", wake);
+          resolve();
+        }
+        session.wake = wake;
+        signal.addEventListener("abort", wake, { once: true });
+      });
+      session.wake = undefined;
+    }
+    return this.events(session);
+  }
+
+  unregister(registration: ToolRegistration, cursor: number): ToolEvents | undefined {
+    const session = this.get(registration);
+    if (!session || !this.acknowledge(session, cursor)) return;
+    this.remove(registration.sessionId, session);
+    return this.events(session);
+  }
+
+  decide(registration: ToolRegistration, toolCallId: string, allowed: boolean): boolean {
+    const resolve = this.get(registration)?.permissions.get(toolCallId);
+    return resolve?.(allowed === true) ?? false;
+  }
+
+  private emit(session: ToolSession, event: ToolEvent) {
+    session.events.push(event);
+    session.wake?.();
+  }
+
+  private finish(session: ToolSession, toolCallId: string, output: string, failed: boolean) {
+    if (session.active.delete(toolCallId)) this.emit(session, { type: "finished", toolCallId, failed, output: output.slice(0, 4000) });
+  }
+
+  private ask(session: ToolSession, id: string, signal: AbortSignal, deadline: number): Promise<boolean> {
+    return new Promise((resolve) => {
+      const onAbort = () => done(false);
+      const timer = setTimeout(onAbort, Math.max(0, deadline - Date.now()));
+      function done(allowed: boolean) {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", onAbort);
+        session.permissions.delete(id);
+        const accepted = !signal.aborted && Date.now() < deadline;
+        resolve(allowed && accepted);
+        return accepted;
+      }
+      session.permissions.set(id, done);
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
+  async call(name: string, args: unknown, requestSignal?: AbortSignal): Promise<ToolResult> {
+    const schema = PROJECT_TOOLS.find((entry) => entry.name === name)?.inputSchema;
+    if (!schema) return result(`Herramienta MCP desconocida: ${name}.`, true);
+    if (!args || typeof args !== "object" || Array.isArray(args)) return result("Se requieren argumentos MCP como objeto con sessionId.", true);
+    if (Buffer.byteLength(JSON.stringify(args)) > MAX_ARGUMENT_BYTES) return result(`Los argumentos MCP superan ${MAX_ARGUMENT_BYTES} bytes.`, true);
+    const { sessionId, ...input } = args as Record<string, unknown>;
+    if (!validSessionId(sessionId)) return result("sessionId es obligatorio y debe identificar una sesión ACP.", true);
+    const session = this.sessions.get(sessionId);
+    if (!session) return result("Sesión ACP desconocida o inactiva. Usa el sessionId indicado en el turno actual de T3 Code.", true);
+    const fields: Record<string, Field> = schema.properties;
+    if (schema.required.some((key) => !Object.hasOwn(args, key)) ||
+      Object.entries(input).some(([key, value]) => !Object.hasOwn(fields, key) || !validField(fields[key], value))) {
+      return result(`Argumentos no válidos para ${name}. Consulta su esquema en tools/list.`, true);
+    }
+    if (session.events.length + session.active.size * 2 + 3 > MAX_QUEUED_EVENTS) return result("Hay demasiadas llamadas MCP pendientes en esta sesión.", true);
+    const signal = requestSignal ? AbortSignal.any([requestSignal, session.abort.signal]) : session.abort.signal;
+    if (signal.aborted) return result("Llamada MCP cancelada.", true);
+    const call: ToolCall = { ...input, name };
+    const toolCallId = randomUUID();
+    const permissionDeadline = needsPermission(call) ? Date.now() + this.permissionTimeoutMs : undefined;
+    session.active.add(toolCallId);
+    this.emit(session, { type: "started", toolCallId, call, permissionDeadline });
+    const allowed = permissionDeadline === undefined || await this.ask(session, toolCallId, signal, permissionDeadline);
+    if (!allowed || signal.aborted) {
+      const expired = permissionDeadline !== undefined && Date.now() >= permissionDeadline;
+      const output = signal.aborted ? "Llamada MCP cancelada." : expired
+        ? "Permiso rechazado por tiempo de espera agotado." : "Permiso rechazado en T3 Code.";
+      this.finish(session, toolCallId, output, true);
+      return result(output, true);
+    }
+    this.emit(session, { type: "running", toolCallId });
+    const output = await runTool(call, session.cwd, signal);
+    const failed = signal.aborted || output.startsWith("error:");
+    this.finish(session, toolCallId, output, failed);
+    return result(output, failed);
+  }
+}

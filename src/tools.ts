@@ -1,6 +1,5 @@
 // Gives Dot and Muse tools over the user's project and GitHub.
-// Neither web chat can call tools natively, so the assistant writes ```tool {json}``` blocks,
-// dots-acp runs them in the session's working directory and sends the results back.
+// Used by the text tool loop and the native MCP tools for ChatGPT Dot.
 
 import fs from "node:fs";
 import path from "node:path";
@@ -162,6 +161,7 @@ function readRegular(f: string): string {
 const cap = (s: string) => (s.length > MAX_OUTPUT ? s.slice(0, MAX_OUTPUT) + `\n… [recortado, ${s.length - MAX_OUTPUT} caracteres más]` : s);
 
 function exec(cmd: string, args: string[], cwd: string, signal: AbortSignal): Promise<string> {
+  if (signal.aborted) return Promise.resolve("error: cancelado");
   return new Promise((resolve) => {
     const child = spawn(cmd, args, { cwd, detached: process.platform !== "win32", env: { ...process.env, GH_PROMPT_DISABLED: "1", GIT_TERMINAL_PROMPT: "0", NO_COLOR: "1" }, stdio: ["ignore", "pipe", "pipe"] });
     let out = "";
@@ -185,6 +185,7 @@ function exec(cmd: string, args: string[], cwd: string, signal: AbortSignal): Pr
 }
 
 export async function runTool(c: ToolCall, cwd: string, signal: AbortSignal): Promise<string> {
+  if (signal.aborted) return "error: cancelado";
   try {
     switch (c.name) {
       case "list_dir": {

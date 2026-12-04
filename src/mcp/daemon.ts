@@ -6,6 +6,8 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { deliver, safeEqual, secretKey, verifyCallback } from "./webhook.js";
 import { log } from "../log.js";
 import { DEBUG, ensurePrivateDir, writePrivateFile } from "../secure.js";
+import { PROJECT_TOOLS, ToolSessions } from "./tool-sessions.js";
+import { TOOLS_ENABLED } from "../tools.js";
 
 export { CONFIG_DIR };
 export const IPC_PORT = Number(process.env.DOTS_IPC_PORT ?? 8788);
@@ -32,7 +34,7 @@ const REPLY_TOOL = {
 };
 
 export type Subscription = { id: string; name: string; arguments: unknown; url: string; secret: string; expiresAt: number | null };
-export type DaemonOptions = { token: string; ipcToken?: string; stateDir: string; mcpPort: number; ipcPort: number; host?: string; verifyTimeoutMs?: number; retryBaseMs?: number };
+export type DaemonOptions = { token: string; ipcToken?: string; stateDir: string; mcpPort: number; ipcPort: number; host?: string; verifyTimeoutMs?: number; retryBaseMs?: number; permissionTimeoutMs?: number };
 
 class RpcError extends Error { constructor(public code: number, msg: string, public data?: unknown) { super(msg); } }
 
@@ -73,9 +75,12 @@ export class Daemon {
   private mcp?: http.Server;
   private ipc?: http.Server;
   private subsFile: string;
+  private readonly tools: ToolSessions;
   readonly ipcToken: string;
   constructor(private o: DaemonOptions) {
     this.ipcToken = o.ipcToken ?? loadOrCreateIpcToken(o.stateDir);
+    const timeout = o.permissionTimeoutMs ?? Number(process.env.DOTS_MCP_PERMISSION_TIMEOUT_MS);
+    this.tools = new ToolSessions(Number.isSafeInteger(timeout) && timeout > 0 && timeout <= 2_147_483_647 ? timeout : 300_000);
     this.subsFile = path.join(o.stateDir, "subscriptions.json");
     try {
       for (const s of JSON.parse(fs.readFileSync(this.subsFile, "utf8")) as Subscription[]) this.subs.set(s.id, s);
@@ -103,6 +108,7 @@ export class Daemon {
   }
 
   async close() {
+    this.tools.close();
     for (const s of [this.mcp, this.ipc]) if (s) { s.closeAllConnections(); await new Promise((r) => s.close(r)); }
   }
 
@@ -122,22 +128,29 @@ export class Daemon {
         .end(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "parse error" } }));
       return;
     }
+    if (res.destroyed) return;
+    const abort = new AbortController();
+    res.on("close", () => abort.abort());
     const handleOne = async (m: any) => {
-      if (m?.id === undefined || m?.id === null) { await this.rpc(m?.method, m?.params ?? {}).catch(() => {}); return undefined; }
-      try { return { jsonrpc: "2.0", id: m.id, result: await this.rpc(m.method, m.params ?? {}) }; }
+      if (m?.id === undefined || m?.id === null) {
+        if (m?.method !== "tools/call") await this.rpc(m?.method, m?.params ?? {}).catch(() => {});
+        return undefined;
+      }
+      try { return { jsonrpc: "2.0", id: m.id, result: await this.rpc(m.method, m.params ?? {}, abort.signal) }; }
       catch (e: any) {
         const err = e instanceof RpcError ? { code: e.code, message: e.message, ...(e.data ? { data: e.data } : {}) } : { code: -32603, message: String(e?.message ?? e) };
         return { jsonrpc: "2.0", id: m.id, error: err };
       }
     };
     const out = Array.isArray(msg) ? (await Promise.all(msg.map(handleOne))).filter(Boolean) : await handleOne(msg);
+    if (res.destroyed) return;
     if (!out || (Array.isArray(out) && !out.length)) { res.writeHead(202).end(); return; }
     const headers: Record<string, string> = { "content-type": "application/json" };
     if (!Array.isArray(msg) && msg.method === "initialize") headers["mcp-session-id"] = randomUUID();
     res.writeHead(200, headers).end(JSON.stringify(out));
   }
 
-  async rpc(method: string, p: any): Promise<any> {
+  async rpc(method: string, p: any, signal?: AbortSignal): Promise<any> {
     switch (method) {
       case "initialize":
         return {
@@ -149,9 +162,12 @@ export class Daemon {
       case "server/discover":
         return { resultType: "complete", supportedVersions: ["2026-07-28", "2025-06-18", "2025-03-26"], capabilities: { tools: {}, events: {} }, serverInfo: { name: "dots-acp", version: "0.2.0" } };
       case "ping": case "notifications/initialized": return {};
-      case "tools/list": return { tools: [REPLY_TOOL] };
+      case "tools/list": return { tools: TOOLS_ENABLED ? [REPLY_TOOL, ...PROJECT_TOOLS] : [REPLY_TOOL] };
       case "tools/call": {
-        if (p.name !== "t3_reply") throw new RpcError(-32602, `unknown tool ${p.name}`);
+        if (p.name !== "t3_reply") {
+          if (TOOLS_ENABLED && PROJECT_TOOLS.some((tool) => tool.name === p.name)) return this.tools.call(p.name, p.arguments, signal);
+          throw new RpcError(-32602, `unknown tool ${p.name}`);
+        }
         const a = p.arguments ?? {};
         if (typeof a.sessionId !== "string" || typeof a.turnId !== "string" || typeof a.text !== "string")
           return { isError: true, content: [{ type: "text", text: "sessionId, turnId and text are required strings" }] };
@@ -215,9 +231,13 @@ export class Daemon {
       res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ subscriptions: this.activeSubs().length }));
       return;
     }
-    if (req.method !== "POST" || req.url !== "/prompt") { res.writeHead(404).end(); return; }
+    if (req.method !== "POST") { res.writeHead(404).end(); return; }
     let p: any;
     try { p = JSON.parse(await readBody(req)); } catch { res.writeHead(400).end(); return; }
+    if (res.destroyed) return;
+    if (!p || typeof p !== "object" || Array.isArray(p)) { res.writeHead(400).end(); return; }
+    if (req.url?.startsWith("/tools/") && TOOLS_ENABLED) return this.handleToolIpc(req.url, p, res);
+    if (req.url !== "/prompt") { res.writeHead(404).end(); return; }
     const key = `${p.sessionId}/${p.turnId}`;
     res.writeHead(200, { "content-type": "application/x-ndjson" });
     if (!this.activeSubs().length) {
@@ -229,6 +249,32 @@ export class Daemon {
     res.on("close", cleanup);
     const n = await this.emitPrompt({ sessionId: p.sessionId, turnId: p.turnId, text: p.text });
     if (!n && this.waiters.has(key)) { cleanup(); res.end(JSON.stringify({ error: "No se pudo entregar el evento t3.prompt a ChatGPT (ver logs del daemon)." }) + "\n"); }
+  }
+
+  private async handleToolIpc(url: string, p: any, res: http.ServerResponse) {
+    const send = (body: unknown, status = 200) => {
+      if (!res.destroyed) res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
+    };
+    switch (url) {
+      case "/tools/register": {
+        const registrationId = this.tools.register(p.sessionId, p.cwd);
+        if (!registrationId) return send({ error: "Sesión en uso o sessionId/cwd no válidos." }, 409);
+        return send({ registrationId });
+      }
+      case "/tools/poll": {
+        const abort = new AbortController();
+        res.on("close", () => abort.abort());
+        const batch = await this.tools.poll(p, p.cursor, abort.signal);
+        return batch ? send(batch) : send({ error: "Registro de sesión inactivo o cursor no válido." }, 409);
+      }
+      case "/tools/decision":
+        return send({ accepted: this.tools.decide(p, p.toolCallId, p.allowed) });
+      case "/tools/unregister": {
+        const batch = this.tools.unregister(p, p.cursor);
+        return batch ? send(batch) : send({ error: "Registro de sesión inactivo o cursor no válido." }, 409);
+      }
+      default: return send({ error: "Ruta IPC desconocida." }, 404);
+    }
   }
 }
 
