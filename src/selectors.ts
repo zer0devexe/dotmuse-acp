@@ -12,7 +12,7 @@ export const CHATGPT_URL = urlFor(BACKEND);
 export const quoteSelectorText = (s: string) => JSON.stringify(s);
 
 const STOP_BUTTON_EXCLUDE =
-  ':not([aria-label*="audio" i]):not([aria-label*="video" i]):not([aria-label*="recording" i]):not([aria-label*="grabación" i]):not([aria-label*="screen" i]):not([aria-label*="pantalla" i])';
+  ':not([aria-label*="audio" i]):not([aria-label*="video" i]):not([aria-label*="recording" i]):not([aria-label*="grabación" i]):not([aria-label*="screen" i]):not([aria-label*="pantalla" i]):not([aria-label*="task" i]):not([aria-label*="tarea" i])';
 
 const chatgptSelectors = {
   /** Present only when logged in (the composer). */
@@ -55,7 +55,7 @@ const chatgptSelectors = {
 const metaSelectors: typeof chatgptSelectors = {
   composer: 'textarea[aria-label="Message"]:visible, textarea[aria-label="Mensaje"]:visible, [contenteditable="true"][aria-label="Message"]:visible, [contenteditable="true"][aria-label="Mensaje"]:visible',
   sendButton: 'button[aria-label="Send" i], button[aria-label*="Send message" i], button[aria-label="Enviar" i], button[aria-label*="Enviar mensaje" i]',
-  stopButton: `button[aria-label*="Stop" i]${STOP_BUTTON_EXCLUDE}, button[aria-label*="Detener" i]${STOP_BUTTON_EXCLUDE}`,
+  stopButton: `button[data-testid="hatch-composer-stop-button"], button[aria-label*="Stop" i]${STOP_BUTTON_EXCLUDE}, button[aria-label*="Detener" i]${STOP_BUTTON_EXCLUDE}`,
   assistantMessage: '[data-message-item="true"][data-message-role="assistant"]',
   userMessage: '[data-message-item="true"][data-message-role="user"]',
   busyIndicator: '[role="log"][aria-label="Chat messages"] [aria-busy="true"], [role="log"][aria-label="Mensajes de chat"] [aria-busy="true"], [role="log"] [aria-busy="true"]',

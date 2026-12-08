@@ -105,10 +105,10 @@ async function fakeTurn(
 }
 
 /** mcp-events transport: one turn through the local daemon. */
-async function mcpTurn(sessionId: string, text: string, onChunk: (t: string) => void, signal: AbortSignal): Promise<"end_turn" | "cancelled"> {
+async function mcpTurn(sessionId: string, text: string, onChunk: (t: string) => void, signal: AbortSignal, toolToken?: string): Promise<"end_turn" | "cancelled"> {
   const timeout = AbortSignal.timeout(RESPONSE_TIMEOUT_MS);
   const both = AbortSignal.any([signal, timeout]);
-  for await (const m of promptViaDaemon(sessionId, randomUUID(), text, both)) if (m.text) onChunk(m.text);
+  for await (const m of promptViaDaemon(sessionId, randomUUID(), text, both, undefined, undefined, toolToken)) if (m.text) onChunk(m.text);
   if (signal.aborted) return "cancelled";
   if (timeout.aborted) onChunk("\n\n[dots-acp] Tiempo de espera agotado esperando t3_reply.");
   return "end_turn";
@@ -181,7 +181,7 @@ function openSession(client: any, sessionId: string, cwd?: string): string {
   return sessionId;
 }
 
-export type Turn = (text: string, onChunk: (t: string) => void, opts?: SendOptions) => Promise<"end_turn" | "cancelled">;
+export type Turn = (text: string, onChunk: (t: string) => void, opts?: SendOptions & { toolToken?: string }) => Promise<"end_turn" | "cancelled">;
 
 export type AgentLoopOptions = {
   turnCwd?: string;
@@ -690,10 +690,14 @@ async function runAssistantTurnOnce(
             : " Estás haciendo un encargo de otro asistente: no uses delegate y termina con un resumen de lo que hiciste y lo que queda pendiente.";
           s.primed.delete(assistantId);
           hooks?.onStep?.();
+          const useEventToken = MCP && assistantBackend === "chatgpt";
+          const tokenHint = useEventToken
+            ? "el campo data.toolToken de este evento"
+            : `toolToken=${ipc.toolToken}`;
           const reason = await turn(
-            `${notice}[dots-acp] Usa las herramientas MCP de dots-acp (${names}) con toolToken=${ipc.toolToken} en cada llamada de este turno.${teamNote}\n\n${text}`,
+            `${notice}[dots-acp] Usa las herramientas MCP de dots-acp (${names}) con ${tokenHint} en cada llamada de este turno.${teamNote}\n\n${text}`,
             onChunk,
-            { toolActivity: bridge.activity },
+            useEventToken ? { toolActivity: bridge.activity, toolToken: ipc.toolToken } : { toolActivity: bridge.activity },
           );
           if (reason === "end_turn") {
             opts?.onFirstStepSent?.();
@@ -724,7 +728,7 @@ async function runAssistantTurnOnce(
       // Signed MCP Events: the Dot answers through t3_reply and needs the session registered for tools too.
       return (await mcpEventsLock.withLock("chatgpt", signal, () => {
         hold(true);
-        return assistantTurn((t, cb) => mcpTurn(sessionId, t, cb, signal));
+        return assistantTurn((t, cb, sendOpts) => mcpTurn(sessionId, t, cb, signal, sendOpts?.toolToken));
       })) ?? "cancelled";
     }
     if (FAKE) {

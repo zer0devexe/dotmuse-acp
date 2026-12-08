@@ -257,8 +257,10 @@ for (const configuredBy of ["environment", "config.json"]) {
           return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
         case "/tools/unregister":
           return Response.json({ cursor: 0, events: [] });
-        case "/prompt":
-          return new Response(JSON.stringify({ text: JSON.parse(body).text, done: true }) + "\\n");
+        case "/prompt": {
+          const parsed = JSON.parse(body);
+          return new Response(JSON.stringify({ text: JSON.stringify({ text: parsed.text, toolToken: parsed.toolToken }), done: true }) + "\\n");
+        }
         default:
           throw new Error("Unexpected IPC URL");
       }
@@ -278,9 +280,11 @@ for (const configuredBy of ["environment", "config.json"]) {
     const text = "Friday, lista el proyecto.";
     const result = await client.call("session/prompt", { sessionId, prompt: [{ type: "text", text }] });
     assert.equal(result.stopReason, "end_turn");
-    const output = client.notifications.find((note) => note.params?.update?.sessionUpdate === "agent_message_chunk").params.update.content.text;
-    assert.ok(output.includes(`toolToken=${toolToken}`));
-    assert.ok(output.endsWith(text));
-    assert.ok(!output.includes(sessionId));
+    const forwarded = JSON.parse(client.notifications.find((note) => note.params?.update?.sessionUpdate === "agent_message_chunk").params.update.content.text);
+    assert.equal(forwarded.toolToken, toolToken);
+    assert.ok(!forwarded.text.includes(toolToken));
+    assert.ok(forwarded.text.includes("data.toolToken"));
+    assert.ok(forwarded.text.endsWith(text));
+    assert.ok(!forwarded.text.includes(sessionId));
   });
 }

@@ -140,6 +140,9 @@ test("isConversationUrl identifies distinct same-origin conversation URLs", () =
   assert.equal(isConversationUrl("https://muse.ai/login", "https://muse.ai/"), false);
   assert.equal(isConversationUrl("https://muse.ai/auth/callback", "https://muse.ai/"), false);
   assert.equal(isConversationUrl("https://chatgpt.com/dots/home", "https://chatgpt.com/"), false);
+  assert.equal(isConversationUrl("https://muse.ai/thread/new", "https://muse.ai/"), false);
+  assert.equal(isConversationUrl("https://muse.ai/chat/new", "https://muse.ai/"), false);
+  assert.equal(isConversationUrl("https://muse.ai/thread/abc123", "https://muse.ai/"), true);
   assert.equal(isConversationUrl("about:blank", "https://muse.ai/"), false);
   assert.equal(isConversationUrl("https://evil.example/c/123", "https://muse.ai/"), false);
 });

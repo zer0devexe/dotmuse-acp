@@ -1029,10 +1029,11 @@ test("empty chat exits history settle quickly and honors immediate AbortSignal",
 test("stopButton selectors exclude unrelated media/recording stop buttons", () => {
   for (const kind of ["chatgpt", "meta"] as const) {
     const sel = selectorsFor(kind).stopButton;
-    for (const word of ["audio", "video", "recording", "screen"]) {
+    for (const word of ["audio", "video", "recording", "screen", "task", "tarea"]) {
       assert.ok(sel.includes(`:not([aria-label*="${word}" i])`), `${kind} stopButton should exclude ${word}`);
     }
   }
+  assert.ok(selectorsFor("meta").stopButton.includes('data-testid="hatch-composer-stop-button"'));
 });
 
 test("Spanish locale selectors for Muse and Spanish assistant prefix stripping", async (t) => {

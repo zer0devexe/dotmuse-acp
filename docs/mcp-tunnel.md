@@ -117,7 +117,7 @@ echo "$(journalctl --user -u dotmuse-cloudflared.service -n 200 --no-pager | gre
 3. Solo cuando `subscriptions >= 1`, añade `"transport": "mcp-events"` en `~/.config/dots-acp/config.json`:
    ```json
    {
-     "names": { "dot": "F.R.I.D.A.Y", "muse": "R2-D2" },
+     "names": { "dot": "F.R.I.D.A.Y", "muse": "J.A.R.V.I.S" },
      "transport": "mcp-events"
    }
    ```

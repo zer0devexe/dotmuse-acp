@@ -101,12 +101,20 @@ export async function registerToolSession(sessionId: string, cwd: string, requir
 }
 
 /** Ask the daemon to deliver a prompt and yield reply chunks until done. */
-export async function* promptViaDaemon(sessionId: string, turnId: string, text: string, signal: AbortSignal, port = IPC_PORT, token = loadOrCreateIpcToken()): AsyncGenerator<{ text: string; done: boolean }> {
+export async function* promptViaDaemon(
+  sessionId: string,
+  turnId: string,
+  text: string,
+  signal: AbortSignal,
+  port = IPC_PORT,
+  token = loadOrCreateIpcToken(),
+  toolToken?: string,
+): AsyncGenerator<{ text: string; done: boolean }> {
   let res: Response;
   try {
     res = await fetch(`http://127.0.0.1:${port}/prompt`, {
       method: "POST", signal, headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
-      body: JSON.stringify({ sessionId, turnId, text }),
+      body: JSON.stringify({ sessionId, turnId, text, ...(toolToken ? { toolToken } : {}) }),
     });
   } catch (e: any) {
     if (signal.aborted) return;

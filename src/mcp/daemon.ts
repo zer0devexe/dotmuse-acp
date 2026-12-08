@@ -8,7 +8,7 @@ import net from "node:net";
 import { deliver, safeEqual, secretKey, verifyCallback } from "./webhook.js";
 import { log } from "../log.js";
 import { DEBUG, chmodQuiet, ensurePrivateDir, writePrivateFile } from "../secure.js";
-import { DELEGATE_TOOLS, PROJECT_TOOLS, ToolSessions } from "./tool-sessions.js";
+import { DELEGATE_TOOLS, PROJECT_TOOLS, ToolSessions, validToolToken } from "./tool-sessions.js";
 import { TOOLS_ENABLED } from "../tools.js";
 
 export { CONFIG_DIR };
@@ -19,12 +19,12 @@ const MIN_MCP_TOKEN_LENGTH = 24;
 
 const EVENT_DEF = {
   name: "t3.prompt",
-  description: "A user prompt sent from T3 Code. Answer it by calling the t3_reply tool with the same sessionId and turnId, and done:true on the last call.",
+  description: "A user prompt sent from T3 Code. Answer it by calling the t3_reply tool with the same sessionId and turnId, and done:true on the last call. When data.toolToken is present, pass it as toolToken to project tools for this turn.",
   delivery: ["webhook"],
   inputSchema: { type: "object", properties: {}, additionalProperties: false },
   payloadSchema: {
     type: "object", required: ["sessionId", "turnId", "text"],
-    properties: { sessionId: { type: "string" }, turnId: { type: "string" }, text: { type: "string" } },
+    properties: { sessionId: { type: "string" }, turnId: { type: "string" }, text: { type: "string" }, toolToken: { type: "string" } },
   },
 };
 const REPLY_TOOL = {
@@ -229,7 +229,7 @@ export class Daemon {
           protocolVersion: p.protocolVersion ?? "2025-03-26",
           capabilities: { tools: {}, events: {} },
           serverInfo: { name: "dots-acp", version: "0.2.0" },
-          instructions: "When you receive a t3.prompt event, answer the text by calling t3_reply with its sessionId and turnId; set done:true on the last call.",
+          instructions: "When you receive a t3.prompt event, answer the text by calling t3_reply with its sessionId and turnId; set done:true on the last call. When data.toolToken is present, pass it as toolToken to project tools for this turn.",
         };
       case "server/discover":
         return { resultType: "complete", supportedVersions: ["2026-07-28", "2025-06-18", "2025-03-26"], capabilities: { tools: {}, events: {} }, serverInfo: { name: "dots-acp", version: "0.2.0" } };
@@ -292,11 +292,14 @@ export class Daemon {
   }
 
   /** Deliver a t3.prompt to every active subscription. Returns number of successful deliveries. */
-  async emitPrompt(payload: { sessionId: string; turnId: string; text: string }): Promise<number> {
+  async emitPrompt(payload: { sessionId: string; turnId: string; text: string; toolToken?: string }): Promise<number> {
+    const data = payload.toolToken
+      ? { sessionId: payload.sessionId, turnId: payload.turnId, text: payload.text, toolToken: payload.toolToken }
+      : { sessionId: payload.sessionId, turnId: payload.turnId, text: payload.text };
     let ok = 0;
     for (const s of this.activeSubs()) {
       const eventId = "evt_" + randomUUID();
-      const body = JSON.stringify({ eventId, name: "t3.prompt", timestamp: new Date().toISOString(), data: payload, cursor: null });
+      const body = JSON.stringify({ eventId, name: "t3.prompt", timestamp: new Date().toISOString(), data, cursor: null });
       const r = await deliver(s.url, s.secret, s.id, body, eventId, 5, this.o.retryBaseMs ?? 500);
       if (r.ok) ok++;
       else {
@@ -324,6 +327,10 @@ export class Daemon {
     if (req.url !== "/prompt") { res.writeHead(404).end(); return; }
     if (!(typeof p.sessionId === "string" && p.sessionId && typeof p.turnId === "string" && p.turnId && typeof p.text === "string")) {
       res.writeHead(400, { "content-type": "application/json" }).end(JSON.stringify({ error: "sessionId, turnId y text deben ser cadenas no vacías." }));
+      return;
+    }
+    if (p.toolToken !== undefined && !validToolToken(p.toolToken)) {
+      res.writeHead(400, { "content-type": "application/json" }).end(JSON.stringify({ error: "toolToken no válido." }));
       return;
     }
     const key = `${p.sessionId}/${p.turnId}`;
@@ -358,7 +365,7 @@ export class Daemon {
     this.waiters.set(key, waiter);
     arm();
     res.on("close", cleanup);
-    const n = await this.emitPrompt({ sessionId: p.sessionId, turnId: p.turnId, text: p.text });
+    const n = await this.emitPrompt({ sessionId: p.sessionId, turnId: p.turnId, text: p.text, ...(p.toolToken ? { toolToken: p.toolToken } : {}) });
     if (!n && this.waiters.get(key) === waiter) { cleanup(); res.end(JSON.stringify({ error: "No se pudo entregar el evento t3.prompt a ChatGPT (ver logs del daemon)." }) + "\n"); }
   }
 

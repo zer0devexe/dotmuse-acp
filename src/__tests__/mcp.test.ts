@@ -93,6 +93,7 @@ test("event/reply round trip", async () => {
   assert.deepEqual(init.result.capabilities.events, {});
   const list: any = await rpc("events/list", {});
   assert.equal(list.result.events[0].name, "t3.prompt");
+  assert.deepEqual(list.result.events[0].payloadSchema.properties.toolToken, { type: "string" });
 
   // No subscription -> clear error
   const ac = new AbortController();
@@ -116,13 +117,15 @@ test("event/reply round trip", async () => {
   assert.ok(sub.result.refreshBefore);
   assert.ok(JSON.parse(fs.readFileSync(path.join(stateDir, "subscriptions.json"), "utf8")).length === 1);
 
+  const tok = "T".repeat(32);
   let out = "";
-  for await (const m of promptViaDaemon("sess1", "turn1", "hola", new AbortController().signal, ipcPort, d.ipcToken)) out += m.text;
+  for await (const m of promptViaDaemon("sess1", "turn1", "hola", new AbortController().signal, ipcPort, d.ipcToken, tok)) out += m.text;
   assert.equal(out, "eco: hola");
   // IPC without the token is rejected
   await assert.rejects(async () => { for await (const _ of promptViaDaemon("s", "t9", "x", new AbortController().signal, ipcPort, "wrong")); }, /token IPC/);
   const ev = cb.got.find((g) => g.body.includes("t3.prompt"))!;
   assert.equal(ev.headers["webhook-id"], JSON.parse(ev.body).eventId);
+  assert.equal(JSON.parse(ev.body).data.toolToken, tok);
 
   // reply after the turn ended is rejected as a tool error
   const late: any = await rpc("tools/call", { name: "t3_reply", arguments: { sessionId: "sess1", turnId: "turn1", text: "x", done: true } });
@@ -226,7 +229,7 @@ test("/prompt validates body, rejects duplicate turns and times out", async (t) 
   const post = (body: unknown) => fetch(`http://127.0.0.1:${ipcPort}/prompt`, {
     method: "POST", headers: { authorization: `Bearer ${d.ipcToken}`, "content-type": "application/json" }, body: JSON.stringify(body),
   });
-  for (const bad of [{}, { sessionId: "", turnId: "t", text: "x" }, { sessionId: "s", turnId: 1, text: "x" }, { sessionId: "s", turnId: "t" }]) {
+  for (const bad of [{}, { sessionId: "", turnId: "t", text: "x" }, { sessionId: "s", turnId: 1, text: "x" }, { sessionId: "s", turnId: "t" }, { sessionId: "s", turnId: "t", text: "x", toolToken: "short" }, { sessionId: "s", turnId: "t", text: "x", toolToken: 123 }]) {
     assert.equal((await post(bad)).status, 400);
   }
   const first = await post({ sessionId: "s", turnId: "t", text: "hola" });
