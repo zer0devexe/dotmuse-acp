@@ -1,3 +1,5 @@
+![dotmuse-acp — Conector ACP y MCP para Dot y Muse](docs/banner.svg)
+
 # dotmuse-acp
 
 Lleva tus asistentes personales de la web a [T3 Code](https://t3.codes) o a cualquier cliente [ACP (Agent Client Protocol)](https://agentclientprotocol.com):
@@ -28,6 +30,7 @@ Los dos viven en un solo agente y se eligen en el selector de modelos, igual que
 - **Navegador compartido:** el puerto de depuración solo escucha en `127.0.0.1`. El proceso que abre el navegador guarda su dirección de conexión (aleatoria en cada arranque) en un archivo privado del perfil y los demás procesos solo se conectan a esa dirección. Aun así, cualquier programa que ejecutes con tu usuario podría conectarse a ese puerto: no ejecutes software en el que no confíes con tu sesión abierta.
 - **Omarchy/Hyprland:** reglas que ocultan las ventanas, impiden que roben el foco y las excluyen al compartir pantalla, con instalador en [`integrations/omarchy/`](integrations/omarchy/README.md).
 - **Windows:** instalación y configuración en [`docs/windows.md`](docs/windows.md).
+- **MCP, túnel HTTPS y varios dispositivos:** guía rápida paso a paso con `cloudflared`, `systemd` y configuración multi-equipo en [`docs/mcp-tunnel.md`](docs/mcp-tunnel.md).
 
 ## Requisitos
 
@@ -96,7 +99,7 @@ Por defecto Dot abre **tu Dot principal** (`chatgpt.com/dots/home`) y Muse abre 
 | `DOTS_CONTINUATION_MS` | `20000` | Espera extendida si el último mensaje acaba en `:` o en una frase pendiente ("voy a…", "compruebo…", "déjame…") |
 | `DOTS_QUIET_MS` | `20000` | Espera sin mensajes nuevos si la página no muestra indicador |
 | `DOTS_TIMEOUT_MS` | `300000` | Tiempo máximo por respuesta |
-| `DOTS_HEADLESS` | `0` | `1` para navegador oculto (Cloudflare suele bloquearlo) |
+| `DOTS_HEADLESS` | `1` | Navegador oculto en segundo plano (UA normal para Cloudflare); `0` para ventana visible |
 | `DOTS_PROFILE_DIR` | `~/.config/dots-acp/profile` | Perfil de Chromium (asistente por defecto) |
 | `DOTS_CDP_PORT` | `9333` / `9334` | Puerto local para compartir el navegador entre procesos |
 | `DOTS_LOG_FILE` | `~/.config/dots-acp/dots-acp.log` | Log de depuración (`0` lo desactiva) |
@@ -152,12 +155,14 @@ T3 Code ──ACP──▶ dots-acp (DOTS_TRANSPORT=mcp-events) ──IPC 127.0.
                                                                  ChatGPT / tu Dot (vía túnel HTTPS)
 ```
 
+> Guía rápida con instalación como servicio (`systemd --user`), Cloudflare Tunnel fijo/rápido y uso en varios equipos: [`docs/mcp-tunnel.md`](docs/mcp-tunnel.md).
+
 1. **Arranca el daemon:** `node bin/dots-acp.js serve`. La primera vez genera un token en `~/.config/dots-acp/mcp-token` y muestra `http://127.0.0.1:8787/mcp/<token>`.
 2. **Publícalo por HTTPS**, por ejemplo con Cloudflare Tunnel: `cloudflared tunnel --url http://127.0.0.1:8787`. Expón **solo** el 8787. El 8788 queda en loopback y usa su propio token IPC.
-3. **En ChatGPT:** Ajustes → Apps y conectores → añade un servidor MCP con `https://<tu-host>/mcp/<token>` y actívalo para tu Dot. Puedes comprobar la suscripción con `GET /status` en `127.0.0.1:8788` y la cabecera `Authorization: Bearer <token-IPC>`.
+3. **En ChatGPT:** Ajustes → Apps y conectores → añade un servidor MCP con `https://<tu-host>/mcp/<token>`, pulsa **Connect** y actívalo para tu Dot. Puedes comprobar la suscripción con `GET /status` en `127.0.0.1:8788` y la cabecera `Authorization: Bearer <token-IPC>`.
 4. **Dile una vez a tu Dot:**
    > Cuando recibas un evento `t3.prompt`, trata su campo `text` como un mensaje mío desde T3 Code y respóndelo llamando a `t3_reply` con el mismo `sessionId` y `turnId`. Puedes enviar partes con `done:false`; la última llamada debe llevar `done:true`. Responde siempre por `t3_reply`, no en el chat.
-5. **En T3 Code**, usa como ejecutable `env DOTS_TRANSPORT=mcp-events node /ruta/a/dotmuse-acp/bin/dots-acp.js`, o define `DOTS_TRANSPORT=mcp-events` en el entorno del provider.
+5. **En T3 Code**, usa como ejecutable `env DOTS_TRANSPORT=mcp-events node /ruta/a/dotmuse-acp/bin/dots-acp.js`, define `DOTS_TRANSPORT=mcp-events` en el entorno del provider, o añade `"transport": "mcp-events"` en `~/.config/dots-acp/config.json` **solo después** de que `GET /status` devuelva `"subscriptions": 1` (o más; `DOTS_TRANSPORT` tiene prioridad).
 
 | Variable | Por defecto | Uso |
 |---|---|---|
@@ -169,6 +174,14 @@ T3 Code ──ACP──▶ dots-acp (DOTS_TRANSPORT=mcp-events) ──IPC 127.0.
 | `DOTS_CONFIG_DIR` | `~/.config/dots-acp` | Token y suscripciones |
 
 MCP Events solo está disponible en chats Work de ChatGPT y en Dots, y ChatGPT puede pedir aprobación manual para las llamadas a herramientas.
+
+### Varios dispositivos
+
+- **Un conector y un túnel por equipo:** crea un conector MCP distinto en ChatGPT para cada máquina (`dots-acp (pc)`, `dots-acp (portatil)`…), cada uno con su propio subdominio/túnel y su `mcp-token`.
+- **Nunca compartas el mismo hostname en dos PCs activos a la vez:** las sesiones, `toolToken`, IPC y `subscriptions.json` son locales a cada daemon.
+- **Instruye a tu Dot para no mezclar equipos:** indícale que responda con `t3_reply` y ejecute las herramientas del **mismo conector MCP** que emitió cada `t3.prompt`.
+- **Turnos secuenciales:** un Dot tiene un único chat continuo; evita enviar dos turnos simultáneos al mismo instante desde dos dispositivos distintos.
+- **Muse va aparte:** funciona con navegador local en cada equipo y no necesita túnel ni conectores MCP. Ver la guía completa en [`docs/mcp-tunnel.md`](docs/mcp-tunnel.md).
 
 ## Friday con herramientas MCP
 

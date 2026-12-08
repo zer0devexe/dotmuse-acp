@@ -1,0 +1,307 @@
+<svg width="1200" height="272" viewBox="0 0 1200 272" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="dotmuse-acp — Conector ACP y MCP para Dot y Muse">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1200" y2="272" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0b101b"/>
+      <stop offset="55%" stop-color="#0e1422"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+
+    <radialGradient id="dotGlowBg" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(172 80) scale(170 86)">
+      <stop offset="0%" stop-color="#10b981" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#10b981" stop-opacity="0"/>
+    </radialGradient>
+
+    <radialGradient id="museGlowBg" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(172 192) scale(170 86)">
+      <stop offset="0%" stop-color="#818cf8" stop-opacity="0.20"/>
+      <stop offset="100%" stop-color="#818cf8" stop-opacity="0"/>
+    </radialGradient>
+
+    <radialGradient id="hubGlowBg" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(465 136) scale(150 96)">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
+    </radialGradient>
+
+    <radialGradient id="titleGlowBg" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(950 110) scale(290 130)">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.10"/>
+      <stop offset="60%" stop-color="#818cf8" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#818cf8" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Avatar showcase backdrops -->
+    <radialGradient id="dotBadgeBg" cx="50%" cy="45%" r="55%">
+      <stop offset="0%" stop-color="#133130"/>
+      <stop offset="100%" stop-color="#0b1822"/>
+    </radialGradient>
+
+    <radialGradient id="museBadgeBg" cx="50%" cy="45%" r="55%">
+      <stop offset="0%" stop-color="#241d40"/>
+      <stop offset="100%" stop-color="#111226"/>
+    </radialGradient>
+
+    <!-- Felipe (Dot) mascot gradients & silhouette -->
+    <radialGradient id="felipeBody" gradientUnits="userSpaceOnUse" cx="-5" cy="-7" r="28">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="55%" stop-color="#f7f9fc"/>
+      <stop offset="82%" stop-color="#e5ebf3"/>
+      <stop offset="100%" stop-color="#d0d9e6"/>
+    </radialGradient>
+
+    <radialGradient id="felipeEye" cx="35%" cy="28%" r="70%">
+      <stop offset="0%" stop-color="#374151"/>
+      <stop offset="45%" stop-color="#0d1117"/>
+      <stop offset="100%" stop-color="#030406"/>
+    </radialGradient>
+
+    <g id="felipeLobes">
+      <circle cx="0" cy="1" r="13.5"/>
+      <circle cx="-3.5" cy="-10.5" r="10.5"/>
+      <circle cx="9.5" cy="-8.5" r="9.5"/>
+      <circle cx="12.5" cy="3.5" r="10.5"/>
+      <circle cx="2.5" cy="11.5" r="9.5"/>
+      <circle cx="-9.5" cy="8.5" r="10.0"/>
+      <circle cx="-13.5" cy="-2.5" r="9.5"/>
+    </g>
+
+    <!-- Jolly (Muse) mascot gradients & silhouette -->
+    <radialGradient id="jollyFur" gradientUnits="userSpaceOnUse" cx="-6" cy="-14" r="42">
+      <stop offset="0%" stop-color="#fdf2ee"/>
+      <stop offset="45%" stop-color="#f4ddd6"/>
+      <stop offset="80%" stop-color="#e4c3b9"/>
+      <stop offset="100%" stop-color="#cfa89d"/>
+    </radialGradient>
+
+    <radialGradient id="jollyFace" gradientUnits="userSpaceOnUse" cx="-3" cy="-9" r="16">
+      <stop offset="0%" stop-color="#fffaf8"/>
+      <stop offset="68%" stop-color="#faebe6"/>
+      <stop offset="100%" stop-color="#edd5cd"/>
+    </radialGradient>
+
+    <radialGradient id="jollyBlush" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#f48ca0" stop-opacity="0.72"/>
+      <stop offset="100%" stop-color="#f48ca0" stop-opacity="0"/>
+    </radialGradient>
+
+    <path id="jollyBodyPath" d="M -2 -24 C 7 -24, 12.5 -17, 13.5 -5 C 14.5 -2, 16.5 -7, 18.5 -10.5 C 20.5 -14, 25.8 -12.5, 25.2 -7.5 C 24.5 -1.5, 21 6.5, 15.5 11.5 C 16.5 19, 16.5 27, 15 33 L -15 33 C -16 25, -16 19, -15.5 15 C -17 20, -20.6 20.5, -22.0 17.5 C -23.4 14.5, -21.2 5, -17.5 -4.5 C -16.5 -17, -11 -24, -2 -24 Z"/>
+
+    <linearGradient id="museGrad" x1="58" y1="160" x2="122" y2="224" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="50%" stop-color="#818cf8"/>
+      <stop offset="100%" stop-color="#c084fc"/>
+    </linearGradient>
+
+    <linearGradient id="cableDot" x1="304.5" y1="80" x2="400" y2="126" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34d399"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+
+    <linearGradient id="cableMuse" x1="304.5" y1="192" x2="400" y2="146" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#a855f7"/>
+      <stop offset="50%" stop-color="#818cf8"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+
+    <linearGradient id="conduitOut" x1="530" y1="136" x2="578" y2="136" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#818cf8"/>
+    </linearGradient>
+
+    <linearGradient id="hubFill" x1="404" y1="92" x2="526" y2="180" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#172236"/>
+      <stop offset="100%" stop-color="#0d1422"/>
+    </linearGradient>
+
+    <linearGradient id="hubBorder" x1="404" y1="92" x2="526" y2="180" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.85"/>
+      <stop offset="50%" stop-color="#818cf8" stop-opacity="0.75"/>
+      <stop offset="100%" stop-color="#34d399" stop-opacity="0.65"/>
+    </linearGradient>
+
+    <linearGradient id="titleGrad" x1="775" y1="90" x2="980" y2="132" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#818cf8"/>
+    </linearGradient>
+
+    <pattern id="dotGrid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="12" cy="12" r="1" fill="#94a3b8" fill-opacity="0.16"/>
+    </pattern>
+
+    <filter id="glow" filterUnits="userSpaceOnUse" x="0" y="0" width="1200" height="272">
+      <feGaussianBlur stdDeviation="4" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+
+    <filter id="fluffBlur" filterUnits="objectBoundingBox" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="2.0"/>
+    </filter>
+
+    <clipPath id="cardClip">
+      <rect x="1" y="1" width="1198" height="270" rx="18"/>
+    </clipPath>
+
+    <clipPath id="museAvatarClip">
+      <circle cx="90" cy="192" r="30.6"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#cardClip)">
+    <!-- Base card & subtle dot matrix -->
+    <rect x="0" y="0" width="1200" height="272" fill="url(#bgGrad)"/>
+    <rect x="0" y="0" width="1200" height="272" fill="url(#dotGrid)"/>
+
+    <!-- Ambient lighting -->
+    <rect x="0" y="0" width="1200" height="272" fill="url(#dotGlowBg)"/>
+    <rect x="0" y="0" width="1200" height="272" fill="url(#museGlowBg)"/>
+    <rect x="0" y="0" width="1200" height="272" fill="url(#hubGlowBg)"/>
+    <rect x="0" y="0" width="1200" height="272" fill="url(#titleGlowBg)"/>
+
+    <!-- Subtle decorative divider line -->
+    <line x1="596" y1="36" x2="596" y2="236" stroke="#263246" stroke-width="1" stroke-dasharray="3 4"/>
+
+    <!-- LEFT: Dot Assistant Node (Felipe mascot) -->
+    <g>
+      <rect x="44" y="36" width="256" height="88" rx="18" fill="#131c2c" fill-opacity="0.95" stroke="#10b981" stroke-opacity="0.45" stroke-width="1.25"/>
+      <!-- Avatar showcase backdrop -->
+      <circle cx="90" cy="80" r="32" fill="url(#dotBadgeBg)" stroke="#34d399" stroke-opacity="0.45" stroke-width="1.25"/>
+      <!-- Felipe illustration -->
+      <g transform="translate(90, 80)">
+        <use href="#felipeLobes" transform="scale(1.05)" fill="#f1f5f9" opacity="0.52" filter="url(#fluffBlur)"/>
+        <use href="#felipeLobes" fill="url(#felipeBody)"/>
+        <ellipse cx="-5" cy="-8" rx="10" ry="6.5" fill="#ffffff" fill-opacity="0.45" filter="url(#fluffBlur)"/>
+        <!-- Glossy black vertical oval eyes -->
+        <ellipse cx="-4.9" cy="-0.8" rx="2.9" ry="4.9" fill="url(#felipeEye)"/>
+        <ellipse cx="-5.8" cy="-2.7" rx="0.9" ry="1.4" fill="#ffffff" fill-opacity="0.62"/>
+        <ellipse cx="4.9" cy="-0.8" rx="2.9" ry="4.9" fill="url(#felipeEye)"/>
+        <ellipse cx="4.0" cy="-2.7" rx="0.9" ry="1.4" fill="#ffffff" fill-opacity="0.62"/>
+      </g>
+      <!-- Text -->
+      <text x="138" y="75" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="20" font-weight="700" fill="#f0f6fc">Dot</text>
+      <text x="138" y="96" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" fill="#6ee7b7" fill-opacity="0.92">chatgpt.com/dots</text>
+      <!-- Output pin -->
+      <circle cx="300" cy="80" r="4.5" fill="#0e1422" stroke="#34d399" stroke-width="2"/>
+      <circle cx="300" cy="80" r="1.8" fill="#6ee7b7"/>
+    </g>
+
+    <!-- LEFT: Muse Assistant Node (Jolly mascot) -->
+    <g>
+      <rect x="44" y="148" width="256" height="88" rx="18" fill="#131c2c" fill-opacity="0.95" stroke="#818cf8" stroke-opacity="0.45" stroke-width="1.25"/>
+      <!-- Avatar showcase backdrop -->
+      <circle cx="90" cy="192" r="32" fill="url(#museBadgeBg)"/>
+      <!-- Jolly illustration (clipped to inner avatar circle) -->
+      <g clip-path="url(#museAvatarClip)">
+        <g transform="translate(90, 193.5)">
+          <!-- Soft plush fur halo -->
+          <use href="#jollyBodyPath" transform="scale(1.04)" fill="#f7e4dd" opacity="0.44" filter="url(#fluffBlur)"/>
+          <!-- Warm cream-blush fur body, hood & arms -->
+          <use href="#jollyBodyPath" fill="url(#jollyFur)"/>
+          <ellipse cx="-5" cy="-19" rx="7.5" ry="2.6" fill="#ffffff" fill-opacity="0.28"/>
+          <!-- Subtle plush arm fold shadows -->
+          <path d="M -15.5 15 Q -15.5 7, -14.5 2" stroke="#c89e93" stroke-opacity="0.30" stroke-width="1.1" stroke-linecap="round" fill="none"/>
+          <path d="M 15.5 11.5 Q 14.5 5, 13.5 0" stroke="#c89e93" stroke-opacity="0.30" stroke-width="1.1" stroke-linecap="round" fill="none"/>
+          <!-- Soft hood inner shadow behind face cushion -->
+          <rect x="-15.8" y="-16.2" width="27.6" height="21.0" rx="10.2" fill="#c69d91" fill-opacity="0.36" filter="url(#fluffBlur)"/>
+          <!-- Recessed pale porcelain face cushion -->
+          <rect x="-15" y="-15.5" width="26" height="19.5" rx="9.5" fill="url(#jollyFace)" stroke="#d6b1a6" stroke-opacity="0.32" stroke-width="0.9"/>
+          <!-- Soft rosy cheeks -->
+          <ellipse cx="-9.5" cy="-2.0" rx="4.4" ry="2.8" fill="url(#jollyBlush)"/>
+          <ellipse cx="5.5" cy="-2.0" rx="4.4" ry="2.8" fill="url(#jollyBlush)"/>
+          <!-- Glossy black beady eyes & tiny smile -->
+          <circle cx="-8.2" cy="-5.8" r="2.35" fill="#140f0f"/>
+          <circle cx="-8.9" cy="-6.6" r="0.75" fill="#ffffff" fill-opacity="0.94"/>
+          <circle cx="4.2" cy="-5.8" r="2.35" fill="#140f0f"/>
+          <circle cx="3.5" cy="-6.6" r="0.75" fill="#ffffff" fill-opacity="0.94"/>
+          <path d="M -4.4 -3.6 Q -2.0 -1.2, 0.4 -3.6" stroke="#1e1515" stroke-width="1.5" stroke-linecap="round" fill="none"/>
+        </g>
+      </g>
+      <!-- Outer ring on top of clipped Jolly portrait -->
+      <circle cx="90" cy="192" r="32" fill="none" stroke="url(#museGrad)" stroke-opacity="0.55" stroke-width="1.25"/>
+      <!-- Text -->
+      <text x="138" y="187" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="20" font-weight="700" fill="#f0f6fc">Muse</text>
+      <text x="138" y="208" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" fill="#a5b4fc" fill-opacity="0.92">muse.ai · Meta</text>
+      <!-- Output pin -->
+      <circle cx="300" cy="192" r="4.5" fill="#0e1422" stroke="#818cf8" stroke-width="2"/>
+      <circle cx="300" cy="192" r="1.8" fill="#c084fc"/>
+    </g>
+
+    <!-- CENTER: Converging Signal Cables -->
+    <g>
+      <!-- Soft glow underlay -->
+      <path d="M 304.5 80 C 356 80, 352 126, 400 126" stroke="#34d399" stroke-width="4.5" stroke-opacity="0.28" stroke-linecap="round" filter="url(#glow)"/>
+      <path d="M 304.5 192 C 356 192, 352 146, 400 146" stroke="#818cf8" stroke-width="4.5" stroke-opacity="0.28" stroke-linecap="round" filter="url(#glow)"/>
+      <path d="M 530 136 L 578 136" stroke="#38bdf8" stroke-width="5" stroke-opacity="0.30" stroke-linecap="round" filter="url(#glow)"/>
+
+      <!-- Sharp signal lines -->
+      <path d="M 304.5 80 C 356 80, 352 126, 400 126" stroke="url(#cableDot)" stroke-width="2.4" stroke-linecap="round"/>
+      <path d="M 304.5 192 C 356 192, 352 146, 400 146" stroke="url(#cableMuse)" stroke-width="2.4" stroke-linecap="round"/>
+      <path d="M 530 136 L 578 136" stroke="url(#conduitOut)" stroke-width="2.6" stroke-linecap="round"/>
+
+      <!-- Signal pulse dots -->
+      <circle cx="353.5" cy="103" r="2.8" fill="#34d399"/>
+      <circle cx="353.5" cy="169" r="2.8" fill="#a5b4fc"/>
+      <circle cx="554" cy="136" r="2.6" fill="#7dd3fc"/>
+
+      <!-- Outgoing chevron arrow -->
+      <path d="M 572 130 L 581 136 L 572 142" stroke="#818cf8" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+
+    <!-- CENTER: Connector Bridge Hub -->
+    <g>
+      <rect x="404" y="92" width="122" height="88" rx="16" fill="url(#hubFill)" stroke="url(#hubBorder)" stroke-width="1.6"/>
+      <rect x="405" y="93" width="120" height="86" rx="15" stroke="#ffffff" stroke-opacity="0.06" stroke-width="1"/>
+
+      <!-- Input / Output socket pins -->
+      <circle cx="404" cy="126" r="3.5" fill="#38bdf8"/>
+      <circle cx="404" cy="146" r="3.5" fill="#818cf8"/>
+      <circle cx="526" cy="136" r="4" fill="#38bdf8"/>
+
+      <!-- Geometric plug-connector icon -->
+      <g transform="translate(465, 117)">
+        <line x1="-15" y1="-4" x2="-8" y2="-4" stroke="#34d399" stroke-width="2.2" stroke-linecap="round"/>
+        <line x1="-15" y1="4" x2="-8" y2="4" stroke="#a5b4fc" stroke-width="2.2" stroke-linecap="round"/>
+        <rect x="-8" y="-8" width="16" height="16" rx="4" fill="#0f172a" stroke="#7dd3fc" stroke-width="1.8"/>
+        <circle cx="0" cy="0" r="2.6" fill="#38bdf8"/>
+        <line x1="8" y1="0" x2="15" y2="0" stroke="#7dd3fc" stroke-width="2.2" stroke-linecap="round"/>
+      </g>
+
+      <!-- Hub labels -->
+      <text x="465" y="147" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="16" font-weight="700" letter-spacing="1.6" fill="#f0f6fc">ACP</text>
+      <text x="465" y="164" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" letter-spacing="1.1" fill="#7dd3fc" fill-opacity="0.9">MCP BRIDGE</text>
+    </g>
+
+    <!-- RIGHT: Brand & Tagline -->
+    <g>
+      <!-- Eyebrow badge -->
+      <rect x="618" y="48" width="170" height="25" rx="12.5" fill="#38bdf8" fill-opacity="0.10" stroke="#38bdf8" stroke-opacity="0.32" stroke-width="1"/>
+      <circle cx="633" cy="60.5" r="3" fill="#38bdf8"/>
+      <text x="643" y="64" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" letter-spacing="0.9" fill="#7dd3fc">T3 CODE · ACP AGENT</text>
+
+      <!-- Main Title -->
+      <text x="616" y="128" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="52" font-weight="800" letter-spacing="-1.2">
+        <tspan fill="#f0f6fc">dotmuse</tspan><tspan fill="url(#titleGrad)">-acp</tspan>
+      </text>
+
+      <!-- Concise Subtitle -->
+      <text x="618" y="162" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15.5" font-weight="400" fill="#9da7b3">Tus asistentes Dot y Muse conectados a tu editor por ACP y MCP</text>
+
+      <!-- Feature chips -->
+      <g>
+        <rect x="618" y="186" width="132" height="30" rx="15" fill="#131c2c" stroke="#293548" stroke-width="1"/>
+        <circle cx="634" cy="201" r="3.5" fill="#34d399"/>
+        <text x="646" y="205" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#cbd5e1">Dot · ChatGPT</text>
+
+        <rect x="760" y="186" width="122" height="30" rx="15" fill="#131c2c" stroke="#293548" stroke-width="1"/>
+        <circle cx="776" cy="201" r="3.5" fill="#818cf8"/>
+        <text x="788" y="205" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#cbd5e1">Muse · Meta</text>
+
+        <rect x="892" y="186" width="126" height="30" rx="15" fill="#131c2c" stroke="#293548" stroke-width="1"/>
+        <circle cx="908" cy="201" r="3.5" fill="#38bdf8"/>
+        <text x="920" y="205" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#cbd5e1">MCP Events</text>
+      </g>
+    </g>
+  </g>
+
+  <!-- Crisp outer border -->
+  <rect x="1" y="1" width="1198" height="270" rx="18" stroke="#2b374b" stroke-width="1.2"/>
+</svg>
