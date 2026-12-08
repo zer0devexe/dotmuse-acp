@@ -18,6 +18,8 @@ const CMD_TIMEOUT_MS = posInt(process.env.DOTS_TOOL_TIMEOUT_MS, 120_000, 3_600_0
 const MAX_READ_BYTES = 5_000_000;
 /** Files whose content should not reach a web chat without asking. */
 const SENSITIVE = /(^|[\/\\])(\.env(\..*)?|\.npmrc|\.netrc|\.pypirc|id_[a-z0-9]+|.*\.(pem|key|p12|pfx)|credentials(\.json)?|secrets?(\.[a-z]+)?)$/i;
+/** Glob form of SENSITIVE, excluded from `rg` and `grep` searches unless the user names a sensitive path. */
+export const SENSITIVE_GLOBS = [".env*", ".npmrc", ".netrc", ".pypirc", "id_*", "*.pem", "*.key", "*.p12", "*.pfx", "*credentials*", "*secret*"];
 
 export type ToolCall = { name: string; [k: string]: unknown };
 export type ToolKind = "read" | "edit" | "execute" | "search" | "fetch" | "other";
@@ -174,7 +176,7 @@ function ghReadOnly(c: ToolCall): boolean {
   const a = Array.isArray(c.args) ? c.args.map(String) : [];
   // --web opens a browser; -R/--repo is fine. Anything with "=" executing flags is still read-only for these.
   // Flags that open a browser, print secrets or never exit always ask.
-  const risky = a.some((x) => /^(--web|-w|--show-token(=.*)?|-t|--watch|-i|--interactive)$/.test(x));
+  const risky = a.some((x) => /^(--web|--watch|--interactive|--show-token)(=.*)?$|^-[A-Za-z]*[wti][A-Za-z]*$/.test(x));
   return a.length >= 2 && READ_ONLY_GH.has(`${a[0]} ${a[1]}`) && !risky;
 }
 /** Whether a call needs the user's approval. */
@@ -294,16 +296,20 @@ export async function runTool(c: ToolCall, cwd: string, signal: AbortSignal, pen
         // A link or odd spelling must not reach a secret without the permission its real name would ask for.
         if (SENSITIVE.test(real) && !SENSITIVE.test(normPath(c.path))) return `error: ${c.path} apunta a un archivo sensible; pídelo por su nombre real`;
         const lines = readRegular(real).split("\n");
-        const off = Math.max(0, Number(c.offset ?? 1) - 1);
-        const lim = Number(c.limit ?? 400);
+        const rawOff = Number(c.offset);
+        const off = Number.isSafeInteger(rawOff) && rawOff >= 1 ? rawOff - 1 : 0;
+        const rawLim = Number(c.limit);
+        const lim = Number.isSafeInteger(rawLim) && rawLim >= 1 ? rawLim : 400;
         const out = lines.slice(off, off + lim).map((l, i) => `${off + i + 1}\t${l}`).join("\n");
         return cap(out + (off + lim < lines.length ? `\n… [${lines.length} líneas en total; usa offset para seguir]` : ""));
       }
       case "search": {
         const where = resolveInside(cwd, c.path);
-        const hide = SENSITIVE.test(normPath(c.path)) ? [] : ["--glob", "!.env*", "--glob", "!*.pem", "--glob", "!*.key", "--glob", "!id_*", "--glob", "!*credentials*", "--glob", "!*secret*"];
+        const named = SENSITIVE.test(normPath(c.path));
+        const hide = named ? [] : SENSITIVE_GLOBS.flatMap((g) => ["--glob", `!${g}`]);
+        const grepHide = named ? [] : SENSITIVE_GLOBS.map((g) => `--exclude=${g}`);
         return cap(await exec("rg", ["-n", "--no-heading", "-m", "50", ...hide, "--", String(c.pattern ?? ""), where], cwd, signal, pendingKills)
-          .then((r) => r.startsWith("error:") ? exec("grep", ["-rnE", "--exclude-dir=node_modules", "--exclude-dir=.git", "--", String(c.pattern ?? ""), where], cwd, signal, pendingKills) : r));
+          .then((r) => r.startsWith("error:") ? exec("grep", ["-rnE", "--exclude-dir=node_modules", "--exclude-dir=.git", ...grepHide, "--", String(c.pattern ?? ""), where], cwd, signal, pendingKills) : r));
       }
       case "write_file": {
         const f = resolveInside(cwd, c.path);

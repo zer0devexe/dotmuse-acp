@@ -94,7 +94,14 @@ const KNOWN_TOOL_NAMES = [
  */
 export function safeStreamingPrefix(text: string): string {
   const opening = /^[ \t]*(?:`{3,}[^`\n]*|~{3,}[^\n]*)$/m.exec(text);
-  return opening ? text.slice(0, opening.index).trimEnd() : text;
+  const prefix = opening ? text.slice(0, opening.index).trimEnd() : text;
+  // Muse can paint a code card's language header ("tool") or a partial fence before the
+  // <pre> mounts; hold that trailing line back so it never gets glued to the real fence.
+  const header =
+    /(?:^|\n)[ \t]*(?:tool|json|bash|sh|shell|zsh|js|jsx|javascript|ts|tsx|typescript|py|python|html|css|scss|sql|yaml|yml|md|markdown|txt|text|xml|diff|patch|c|cpp|cs|go|rust|rs|java|kt|rb|php|toml|ini|env|`{1,2}|~{1,2})[ \t]*$/i.exec(
+      prefix.trimEnd(),
+    );
+  return header ? prefix.trimEnd().slice(0, header.index).trimEnd() : prefix;
 }
 
 export type ExtractRepliesArgs = {
@@ -429,8 +436,10 @@ export function extractRepliesInPage({
   // Link cards ("GI github.com github.com") lose their URL in innerText: put the href back as markdown.
   const keepLinks = (el: Element, text: string): string => {
     // Keep replacements confined to prose, even when a link label also appears in a tool payload.
-    const parts = text.split(/(^ {0,3}(`{3,})[^`\n]*\n[\s\S]*?\n {0,3}\2`*[ \t]*(?=\n|$))/m);
-    const prose = parts.filter((_, i) => i % 3 === 0);
+    const parts = text.split(
+      /(^ {0,3}(`{3,})[^`\n]*\n[\s\S]*?\n {0,3}\2`*[ \t]*(?=\n|$)|^ {0,3}(~{3,})[^\n]*\n[\s\S]*?\n {0,3}\3~*[ \t]*(?=\n|$))/m,
+    );
+    const prose = parts.filter((_, i) => i % 4 === 0);
     const seenHref = new Set<string>();
     const extra: string[] = [];
     for (const a of Array.from(el.querySelectorAll("a[href]"))) {
@@ -446,13 +455,16 @@ export function extractRepliesInPage({
       const isCard = !raw || (host !== "" && raw.includes(host) && words.length > 1) || /\n/.test(raw);
       const repl = isCard ? href : `[${raw}](${href})`;
       if (raw) {
-        const re = new RegExp(words.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("\\s+"));
+        const escaped = words.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("\\s+");
+        const lead = /^[\p{L}\p{N}_]/u.test(raw) ? "(?<![\\p{L}\\p{N}_])" : "";
+        const trail = /[\p{L}\p{N}_]$/u.test(raw) ? "(?![\\p{L}\\p{N}_])" : "";
+        const re = new RegExp(`${lead}${escaped}${trail}`, "u");
         const i = prose.findIndex((part) => re.test(part));
         if (i !== -1) { prose[i] = prose[i].replace(re, () => repl); continue; }
       }
       extra.push(raw && raw !== href && !isCard ? `[${raw}](${href})` : href);
     }
-    text = parts.map((part, i) => i % 3 === 0 ? prose[i / 3] : i % 3 === 1 ? part : "").join("");
+    text = parts.map((part, i) => i % 4 === 0 ? prose[i / 4] : i % 4 === 1 ? part : "").join("");
     return extra.length ? `${text.trimEnd()}\n\n${extra.join("\n")}` : text;
   };
 
@@ -475,13 +487,13 @@ export function extractRepliesInPage({
       }
       return {
         id: el.getAttribute("data-message-id") || `r${i}`,
-        text: keepLinks(el, text.replace(/^\s*Assistant message:\s*/, "")),
+        text: keepLinks(el, text.replace(/^\s*(?:Assistant message|Mensaje del asistente):\s*/i, "")),
       };
     });
 }
 
 // Headless Chromium gets a Cloudflare challenge on chatgpt.com, so default to headed.
-const HEADLESS = process.env.DOTS_HEADLESS === "1";
+const HEADLESS = process.env.DOTS_HEADLESS !== "0"; // oculto por defecto: no roba foco ni ratón
 const VIEWPORT = { width: 1280, height: 900 };
 
 /** Cross-process lockfile (0600, inside the 0700 profile) serializing full turns on a shared chat tab. */
@@ -611,10 +623,9 @@ const isolatedPages = new WeakSet<Page>();
 let dotPage: Promise<Page> | null = null;
 
 async function closeContext() {
-  // Close only isolated tabs we created whose conversation URL is already persisted;
-  // the browser and every other tab stay for the other processes.
+  // Close all isolated tabs we created; the browser and every other tab stay for the other processes.
   for (const entry of sessionEntries.values()) {
-    if (entry.isolated && entry.urlSaved && entry.page && !entry.page.isClosed()) {
+    if (entry.isolated && entry.page && !entry.page.isClosed()) {
       await entry.page.close().catch(() => {});
     }
   }
@@ -819,6 +830,8 @@ async function openSessionConversation(sessionId: string, signal?: AbortSignal):
     } else if (!dotPage) {
       dotPage = Promise.resolve(page);
       page.on("close", () => (dotPage = null));
+    } else {
+      await page.close().catch(() => {});
     }
     return { page: null, isolated: false, urlSaved: false };
   });
@@ -851,6 +864,7 @@ async function openDotFresh(): Promise<Page> {
   const page = reusable.find((p) => sameHost(p.url(), CHATGPT_URL))
     ?? reusable.find((p) => p.url() === "about:blank")
     ?? (await ctx.newPage());
+  claimedPages.add(page);
 
   // If the shared tab is already on the target page and ready, avoid clobbering it with a reload.
   const alreadyOnTarget = PINNED_URL
@@ -979,11 +993,16 @@ async function sendAndStreamNow(
   // Wait for history to stop loading, then remember every Dot message already on screen:
   // only messages that appear after we send are part of this turn.
   let prevCount = -1;
+  let zeroCount = 0;
   for (let i = 0; i < 15; i++) {
+    if (signal.aborted) return "cancelled";
     const n = await page.locator(selectors.assistantMessage).count();
     if (n === prevCount && n > 0) break;
+    if (n === 0 && ++zeroCount >= 3) break;
+    if (n > 0) zeroCount = 0;
     prevCount = n;
     await page.waitForTimeout(pollIntervalMs);
+    if (signal.aborted) return "cancelled";
   }
   const seen = new Set<string>(await page.evaluate(
     (msg) => Array.from(document.querySelectorAll(msg)).map((el, i) => el.getAttribute("data-message-id") || `old${i}`),
@@ -1007,7 +1026,8 @@ async function sendAndStreamNow(
         const editor = e as HTMLElement & { value?: string };
         return editor.value ?? editor.innerText ?? "";
       }).catch(() => "");
-      const matches = typed.replace(/\r\n/g, "\n").trim() === text.replace(/\r\n/g, "\n").trim();
+      const norm = (s: string) => s.replace(/\s+/g, " ").trim();
+      const matches = norm(typed) !== "" && norm(typed) === norm(text);
       if (matches && (enabled || attempt >= 3)) {
         if (!(await ready())) return false;
         if (enabled) {
@@ -1068,6 +1088,7 @@ async function sendAndStreamNow(
   let lastToolRefreshAt = 0;
   const toolRefreshIntervalMs = Math.min(2_000, Math.max(50, mcpToolQuietMs));
   const latest = new Map<string, string>();
+  const slotKeys: string[] = [];
   let emitted = "";
   let stableSince = 0;
 
@@ -1078,7 +1099,17 @@ async function sendAndStreamNow(
       if (target.length > emitted.length) onDelta(target.slice(emitted.length));
       emitted = target;
     } else if (flush) {
-      throw new Error("La respuesta cambió después de empezar a enviarse.");
+      log("la respuesta cambió después de empezar a enviarse; emito el resto pendiente");
+      let common = 0;
+      while (common < emitted.length && common < target.length && emitted[common] === target[common]) common++;
+      const tail = target.slice(common);
+      const needsBreak =
+        tail.length > 0 &&
+        emitted.length > 0 &&
+        !emitted.endsWith("\n") &&
+        (/^[ \t]*(?:`{3,}|~{3,})/.test(tail) || common < emitted.length);
+      if (tail) onDelta(needsBreak ? `\n\n${tail}` : tail);
+      emitted = target;
     }
   };
 
@@ -1097,10 +1128,26 @@ async function sendAndStreamNow(
       return "cancelled";
     }
     const fresh = await newReplies();
-    for (const m of fresh) {
-      if (latest.get(m.id) !== m.text) {
-        latest.set(m.id, m.text);
-        stableSince = Date.now();
+    for (let idx = 0; idx < fresh.length; idx++) {
+      const m = fresh[idx];
+      const prevKey = slotKeys[idx];
+      if (prevKey && prevKey !== m.id && /^r\d+$/.test(prevKey) && !latest.has(m.id)) {
+        const prevVal = latest.get(prevKey);
+        const entries = [...latest.entries()];
+        latest.clear();
+        for (const [k, v] of entries) {
+          latest.set(k === prevKey ? m.id : k, k === prevKey ? m.text : v);
+        }
+        slotKeys[idx] = m.id;
+        if (prevVal !== m.text) stableSince = Date.now();
+      } else {
+        if (!slotKeys[idx] || !latest.has(slotKeys[idx])) {
+          slotKeys[idx] = m.id;
+        }
+        if (latest.get(m.id) !== m.text) {
+          latest.set(m.id, m.text);
+          stableSince = Date.now();
+        }
       }
       lastMessageText = m.text;
     }

@@ -6,9 +6,52 @@ const HARNESS_TAGS = [
   "t3_context", "environment_context", "context", "instructions",
 ];
 
+/** Replaces fenced Markdown with opaque placeholders until harness markup has been removed. */
+function protectFences(raw: string) {
+  let prefix = "\u0000fence";
+  while (raw.includes(prefix)) prefix += "-";
+  const blocks: string[] = [];
+  let fence: string | undefined;
+  let block: string[] = [];
+  const hide = () => {
+    const token = `${prefix}${blocks.length}\u0000`;
+    blocks.push(block.join("\n"));
+    block = [];
+    return token;
+  };
+  const exposed: string[] = [];
+  for (const line of raw.split("\n")) {
+    if (fence) {
+      block.push(line);
+      const closing = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line)?.[1];
+      if (closing?.[0] === fence[0] && closing.length >= fence.length) {
+        exposed.push(hide());
+        fence = undefined;
+      }
+    } else {
+      const envelope = /^([ \t]*<user_request>)/.exec(line)?.[1] ?? "";
+      const content = line.slice(envelope.length);
+      const opening = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(content);
+      if (opening && (opening[1][0] === "~" || !opening[2].includes("`"))) {
+        fence = opening[1];
+        block.push(content);
+        if (envelope) exposed.push(envelope);
+      } else {
+        exposed.push(line);
+      }
+    }
+  }
+  if (fence) exposed.push(hide());
+  return {
+    text: exposed.join("\n"),
+    restore: (text: string) => text.replace(new RegExp(`${prefix}(\\d+)\u0000`, "g"), (_, i) => blocks[Number(i)]),
+  };
+}
+
 /** Keeps only the user's own text: unwraps <user_request> and drops harness blocks. */
 export function cleanPrompt(raw: string): string {
-  raw = raw.replace(/\r\n/g, "\n");
+  const protectedFences = protectFences(raw.replace(/\r\n/g, "\n"));
+  raw = protectedFences.text;
   // T3 Code context handoff (switching provider mid-thread): keep only the new user message.
   const req = raw.match(/<user_request>([\s\S]*?)<\/user_request>/);
   if (req) raw = req[1];
@@ -17,12 +60,12 @@ export function cleanPrompt(raw: string): string {
     const at = raw.lastIndexOf("User message:");
     if (at >= 0) raw = raw.slice(at + "User message:".length);
   }
-  if (req) return raw.trim();
+  if (req) return protectedFences.restore(raw.trim());
   let out = raw;
   for (const tag of HARNESS_TAGS) {
     out = out.replace(new RegExp(`<${tag}(\\s[^>]*)?>[\\s\\S]*?</${tag}>`, "g"), "");
   }
-  return out.replace(/\n{3,}/g, "\n\n").trim();
+  return protectedFences.restore(out.replace(/\n{3,}/g, "\n\n").trim());
 }
 
 /** Slash commands advertised to the client. Advertising "goal" enables T3 Code's /goal. */

@@ -51,6 +51,8 @@ export type DelegateRunHooks = {
 };
 export type DelegateRunner = (d: Delegation, signal: AbortSignal, hooks: DelegateRunHooks) => Promise<{ reason: "end_turn" | "cancelled"; text: string }>;
 
+export type InlineWait = { error: string } | { leave: () => void };
+
 export type DelegateDeps = {
   resolve: (assistant: unknown) => DelegateTarget | undefined;
   /** Valid values for "assistant", for error messages. */
@@ -60,6 +62,7 @@ export type DelegateDeps = {
    * one web conversation is shared, so the task would only start once this turn is over.
    */
   blocksInline: (targetId: string) => string | undefined;
+  enterWait?: (targetId: string) => InlineWait | undefined;
   run: DelegateRunner;
   timeoutMs?: number;
   maxActive?: number;
@@ -153,19 +156,33 @@ function waitFor(d: Delegation, signal: AbortSignal): Promise<void> {
 }
 
 function prune(host: DelegationHost) {
-  const finished = [...host.delegations.values()].filter((d) => !isActive(d));
-  for (const d of finished.slice(0, Math.max(0, host.delegations.size - MAX_KEPT))) host.delegations.delete(d.id);
+  const finished = [...host.delegations.values()].filter((d) => !isActive(d) && d.collected === true);
+  for (const d of finished.slice(0, Math.max(0, host.delegations.size - MAX_KEPT + 1))) host.delegations.delete(d.id);
 }
 
 function start(host: DelegationHost, target: DelegateTarget, task: string, deps: DelegateDeps): Delegation {
   const timeoutMs = deps.timeoutMs ?? DELEGATE_TIMEOUT_MS;
+  let resolveDone!: () => void;
+  const done = new Promise<void>((resolve) => { resolveDone = resolve; });
   const d: Delegation = {
     id: `d${++host.delegateSeq}`, assistant: target.id, name: target.name, task, state: "queued",
-    createdAt: Date.now(), output: "", shared: false, abort: new AbortController(), done: Promise.resolve(),
+    createdAt: Date.now(), output: "", shared: false, abort: new AbortController(), done,
   };
   const timeout = AbortSignal.timeout(timeoutMs);
   const signal = AbortSignal.any([d.abort.signal, timeout]);
-  d.done = (async () => {
+  const onTimeout = () => settle("timeout");
+  function settle(state: Exclude<DelegateState, "queued" | "running">, output = "", error?: string) {
+    if (!isActive(d)) return;
+    d.state = state;
+    d.output = output;
+    if (error !== undefined) d.error = error;
+    d.endedAt = Date.now();
+    timeout.removeEventListener("abort", onTimeout);
+    resolveDone();
+  }
+  timeout.addEventListener("abort", onTimeout, { once: true });
+  host.delegations.set(d.id, d);
+  void (async () => {
     try {
       const r = await deps.run(d, signal, {
         started: (shared) => {
@@ -175,17 +192,12 @@ function start(host: DelegationHost, target: DelegateTarget, task: string, deps:
           d.shared = shared;
         },
       });
-      d.output = r.text;
-      d.state = timeout.aborted ? "timeout" : d.abort.signal.aborted || r.reason === "cancelled" ? "cancelled" : "done";
+      settle(d.abort.signal.aborted || r.reason === "cancelled" ? "cancelled" : "done", r.text);
     } catch (e: any) {
-      d.state = timeout.aborted ? "timeout" : d.abort.signal.aborted ? "cancelled" : "failed";
-      if (d.state === "failed") d.error = String(e?.message ?? e);
-    } finally {
-      d.endedAt = Date.now();
+      if (d.abort.signal.aborted) settle("cancelled");
+      else settle("failed", "", String(e?.message ?? e));
     }
   })();
-  host.delegations.set(d.id, d);
-  prune(host);
   return d;
 }
 
@@ -207,16 +219,26 @@ async function delegate(host: DelegationHost, call: ToolCall, signal: AbortSigna
   // starts after this turn, when nobody is there to collect it or answer its permission prompts.
   const blocked = deps.blocksInline(target.id);
   if (blocked) return `error: ${blocked}`;
-  const d = start(host, target, task, deps);
-  if (!wait) {
-    return `Encargo ${d.id} enviado a ${d.name}. Sigue con lo tuyo y recoge el resultado con delegate_status {"id": "${d.id}", "wait": true} antes de dar tu respuesta final. Si terminas antes, dots-acp esperará a que acabe y te enviará el resultado para que lo integres y lo verifiques.`;
+  const inline = wait ? deps.enterWait?.(target.id) : undefined;
+  if (inline && "error" in inline) return `error: ${inline.error}`;
+  try {
+    prune(host);
+    if (host.delegations.size >= MAX_KEPT) {
+      return "error: se alcanzó el límite de encargos guardados. Recoge los encargos terminados con delegate_status antes de iniciar otros.";
+    }
+    const d = start(host, target, task, deps);
+    if (!wait) {
+      return `Encargo ${d.id} enviado a ${d.name}. Sigue con lo tuyo y recoge el resultado con delegate_status {"id": "${d.id}", "wait": true} antes de dar tu respuesta final. Si terminas antes, dots-acp esperará a que acabe y te enviará el resultado para que lo integres y lo verifiques.`;
+    }
+    await waitFor(d, signal);
+    // Cancelled along with this turn: let it settle so the answer says so.
+    if (isActive(d) && d.abort.signal.aborted) await Promise.race([d.done, new Promise((r) => setTimeout(r, 2000).unref())]);
+    return isActive(d)
+      ? `error: dejaste de esperar al encargo ${d.id}, pero ${d.name} sigue trabajando. Recógelo con delegate_status {"id": "${d.id}", "wait": true}.`
+      : report(d, deps.timeoutMs);
+  } finally {
+    inline?.leave();
   }
-  await waitFor(d, signal);
-  // Cancelled along with this turn: let it settle so the answer says so.
-  if (isActive(d) && d.abort.signal.aborted) await Promise.race([d.done, new Promise((r) => setTimeout(r, 2000).unref())]);
-  return isActive(d)
-    ? `error: dejaste de esperar al encargo ${d.id}, pero ${d.name} sigue trabajando. Recógelo con delegate_status {"id": "${d.id}", "wait": true}.`
-    : report(d, deps.timeoutMs);
 }
 
 async function status(host: DelegationHost, call: ToolCall, signal: AbortSignal, deps: DelegateDeps): Promise<string> {
@@ -228,8 +250,15 @@ async function status(host: DelegationHost, call: ToolCall, signal: AbortSignal,
   const d = host.delegations.get(id);
   if (!d) return `error: no hay ningún encargo "${id}"${host.delegations.size ? ` (hay: ${[...host.delegations.keys()].join(", ")})` : ""}`;
   if (call.wait === true || call.wait === "true") {
-    // A queued task waiting for the conversation this very turn holds would never start: answer now.
-    if (!(d.state === "queued" && deps.blocksInline(d.assistant))) await waitFor(d, signal);
+    const blocked = d.state === "queued" ? deps.blocksInline(d.assistant) : undefined;
+    if (blocked) return `error: ${blocked}`;
+    const inline = d.state === "queued" ? deps.enterWait?.(d.assistant) : undefined;
+    if (inline && "error" in inline) return `error: ${inline.error}`;
+    try {
+      await waitFor(d, signal);
+    } finally {
+      inline?.leave();
+    }
   }
   return report(d, deps.timeoutMs);
 }

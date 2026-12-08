@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { parseToolCalls, runTool, needsPermission, resolveInside } from "../tools.js";
+import { parseToolCalls, runTool, needsPermission, resolveInside, SENSITIVE_GLOBS } from "../tools.js";
 
 test("parses tool blocks and reports bad JSON", () => {
   const { calls, errors } = parseToolCalls('hola\n```tool\n{"name":"read_file","path":"a"}\n```\n```tool\n{oops}\n```');
@@ -135,4 +135,46 @@ test("supports longer tool fences and enforces the limit inside JSON arrays", ()
     assert.match(parsed.errors[0], /máximo 8/);
   }
   assert.deepEqual(parseToolCalls('```tool\n{"name":"read_file"}'), { calls: [], errors: ["bloque tool sin cierre"] });
+});
+
+test("SENSITIVE_GLOBS covers every sensitive name", () => {
+  const glob = (g: string) => new RegExp("^" + g.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*") + "$", "i");
+  for (const name of [".env", ".env.local", ".npmrc", ".netrc", ".pypirc", "id_rsa", "a.pem", "a.key", "a.p12", "a.pfx", "credentials.json", "credentials", "secret", "secrets.yml"]) {
+    assert.equal(needsPermission({ name: "read_file", path: name }), true, name);
+    assert.ok(SENSITIVE_GLOBS.some((g) => glob(g).test(name)), name);
+  }
+});
+
+test("gh read-only rejects flag spellings that open a browser or stream", () => {
+  for (const extra of [["--web=true"], ["--watch=true"], ["-wR", "o/r"], ["-w"], ["--show-token"], ["-it"], ["--interactive=1"]]) {
+    assert.equal(needsPermission({ name: "gh", args: ["pr", "view", ...extra] }), true, extra.join(" "));
+  }
+  assert.equal(needsPermission({ name: "gh", args: ["pr", "view", "-R", "o/r", "--json", "title"] }), false);
+});
+
+test("read_file ignores invalid offset/limit", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dots-read-"));
+  const sig = new AbortController().signal;
+  fs.writeFileSync(path.join(dir, "f.txt"), "a\nb\nc");
+  for (const [offset, limit] of [[-5, -1], ["x", "y"], [0, 0], [1.5, 2.5], [Infinity, NaN]]) {
+    const out = await runTool({ name: "read_file", path: "f.txt", offset, limit }, dir, sig);
+    assert.match(out, /^1\ta\n2\tb\n3\tc$/, `${offset}/${limit}`);
+  }
+  assert.equal(await runTool({ name: "read_file", path: "f.txt", offset: 2, limit: 1 }, dir, sig), "2\tb\n… [3 líneas en total; usa offset para seguir]");
+  fs.rmSync(dir, { recursive: true });
+});
+
+test("grep fallback hides sensitive files", { skip: process.platform === "win32" }, async (t) => {
+  const grep = ["/usr/bin/grep", "/bin/grep"].find((p) => fs.existsSync(p));
+  if (!grep) return t.skip("grep not found");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dots-grep-"));
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), "dots-bin-"));
+  fs.symlinkSync(grep, path.join(bin, "grep"));
+  const oldPath = process.env.PATH;
+  process.env.PATH = bin; // no rg -> grep fallback
+  t.after(() => { process.env.PATH = oldPath; fs.rmSync(dir, { recursive: true }); fs.rmSync(bin, { recursive: true }); });
+  for (const f of [".env", ".npmrc", "cert.p12", "visible.txt"]) fs.writeFileSync(path.join(dir, f), "NEEDLE=1\n");
+  const out = await runTool({ name: "search", pattern: "NEEDLE", path: "." }, dir, new AbortController().signal);
+  assert.match(out, /visible\.txt/);
+  assert.doesNotMatch(out, /\.env|\.npmrc|cert\.p12/);
 });

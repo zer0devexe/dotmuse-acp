@@ -15,8 +15,14 @@ export function sign(secret: string, id: string, ts: number, body: string): stri
   return "v1," + createHmac("sha256", secretKey(secret)).update(`${id}.${ts}.${body}`).digest("base64");
 }
 
-export function verifySignature(secret: string, id: string, ts: string | number, body: string, header: string): boolean {
-  const expected = Buffer.from(sign(secret, id, Number(ts), body));
+/** Verify a Standard Webhooks signature; rejects non-integer timestamps and ones outside ±maxAgeSec (default 300) of now. */
+export function verifySignature(secret: string, id: string, ts: string | number, body: string, header: string, opts?: { nowSec?: number; maxAgeSec?: number }): boolean {
+  const numTs = typeof ts === "string" && !/^\d+$/.test(ts) ? NaN : Number(ts);
+  if (!Number.isSafeInteger(numTs)) return false;
+  const now = opts?.nowSec ?? Math.floor(Date.now() / 1000);
+  const maxAge = opts?.maxAgeSec ?? 300;
+  if (Math.abs(now - numTs) > maxAge) return false;
+  const expected = Buffer.from(sign(secret, id, numTs, body));
   return header.split(" ").some((s) => {
     const b = Buffer.from(s);
     return b.length === expected.length && timingSafeEqual(b, expected);

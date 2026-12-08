@@ -22,3 +22,13 @@ test("T3 context handoff keeps only the new user message", () => {
   const raw = "Context handoff (delta_since_target_last_seen):\nProvider context handoff. Thread: x.\n\n[Historical user; ...]\nviejo\n\nUser message:\nhola";
   assert.equal(cleanPrompt(raw), "hola");
 });
+
+test("keeps literal harness XML and blank lines inside Markdown fences", () => {
+  const backticks = [
+    "````xml", "<user_request>literal</user_request>", "", "", "<context>example</context>",
+    "```", "<instructions>also literal</instructions>", "````",
+  ].join("\n");
+  const tildes = "~~~xml\n<runtime_info>example</runtime_info>\n~~~";
+  assert.equal(cleanPrompt(`<runtime_info>remove</runtime_info>\n${backticks}\n\n${tildes}`), `${backticks}\n\n${tildes}`);
+  assert.equal(cleanPrompt(`<user_request>\n${backticks}\n${tildes}\n</user_request>\n<context>remove</context>`), `${backticks}\n${tildes}`);
+});

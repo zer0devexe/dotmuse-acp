@@ -187,3 +187,27 @@ test("SharedSessionTracker detects session and cwd switches across instances", (
   t2.record("sess-b", "/proj/b");
   assert.equal(t1.didSwitch("sess-a", "/proj/a"), true);
 });
+
+test("aborting the last queued waiter keeps the active owner locked", async () => {
+  const lock = new KeyedLock();
+  const release = await lock.acquire("shared");
+  assert.ok(release);
+  const controller = new AbortController();
+  const aborted = lock.acquire("shared", controller.signal);
+  controller.abort();
+  assert.equal(await aborted, null);
+
+  let acquired = false;
+  const successor = lock.acquire("shared").then((unlock) => {
+    acquired = true;
+    unlock?.();
+  });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  try {
+    assert.equal(acquired, false);
+  } finally {
+    release();
+  }
+  await successor;
+  assert.equal(acquired, true);
+});

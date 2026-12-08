@@ -212,3 +212,78 @@ test("browser flags: profile, port, hidden window class only when not visible", 
   assert.ok(sharedBrowserArgs({ ...base, headless: true }).includes("--headless=new"));
   assert.equal(hidden.at(-1), "about:blank");
 });
+
+test("failed connect after launch kills spawned browser and removes CDP_FILE", async (t) => {
+  const profileDir = tmpProfile(t);
+  const w = fakeWorld();
+  let killed = false;
+  const deps: SharedBrowserDeps = {
+    ...w.deps,
+    spawnBrowser(exe, args) {
+      const child = w.deps.spawnBrowser(exe, args);
+      return { ...child, kill: () => { killed = true; child.kill(); } };
+    },
+    async connect() {
+      throw new Error("connect boom");
+    },
+  };
+  await assert.rejects(attachSharedBrowser(baseOpts(profileDir, deps)), /connect boom/);
+  assert.equal(killed, true, "spawned child must be killed when connect fails");
+  assert.equal(fs.existsSync(path.join(profileDir, CDP_FILE)), false, "CDP_FILE must be cleaned up");
+});
+
+test("release waits for Browser.close shutdown before removing CDP_FILE", async (t) => {
+  const profileDir = tmpProfile(t);
+  const w = fakeWorld();
+  let cdpStillUp = false;
+  const deps: SharedBrowserDeps = {
+    ...w.deps,
+    async connect(ws, timeoutMs) {
+      const browser = await w.deps.connect(ws, timeoutMs);
+      const origCdp = browser.newBrowserCDPSession.bind(browser);
+      (browser as any).newBrowserCDPSession = async () => {
+        const s = await origCdp();
+        return {
+          send: async (method: string) => {
+            if (method === "Browser.close") {
+              cdpStillUp = true;
+              setTimeout(() => { cdpStillUp = false; }, 35);
+            }
+            return s.send(method as any);
+          },
+        };
+      };
+      return browser;
+    },
+    async probeCdp(port, timeoutMs) {
+      if (cdpStillUp) return `ws://127.0.0.1:${PORT}/devtools/browser/closing`;
+      return w.deps.probeCdp(port, timeoutMs);
+    },
+  };
+
+  const h = await attachSharedBrowser({ ...baseOpts(profileDir, deps), closeWaitMs: 500 });
+  const t0 = Date.now();
+  await h.release();
+  const elapsed = Date.now() - t0;
+  assert.ok(elapsed >= 25, `expected release() to wait for CDP shutdown, took ${elapsed}ms`);
+  assert.equal(cdpStillUp, false);
+  assert.equal(fs.existsSync(path.join(profileDir, CDP_FILE)), false);
+});
+
+test("records headless/visible metadata in CDP_FILE and sets attachedHidden when attaching to a hidden browser", async (t) => {
+  const profileDir = tmpProfile(t);
+  const w = fakeWorld();
+  const first = await attachSharedBrowser({ ...baseOpts(profileDir, w.deps), headless: true, visible: false });
+  assert.equal(first.launched, true);
+  assert.equal(first.attachedHidden, false);
+  const info = JSON.parse(fs.readFileSync(path.join(profileDir, CDP_FILE), "utf8"));
+  assert.equal(info.headless, true);
+  assert.equal(info.visible, false);
+
+  const second = await attachSharedBrowser({ ...baseOpts(profileDir, w.deps), headless: false, visible: true });
+  assert.equal(second.launched, false);
+  assert.equal(second.attachedHidden, true);
+
+  await second.release();
+  await first.release();
+});

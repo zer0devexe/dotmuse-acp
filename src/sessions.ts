@@ -24,7 +24,9 @@ export class KeyedLock {
       if (released) return;
       released = true;
       release();
-      if (this.tails.get(key) === next) this.tails.delete(key);
+      void next.finally(() => {
+        if (this.tails.get(key) === next) this.tails.delete(key);
+      });
     };
 
     if (!signal) {

@@ -265,7 +265,7 @@ for (const configuredBy of ["environment", "config.json"]) {
     };`;
     const client = spawnAcpAgent({ env: {
       DOTS_BACKEND: "chatgpt", DOTS_TRANSPORT: configuredBy === "environment" ? "mcp-events" : undefined,
-      DOTS_TOOLS: "1", DOTS_MCP_TOOLS: "1", DOTS_IPC_TOKEN: "local-test-token",
+      DOTS_TOOLS: "1", DOTS_MCP_TOOLS: "1", DOTS_IPC_TOKEN: "local-test-token-1234567890",
       DOTS_DATA_DIR: stateDir, DOTS_CONFIG_DIR: stateDir,
       NODE_OPTIONS: `--import=data:text/javascript;base64,${Buffer.from(mockIpc).toString("base64")}`,
     } });

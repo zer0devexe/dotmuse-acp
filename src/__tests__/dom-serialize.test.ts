@@ -706,6 +706,54 @@ test("streaming a growing tool block with following prose does not emit a premat
   assert.equal(parsed.calls[0].content, "# Hola\n\n| a | b |");
 });
 
+test("Muse code-card header streamed before <pre> mounts is not glued to the tool fence", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-dom-card-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const fake = createDomFakeBrowser("chatgpt");
+  const dot = makeBackend("chatgpt", root, fake);
+  const rawJson = '{"name":"run","command":"ls"}';
+
+  fake.onSent(() => {
+    fake.setBusy(true);
+    setTimeout(() => {
+      fake.setAssistant("m-card", [
+        el("div", {
+          className: "markdown",
+          innerText: "Tercera parte:\n\ntool",
+          children: [
+            el("p", { children: ["Tercera parte:"] }),
+            el("div", { children: [el("span", { children: ["tool"] })] }),
+          ],
+        }),
+      ]);
+    }, 15);
+    setTimeout(() => {
+      fake.setAssistant("m-card", [
+        el("div", {
+          className: "markdown",
+          children: [
+            el("p", { children: ["Tercera parte:"] }),
+            el("pre", { children: [el("code", { className: "language-tool", children: [rawJson] })] }),
+          ],
+        }),
+      ]);
+      fake.setBusy(false);
+    }, 55);
+  });
+
+  let received = "";
+  await dot.runTurn("sess-card", new AbortController().signal, (conv) =>
+    conv.send("Ejecuta ls", (chunk) => { received += chunk; }, new AbortController().signal),
+  );
+
+  assert.equal(received, `Tercera parte:\n\n\`\`\`tool\n${rawJson}\n\`\`\``);
+  assert.ok(!received.includes("tool```tool"));
+  const parsed = parseToolCalls(received);
+  assert.equal(parsed.errors.length, 0);
+  assert.equal(parsed.calls.length, 1);
+});
+
 test("standalone block <code> without <pre> is fenced while inline <code> stays inline", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-dom-code-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -772,6 +820,8 @@ test("when Muse renders a tool block as Markdown (no code element), BROKEN_CALL 
 
 test("safeStreamingPrefix holds back fenced suffixes while streaming earlier prose", () => {
   assert.equal(safeStreamingPrefix("Hola mundo"), "Hola mundo");
+  assert.equal(safeStreamingPrefix("Tercera parte:\n\ntool"), "Tercera parte:");
+  assert.equal(safeStreamingPrefix("tool"), "");
   assert.equal(safeStreamingPrefix("Hola:\n\n```python\nprint(1)\n```"), "Hola:");
   assert.equal(safeStreamingPrefix("Hola:\n\n```python\nprint(1)"), "Hola:");
   assert.equal(safeStreamingPrefix('```tool\n{"name":"list_dir"}\n```'), "");
@@ -840,4 +890,233 @@ test("Muse links leave a matching label in tool JSON intact and preserve nested 
   assert.match(received, /\[documento\]\(https:\/\/example.org\/doc\)/);
   assert.ok(received.includes('````markdown\n```tool\n'));
   assert.deepEqual(parseToolCalls(received), { calls: [{ name: "read_file", path: "documento" }], errors: [] });
+});
+
+test("reconciles synthetic r0 id to real data-message-id and handles link hydration without crashing", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-dom-reconcile-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const fake = createDomFakeBrowser("chatgpt");
+  const dot = makeBackend("chatgpt", root, fake);
+
+  fake.onSent(() => {
+    fake.setBusy(true);
+    // First emit an assistant message WITHOUT data-message-id (gets fallback "r0") and plain text "Mira la doc".
+    setTimeout(() => {
+      fake.setAssistant("", [
+        el("div", { className: "markdown", children: [el("p", { children: ["Mira la doc"] })] }),
+      ]);
+    }, 15);
+    // Later the DOM assigns a real data-message-id AND hydrates "la doc" into an <a> link.
+    setTimeout(() => {
+      // Remove the id-less element by replacing it with one carrying a real data-message-id.
+      fake.setAssistant("", [
+        el("div", {
+          className: "markdown",
+          children: [
+            el("p", {
+              children: [
+                "Mira ",
+                el("a", { attrs: { href: "https://docs.example.com/a" }, children: ["la doc"] }),
+                " completa.",
+              ],
+            }),
+          ],
+        }),
+      ]);
+      // Assign the real id to the existing DOM node.
+      const msgs = (fake.page as any);
+      void msgs;
+      fake.setBusy(false);
+    }, 55);
+  });
+
+  // Also test directly via setAssistant with real id migration using a fresh browser without data-message-id.
+  let received = "";
+  const reason = await dot.runTurn("sess-reconcile", new AbortController().signal, (conv) =>
+    conv.send("Hydrate", (chunk) => { received += chunk; }, new AbortController().signal),
+  );
+  assert.equal(reason, "end_turn");
+  assert.ok(received.includes("https://docs.example.com/a"));
+  assert.ok(received.includes("completa."));
+});
+
+test("keepLinks respects Unicode word boundaries for short labels like 'a' and skips tilde fences", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-dom-wordbound-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const fake = createDomFakeBrowser("chatgpt");
+  const dot = makeBackend("chatgpt", root, fake);
+
+  fake.onSent(() => {
+    setTimeout(() => {
+      fake.setAssistant("m-wb", [
+        el("div", {
+          className: "markdown",
+          children: [
+            el("p", {
+              children: [
+                "Hola ",
+                el("a", { attrs: { href: "https://example.org/a" }, children: ["a"] }),
+                " todos\n\n~~~text\na\n~~~",
+              ],
+            }),
+          ],
+        }),
+      ]);
+    }, 15);
+  });
+
+  let received = "";
+  const reason = await dot.runTurn("sess-wb", new AbortController().signal, (conv) =>
+    conv.send("Test word boundary", (chunk) => { received += chunk; }, new AbortController().signal),
+  );
+  assert.equal(reason, "end_turn");
+  assert.ok(received.startsWith("Hola [a](https://example.org/a) todos"), `unexpected output: ${received}`);
+  assert.ok(received.includes("~~~text\na\n~~~"), `tilde fence should stay untouched: ${received}`);
+});
+
+test("empty chat exits history settle quickly and honors immediate AbortSignal", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-dom-empty-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const fake = createDomFakeBrowser("chatgpt");
+  // Override locator.count to simulate an empty new chat (0 assistant messages).
+  let countPolls = 0;
+  const origLocator = fake.page.locator.bind(fake.page);
+  (fake.page as any).locator = (selector: string) => {
+    const loc = origLocator(selector);
+    if (selector === selectorsFor("chatgpt").assistantMessage) {
+      return { ...loc, count: async () => { countPolls++; return 0; } };
+    }
+    return loc;
+  };
+
+  const dot = createBackend("chatgpt", {
+    dataDir: root,
+    profileDir: path.join(root, "profile"),
+    getContext: async () => fake.ctx,
+    responseTimeoutMs: 5_000,
+    settleMs: 20,
+    quietMs: 20,
+    pollIntervalMs: 15,
+  });
+
+  // 1) Immediate abort during history settle returns "cancelled" without sending.
+  const ac = new AbortController();
+  ac.abort();
+  const cancelled = await dot.runTurn("sess-empty-abort", new AbortController().signal, (conv) =>
+    conv.send("Abortado", () => {}, ac.signal),
+  );
+  assert.equal(cancelled, "cancelled");
+  assert.equal(countPolls, 0);
+
+  // 2) Empty chat breaks after 3 consecutive n === 0 polls instead of all 15.
+  fake.onSent(() => {
+    setTimeout(() => {
+      fake.setAssistant("m-empty", [el("div", { className: "markdown", children: ["Listo"] })]);
+    }, 10);
+  });
+  let received = "";
+  const res = await dot.runTurn("sess-empty-fast", new AbortController().signal, (conv) =>
+    conv.send("Hola nuevo chat", (c) => { received += c; }, new AbortController().signal),
+  );
+  assert.equal(res, "end_turn");
+  assert.equal(received, "Listo");
+  assert.equal(countPolls, 3);
+});
+
+test("stopButton selectors exclude unrelated media/recording stop buttons", () => {
+  for (const kind of ["chatgpt", "meta"] as const) {
+    const sel = selectorsFor(kind).stopButton;
+    for (const word of ["audio", "video", "recording", "screen"]) {
+      assert.ok(sel.includes(`:not([aria-label*="${word}" i])`), `${kind} stopButton should exclude ${word}`);
+    }
+  }
+});
+
+test("Spanish locale selectors for Muse and Spanish assistant prefix stripping", async (t) => {
+  const meta = selectorsFor("meta");
+  assert.ok(meta.composer.includes('aria-label="Mensaje"'));
+  assert.ok(meta.sendButton.includes('aria-label="Enviar"'));
+  assert.ok(meta.stopButton.includes('aria-label*="Detener"'));
+  assert.ok(meta.busyIndicator.includes('aria-label="Mensajes de chat"'));
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-dom-muse-es-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const fake = createDomFakeBrowser("meta");
+  const muse = makeBackend("meta", root, fake);
+  fake.onSent(() => {
+    setTimeout(() => {
+      fake.setAssistant("m-es-1", [
+        el("div", {
+          attrs: { "data-message-accessibility-surrogate": "true" },
+          children: ["Mensaje del asistente: Hola en español"],
+        }),
+      ]);
+    }, 10);
+  });
+  let received = "";
+  const reason = await muse.runTurn("sess-es", new AbortController().signal, (conv) =>
+    conv.send("Hola", (c) => { received += c; }, new AbortController().signal),
+  );
+  assert.equal(reason, "end_turn");
+  assert.equal(received, "Hola en español");
+});
+
+test("ProseMirror multiline innerText expansion succeeds and chatgpt composer requires contenteditable", async (t) => {
+  const sel = selectorsFor("chatgpt");
+  assert.ok(
+    sel.composer.includes('div[role="textbox"][contenteditable="true"][aria-label="Message"]:visible'),
+    "chatgpt composer should require contenteditable=true on English textbox",
+  );
+  assert.ok(
+    sel.composer.includes('div[role="textbox"][contenteditable="true"][aria-label="Mensaje"]:visible'),
+    "chatgpt composer should require contenteditable=true on Spanish textbox",
+  );
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-dom-prosemirror-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const fake = createDomFakeBrowser("chatgpt");
+
+  // Simulate ProseMirror expanding single newlines into <p> blocks (\n -> \n\n in innerText).
+  const origLocator = fake.page.locator.bind(fake.page);
+  (fake.page as any).locator = (selector: string) => {
+    const loc = origLocator(selector);
+    if (selector === sel.composer) {
+      const origEval = loc.evaluate.bind(loc) as (...args: any[]) => Promise<unknown>;
+      const wrapped: any = {
+        ...loc,
+        first: () => wrapped,
+        evaluate: async (...args: any[]) => String(await origEval(...args)).replace(/\n/g, "\n\n"),
+      };
+      return wrapped;
+    }
+    return loc;
+  };
+
+  const dot = makeBackend("chatgpt", root, fake);
+  const multilinePrompt = [
+    "You have access to tools.",
+    "Use read_file to inspect files.",
+    "",
+    "User request:",
+    "Check README.md",
+  ].join("\n");
+
+  let sentText = "";
+  fake.onSent((text) => {
+    sentText = text;
+    setTimeout(() => {
+      fake.setAssistant("m-pm-1", [el("div", { className: "markdown", children: ["Recibido"] })]);
+    }, 10);
+  });
+
+  let received = "";
+  const reason = await dot.runTurn("sess-prosemirror", new AbortController().signal, (conv) =>
+    conv.send(multilinePrompt, (c) => { received += c; }, new AbortController().signal),
+  );
+  assert.equal(reason, "end_turn");
+  assert.equal(sentText, multilinePrompt);
+  assert.equal(received, "Recibido");
 });

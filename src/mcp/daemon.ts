@@ -3,9 +3,11 @@ import fs from "node:fs";
 import { CONFIG_DIR } from "../paths.js";
 import path from "node:path";
 import { randomBytes, randomUUID } from "node:crypto";
+import dns from "node:dns";
+import net from "node:net";
 import { deliver, safeEqual, secretKey, verifyCallback } from "./webhook.js";
 import { log } from "../log.js";
-import { DEBUG, ensurePrivateDir, writePrivateFile } from "../secure.js";
+import { DEBUG, chmodQuiet, ensurePrivateDir, writePrivateFile } from "../secure.js";
 import { DELEGATE_TOOLS, PROJECT_TOOLS, ToolSessions } from "./tool-sessions.js";
 import { TOOLS_ENABLED } from "../tools.js";
 
@@ -35,17 +37,34 @@ const REPLY_TOOL = {
 };
 
 export type Subscription = { id: string; name: string; arguments: unknown; url: string; secret: string; expiresAt: number | null };
-export type DaemonOptions = { token: string; ipcToken?: string; stateDir: string; mcpPort: number; ipcPort: number; host?: string; verifyTimeoutMs?: number; retryBaseMs?: number; permissionTimeoutMs?: number };
+export type DaemonOptions = { token: string; ipcToken?: string; stateDir: string; mcpPort: number; ipcPort: number; host?: string; verifyTimeoutMs?: number; retryBaseMs?: number; permissionTimeoutMs?: number; turnTimeoutMs?: number };
 
 class RpcError extends Error { constructor(public code: number, msg: string, public data?: unknown) { super(msg); } }
 
 /** Read a secret file in `dir` (0600) or create it with a random value. */
 function loadOrCreateSecret(dir: string, name: string): { token: string; created: boolean } {
   const f = path.join(dir, name);
-  try { const t = fs.readFileSync(f, "utf8").trim(); if (t) return { token: t, created: false }; } catch {}
+  const read = () => {
+    try {
+      const t = fs.readFileSync(f, "utf8").trim();
+      if (t) { chmodQuiet(f, 0o600); return t; }
+    } catch {}
+    return "";
+  };
+  const existing = read();
+  if (existing) return { token: existing, created: false };
   ensurePrivateDir(dir);
   const token = randomBytes(24).toString("base64url");
-  writePrivateFile(f, token + "\n");
+  try {
+    fs.writeFileSync(f, token + "\n", { flag: "wx", mode: 0o600 });
+  } catch (e: any) {
+    if (e?.code !== "EEXIST") throw e;
+    // Another process created it first: converge on its token (or overwrite an empty file).
+    const other = read();
+    if (other) return { token: other, created: false };
+    writePrivateFile(f, token + "\n");
+  }
+  chmodQuiet(f, 0o600);
   return { token, created: true };
 }
 
@@ -63,7 +82,12 @@ export function loadOrCreateToken(dir = CONFIG_DIR): { token: string; created: b
 
 /** Token that local dots-acp agents send to the daemon's IPC port (Authorization: Bearer). */
 export function loadOrCreateIpcToken(dir = CONFIG_DIR): string {
-  return process.env.DOTS_IPC_TOKEN || loadOrCreateSecret(dir, "ipc-token").token;
+  const configured = process.env.DOTS_IPC_TOKEN;
+  if (configured) {
+    if (configured.trim().length < MIN_MCP_TOKEN_LENGTH) throw new Error(`DOTS_IPC_TOKEN debe contener un token de al menos ${MIN_MCP_TOKEN_LENGTH} caracteres.`);
+    return configured;
+  }
+  return loadOrCreateSecret(dir, "ipc-token").token;
 }
 
 function readBody(req: http.IncomingMessage, max = 1 << 20): Promise<string> {
@@ -75,6 +99,30 @@ function readBody(req: http.IncomingMessage, max = 1 << 20): Promise<string> {
   });
 }
 
+function ipv4Blocked(ip: string): boolean {
+  const [a, b] = ip.split(".").map(Number);
+  return a === 127 || a === 0 || a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254);
+}
+
+/** Loopback, private (RFC1918/ULA) and link-local addresses a callback must not target. */
+export function isBlockedAddress(host: string): boolean {
+  let h = host.toLowerCase().replace(/^\[|\]$/g, "");
+  if (h === "localhost" || h.endsWith(".localhost")) return true;
+  const v = net.isIP(h);
+  if (v === 4) return ipv4Blocked(h);
+  if (v === 6) {
+    const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(h);
+    if (mapped) return ipv4Blocked(mapped[1]);
+    if (/^::ffff:[0-9a-f]{1,4}:[0-9a-f]{1,4}$/.test(h)) {
+      const [hi, lo] = h.slice(7).split(":").map((x) => parseInt(x, 16));
+      return ipv4Blocked(`${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`);
+    }
+    if (h === "::1" || h === "::") return true;
+    return /^f[cd][0-9a-f]{0,2}:/.test(h) || /^fe[89ab][0-9a-f]?:/.test(h);
+  }
+  return false;
+}
+
 type Waiter = (msg: { text: string; done: boolean }) => void;
 
 export class Daemon {
@@ -84,11 +132,14 @@ export class Daemon {
   private ipc?: http.Server;
   private subsFile: string;
   private readonly tools: ToolSessions;
+  private readonly turnTimeoutMs: number;
   readonly ipcToken: string;
   constructor(private o: DaemonOptions) {
     this.ipcToken = o.ipcToken ?? loadOrCreateIpcToken(o.stateDir);
     const timeout = o.permissionTimeoutMs ?? Number(process.env.DOTS_MCP_PERMISSION_TIMEOUT_MS);
     this.tools = new ToolSessions(Number.isSafeInteger(timeout) && timeout > 0 && timeout <= 2_147_483_647 ? timeout : 90_000);
+    const turn = o.turnTimeoutMs ?? Number(process.env.DOTS_TURN_TIMEOUT_MS);
+    this.turnTimeoutMs = Number.isSafeInteger(turn) && turn > 0 && turn <= 2_147_483_647 ? turn : 10 * 60_000;
     this.subsFile = path.join(o.stateDir, "subscriptions.json");
     try {
       for (const s of JSON.parse(fs.readFileSync(this.subsFile, "utf8")) as Subscription[]) this.subs.set(s.id, s);
@@ -100,9 +151,17 @@ export class Daemon {
     writePrivateFile(this.subsFile, JSON.stringify([...this.subs.values()], null, 2));
   }
 
-  activeSubs(): Subscription[] {
+  /** Drop expired subscriptions from memory and disk. */
+  private pruneExpired() {
     const now = Date.now();
-    return [...this.subs.values()].filter((s) => s.name === "t3.prompt" && (s.expiresAt === null || s.expiresAt > now));
+    let removed = false;
+    for (const [id, s] of this.subs) if (s.expiresAt !== null && s.expiresAt <= now) { this.subs.delete(id); removed = true; }
+    if (removed) this.persist();
+  }
+
+  activeSubs(): Subscription[] {
+    this.pruneExpired();
+    return [...this.subs.values()].filter((s) => s.name === "t3.prompt");
   }
 
   async start(): Promise<{ mcpPort: number; ipcPort: number }> {
@@ -205,7 +264,19 @@ export class Daemon {
     const d = p.delivery ?? {};
     if (d.mode !== "webhook" || typeof d.url !== "string") throw new RpcError(-32602, "delivery.mode must be webhook with a url");
     try { secretKey(d.secret); } catch (e: any) { throw new RpcError(-32602, e.message); }
+    let parsed: URL;
+    try { parsed = new URL(d.url); } catch { throw new RpcError(-32602, "callback url is invalid"); }
     if (!d.url.startsWith("https://") && !process.env.DOTS_ALLOW_HTTP_CALLBACK) throw new RpcError(-32602, "callback url must be https");
+    if (!process.env.DOTS_ALLOW_HTTP_CALLBACK) {
+      const host = parsed.hostname.replace(/^\[|\]$/g, "");
+      if (isBlockedAddress(host)) throw new RpcError(-32602, "callback url must not target a loopback, private or link-local address");
+      if (!net.isIP(host)) {
+        let addrs: { address: string }[] = [];
+        try { addrs = await dns.promises.lookup(host, { all: true }); } catch {} // unreachable: verifyCallback reports it
+        if (addrs.some((a) => isBlockedAddress(a.address))) throw new RpcError(-32602, "callback url resolves to a loopback, private or link-local address");
+      }
+    }
+    this.pruneExpired();
     const existing = [...this.subs.values()].find((s) => s.name === p.name && s.url === d.url);
     const id = existing?.id ?? "sub_" + randomUUID();
     if (!existing || existing.secret !== d.secret) {
@@ -251,17 +322,44 @@ export class Daemon {
     if (!p || typeof p !== "object" || Array.isArray(p)) { res.writeHead(400).end(); return; }
     if (req.url?.startsWith("/tools/") && TOOLS_ENABLED) return this.handleToolIpc(req.url, p, res);
     if (req.url !== "/prompt") { res.writeHead(404).end(); return; }
+    if (!(typeof p.sessionId === "string" && p.sessionId && typeof p.turnId === "string" && p.turnId && typeof p.text === "string")) {
+      res.writeHead(400, { "content-type": "application/json" }).end(JSON.stringify({ error: "sessionId, turnId y text deben ser cadenas no vacías." }));
+      return;
+    }
     const key = `${p.sessionId}/${p.turnId}`;
+    if (this.waiters.has(key)) {
+      res.writeHead(409, { "content-type": "application/json" }).end(JSON.stringify({ error: "Ya hay un turno pendiente con ese sessionId/turnId." }));
+      return;
+    }
     res.writeHead(200, { "content-type": "application/x-ndjson" });
     if (!this.activeSubs().length) {
       res.end(JSON.stringify({ error: "No hay ninguna suscripción activa a t3.prompt. ¿Está el conector MCP añadido y conectado a tu DotA.Y. en ChatGPT?" }) + "\n");
       return;
     }
-    const cleanup = () => this.waiters.delete(key);
-    this.waiters.set(key, (m) => { res.write(JSON.stringify(m) + "\n"); if (m.done) { cleanup(); res.end(); } });
+    res.flushHeaders();
+    let timer: NodeJS.Timeout | undefined;
+    const cleanup = () => {
+      if (timer) { clearTimeout(timer); timer = undefined; }
+      if (this.waiters.get(key) === waiter) this.waiters.delete(key);
+    };
+    const arm = () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        if (this.waiters.get(key) !== waiter) return;
+        cleanup();
+        if (!res.writableEnded) res.end(JSON.stringify({ error: "Tiempo de espera agotado esperando respuesta de ChatGPT." }) + "\n");
+      }, this.turnTimeoutMs);
+      timer.unref();
+    };
+    const waiter: Waiter = (m) => {
+      res.write(JSON.stringify(m) + "\n");
+      if (m.done) { cleanup(); res.end(); } else arm();
+    };
+    this.waiters.set(key, waiter);
+    arm();
     res.on("close", cleanup);
     const n = await this.emitPrompt({ sessionId: p.sessionId, turnId: p.turnId, text: p.text });
-    if (!n && this.waiters.has(key)) { cleanup(); res.end(JSON.stringify({ error: "No se pudo entregar el evento t3.prompt a ChatGPT (ver logs del daemon)." }) + "\n"); }
+    if (!n && this.waiters.get(key) === waiter) { cleanup(); res.end(JSON.stringify({ error: "No se pudo entregar el evento t3.prompt a ChatGPT (ver logs del daemon)." }) + "\n"); }
   }
 
   private async handleToolIpc(url: string, p: any, res: http.ServerResponse) {
