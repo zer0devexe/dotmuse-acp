@@ -49,9 +49,9 @@ Variables opcionales del daemon:
 
 ## 2. Túnel HTTPS con Cloudflare (`cloudflared`)
 
-El daemon MCP admite hasta 16 KiB y 100 campos de cabecera, y hasta 1 MiB de cuerpo por petición. Aplica un plazo de lectura de 10 segundos a las cabeceras y otro de 10 segundos al cuerpo. Cada cliente dispone de 120 peticiones por minuto, incluidas las que tengan un token inválido. Al superar la cuota, el servidor devuelve `429` con `Retry-After`.
+El daemon MCP admite hasta 16 KiB y 100 campos de cabecera, y hasta 1 MiB de cuerpo por petición. Aplica un plazo de lectura de 10 segundos a las cabeceras y otro de 10 segundos al cuerpo. El daemon admite 30 peticiones por minuto y por IP sin token o con un token inválido. Al superar esa cuota, devuelve `429` con `Retry-After`. Las peticiones con token válido quedan exentas de la cuota por IP y siguen sujetas a los límites de cabeceras y cuerpo.
 
-Si `cloudflared` se ejecuta en el mismo equipo, mantén el origen MCP en loopback y configura `DOTS_MCP_TRUST_LOCAL_TUNNEL=1` en el entorno de `dots-acp serve` para aplicar la cuota a cada IP pública. Habilítalo cuando solo proxies de confianza puedan reenviar tráfico a ese puerto desde loopback. El daemon usa la IP de la conexión para peticiones de otros orígenes y para cabeceras `CF-Connecting-IP` ausentes o inválidas. Con la opción desactivada, todo el tráfico de un túnel local comparte la cuota de su IP de loopback.
+Si `cloudflared` se ejecuta en el mismo equipo, mantén el origen MCP en loopback y configura `DOTS_MCP_TRUST_LOCAL_TUNNEL=1` en el entorno de `dots-acp serve` para aplicar la cuota a cada IP pública. Habilítalo cuando solo proxies de confianza puedan reenviar tráfico a ese puerto desde loopback. El daemon usa la IP de la conexión para peticiones de otros orígenes y para cabeceras `CF-Connecting-IP` ausentes o inválidas. Con la opción desactivada, todo el tráfico sin autenticar de un túnel local comparte la cuota de su IP de loopback.
 
 ### Opción A — Quick Tunnel (rápido o pruebas)
 

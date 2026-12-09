@@ -21,7 +21,7 @@ const MAX_MCP_HEADER_BYTES = 16 << 10;
 const MAX_MCP_HEADERS = 100;
 const MCP_READ_TIMEOUT_MS = 10_000;
 const RATE_WINDOW_MS = 60_000;
-const RATE_REQUESTS = 120;
+const UNAUTHENTICATED_REQUESTS_PER_WINDOW = 30;
 const MAX_RATE_CLIENTS = 4096;
 const LOOPBACK = new net.BlockList();
 LOOPBACK.addSubnet("127.0.0.0", 8);
@@ -297,7 +297,7 @@ export class Daemon {
     return url.pathname === "/mcp" && auth.startsWith("Bearer ") && safeEqual(auth.slice(7), this.o.token);
   }
 
-  private rateRetryAfter(req: http.IncomingMessage): number {
+  private unauthenticatedRetryAfter(req: http.IncomingMessage): number {
     const now = performance.now();
     if (now - this.rateWindowStart >= RATE_WINDOW_MS) {
       this.rateWindowStart = now;
@@ -305,7 +305,7 @@ export class Daemon {
     }
     const client = mcpClientIp(req, this.trustLocalTunnel);
     const count = this.rateClients.get(client);
-    if (count === RATE_REQUESTS || (count === undefined && this.rateClients.size >= MAX_RATE_CLIENTS)) {
+    if (count === UNAUTHENTICATED_REQUESTS_PER_WINDOW || (count === undefined && this.rateClients.size >= MAX_RATE_CLIENTS)) {
       return Math.ceil((this.rateWindowStart + RATE_WINDOW_MS - now) / 1000);
     }
     this.rateClients.set(client, (count ?? 0) + 1);
@@ -316,9 +316,12 @@ export class Daemon {
     const reject = (status: number, headers: Record<string, string> = {}) =>
       res.writeHead(status, { ...headers, connection: "close" }).end();
     if (req.rawHeaders.length > 2 * MAX_MCP_HEADERS) { reject(431); return; }
-    const retryAfter = this.rateRetryAfter(req);
-    if (retryAfter) { reject(429, { "retry-after": String(retryAfter) }); return; }
-    if (!this.authorized(req)) { reject(401); return; }
+    if (!this.authorized(req)) {
+      const retryAfter = this.unauthenticatedRetryAfter(req);
+      if (retryAfter) reject(429, { "retry-after": String(retryAfter) });
+      else reject(401);
+      return;
+    }
     if (req.method !== "POST") { reject(405, { allow: "POST" }); return; }
     if (req.headers.expect && !(Number(req.headers["content-length"]) > MAX_MCP_BODY_BYTES)) res.writeContinue();
     let msg: any;

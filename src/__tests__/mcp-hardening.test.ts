@@ -83,26 +83,35 @@ test("MCP times out trickling headers and bodies without interrupting RPC execut
 
 test("MCP limits unauthenticated traffic per peer and ignores forwarded IPs by default", async (t) => {
   const { url } = await start(t);
-  for (let i = 0; i < 120; i++) {
+  for (let i = 0; i < 30; i++) {
     const response = await fetch(url + "-wrong", { method: "POST", headers: { "cf-connecting-ip": `192.0.2.${i + 1}` } });
     assert.equal(response.status, 401);
   }
-  const response = await fetch(url, { method: "POST", body: ping });
+  const response = await fetch(new URL("/mcp", url), {
+    method: "POST", headers: { authorization: "Bearer wrong-token" },
+  });
   assert.equal(response.status, 429);
   assert.match(response.headers.get("retry-after") ?? "", /^\d+$/);
+
+  for (const [endpoint, headers] of [
+    [url, undefined],
+    [new URL("/mcp", url), { authorization: "Bearer test-token" }],
+  ] as const) {
+    const valid = await fetch(endpoint, { method: "POST", headers, body: ping });
+    assert.equal(valid.status, 200);
+    assert.deepEqual(await valid.json(), { jsonrpc: "2.0", id: 1, result: {} });
+  }
 });
 
 test("MCP separates clients behind an enabled local tunnel and rejects ambiguous forwarded IPs", async (t) => {
   const { url } = await start(t, { trustLocalTunnel: true });
-  for (let i = 0; i < 120; i++) {
-    const response = await fetch(url, { method: "POST", headers: { "cf-connecting-ip": "2001:0db8::1" }, body: ping });
-    assert.equal(response.status, 200);
-    await response.text();
+  for (let i = 0; i < 30; i++) {
+    const response = await fetch(url + "-wrong", { method: "POST", headers: { "cf-connecting-ip": "2001:0db8::1" } });
+    assert.equal(response.status, 401);
   }
-  for (const [ip, status] of [["2001:db8::1", 429], ["192.0.2.1", 200], ["2001:db8::1, 2001:db8::1", 200]] as const) {
-    const response = await fetch(url, { method: "POST", headers: { "cf-connecting-ip": ip }, body: ping });
+  for (const [ip, status] of [["2001:db8::1", 429], ["192.0.2.1", 401], ["2001:db8::1, 2001:db8::1", 401]] as const) {
+    const response = await fetch(url + "-wrong", { method: "POST", headers: { "cf-connecting-ip": ip } });
     assert.equal(response.status, status);
-    await response.text();
   }
 });
 
@@ -110,9 +119,9 @@ test("MCP ignores forwarded IPs from a non-loopback peer even with tunnel trust 
   const host = Object.values(os.networkInterfaces()).flat().find((ip) => ip?.family === "IPv4" && !ip.internal)?.address;
   if (!host) { t.skip("No non-loopback IPv4 interface"); return; }
   const { url } = await start(t, { host, trustLocalTunnel: true });
-  for (let i = 0; i <= 120; i++) {
+  for (let i = 0; i <= 30; i++) {
     const response = await fetch(url + "-wrong", { method: "POST", headers: { "cf-connecting-ip": `192.0.2.${i + 1}` } });
-    assert.equal(response.status, i === 120 ? 429 : 401);
+    assert.equal(response.status, i === 30 ? 429 : 401);
   }
 });
 
