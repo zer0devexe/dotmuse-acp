@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { parseToolCalls, toolProseStream, runTool, needsPermission, resolveInside, SENSITIVE_GLOBS, toolTitle, formatResults } from "../tools.js";
+import { parseToolCalls, toolProseStream, runTool, needsPermission, resolveInside, SENSITIVE_GLOBS, toolTitle, formatResults, TOOL_PROCESS_GRACE_MS } from "../tools.js";
 
 test("parses tool blocks and reports bad JSON", () => {
   const { calls, errors } = parseToolCalls('hola\n```tool\n{"name":"read_file","path":"a"}\n```\n```tool\n{oops}\n```');
@@ -316,5 +316,8 @@ test("runTool run captures exit code, truncates huge output and cancels running 
   setTimeout(() => ac.abort(), 50);
   const cancelled = await running;
   assert.match(cancelled, /cancelado/);
+  // The group's descendants can outlive the leader briefly; wait for the cleanup, well within the grace period.
+  const deadline = Date.now() + TOOL_PROCESS_GRACE_MS - 500;
+  while (pendingKills.size > 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 10));
   assert.equal(pendingKills.size, 0, "exited process group should clean up its pending kill hook");
 });
