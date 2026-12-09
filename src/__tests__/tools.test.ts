@@ -178,3 +178,16 @@ test("grep fallback hides sensitive files", { skip: process.platform === "win32"
   assert.match(out, /visible\.txt/);
   assert.doesNotMatch(out, /\.env|\.npmrc|cert\.p12/);
 });
+
+test("search and directory listing honor sensitive paths after resolution", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dots-tools-sensitive-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(dir, "secrets"));
+  fs.writeFileSync(path.join(dir, "secrets", "entry.txt"), "example");
+  fs.symlinkSync(path.join(dir, "secrets"), path.join(dir, "alias"), "junction");
+  const signal = new AbortController().signal;
+  assert.match(await runTool({ name: "list_dir", path: "alias" }, dir, signal), /^error:/);
+  assert.match(await runTool({ name: "search", path: "alias", pattern: "example" }, dir, signal), /^error:/);
+  assert.equal(needsPermission({ name: "search", path: "secrets" }), true);
+  assert.match(await runTool({ name: "list_dir", path: "secrets" }, dir, signal), /entry\.txt/);
+});

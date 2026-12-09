@@ -137,4 +137,5 @@ export async function* promptViaDaemon(
       }
     }
   } catch (e: any) { if (signal.aborted) return; throw e; }
+  if (!signal.aborted) throw new Error("El daemon cerró el flujo de respuesta antes de finalizar el turno.");
 }

@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from "node:timers/promises";
 import path from "node:path";
 import fs from "node:fs";
 import { Readable, Writable, PassThrough } from "node:stream";
@@ -80,11 +81,10 @@ async function fakeTurn(
   signal: AbortSignal,
   opts?: SendOptions,
 ): Promise<"end_turn" | "cancelled"> {
-  const sleepAbortable = (ms: number) =>
-    new Promise<void>((r) => {
-      const t = setTimeout(r, ms);
-      signal.addEventListener("abort", () => { clearTimeout(t); r(); }, { once: true });
-    });
+  const sleepAbortable = async (ms: number) => {
+    try { await sleep(ms, undefined, { signal }); }
+    catch (e) { if (!signal.aborted) throw e; }
+  };
   const { reply, delay: stepDelay = 0 } = typeof text === "string" ? { reply: text } : text;
   const delay = Number(process.env.DOTS_ACP_FAKE_DELAY_MS ?? 0) + stepDelay;
   if (delay > 0) await sleepAbortable(delay);

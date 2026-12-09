@@ -69,6 +69,8 @@ export type DelegateDeps = {
 };
 
 const ACTIVE: DelegateState[] = ["queued", "running"];
+// A terminated delegation still occupies a slot until its runner releases resources.
+const running = new WeakSet<Delegation>();
 const isActive = (d: Delegation) => ACTIVE.includes(d.state);
 const seconds = (ms: number) => (ms < 60_000 ? `${Math.max(1, Math.round(ms / 1000))} s` : `${Math.round(ms / 60_000)} min`);
 
@@ -156,7 +158,7 @@ function waitFor(d: Delegation, signal: AbortSignal): Promise<void> {
 }
 
 function prune(host: DelegationHost) {
-  const finished = [...host.delegations.values()].filter((d) => !isActive(d) && d.collected === true);
+  const finished = [...host.delegations.values()].filter((d) => !isActive(d) && !running.has(d) && d.collected === true);
   for (const d of finished.slice(0, Math.max(0, host.delegations.size - MAX_KEPT + 1))) host.delegations.delete(d.id);
 }
 
@@ -171,6 +173,7 @@ function start(host: DelegationHost, target: DelegateTarget, task: string, deps:
   const timeout = AbortSignal.timeout(timeoutMs);
   const signal = AbortSignal.any([d.abort.signal, timeout]);
   const onTimeout = () => settle("timeout");
+  const onCancel = () => settle("cancelled");
   function settle(state: Exclude<DelegateState, "queued" | "running">, output = "", error?: string) {
     if (!isActive(d)) return;
     d.state = state;
@@ -178,10 +181,13 @@ function start(host: DelegationHost, target: DelegateTarget, task: string, deps:
     if (error !== undefined) d.error = error;
     d.endedAt = Date.now();
     timeout.removeEventListener("abort", onTimeout);
+    d.abort.signal.removeEventListener("abort", onCancel);
     resolveDone();
   }
   timeout.addEventListener("abort", onTimeout, { once: true });
+  d.abort.signal.addEventListener("abort", onCancel, { once: true });
   host.delegations.set(d.id, d);
+  running.add(d);
   void (async () => {
     try {
       const r = await deps.run(d, signal, {
@@ -196,12 +202,15 @@ function start(host: DelegationHost, target: DelegateTarget, task: string, deps:
     } catch (e: any) {
       if (d.abort.signal.aborted) settle("cancelled");
       else settle("failed", "", String(e?.message ?? e));
+    } finally {
+      running.delete(d);
     }
   })();
   return d;
 }
 
 async function delegate(host: DelegationHost, call: ToolCall, signal: AbortSignal, deps: DelegateDeps): Promise<string> {
+  if (signal.aborted) return "error: turno cancelado";
   if (host.depth >= MAX_DELEGATE_DEPTH) {
     return "error: estás haciendo un encargo de otro asistente y un encargado no puede delegar (profundidad máxima 1). Hazlo tú o explica en tu respuesta qué falta.";
   }
@@ -210,7 +219,7 @@ async function delegate(host: DelegationHost, call: ToolCall, signal: AbortSigna
   const task = typeof call.task === "string" ? call.task.trim() : "";
   if (!task) return `error: "task" debe ser un texto con la tarea`;
   const wait = call.wait !== false && call.wait !== "false";
-  const active = [...host.delegations.values()].filter(isActive);
+  const active = [...host.delegations.values()].filter((d) => running.has(d));
   const max = deps.maxActive ?? MAX_ACTIVE_DELEGATIONS;
   if (active.length >= max) {
     return `error: ya hay ${active.length} encargos en marcha (${active.map((d) => `${d.id} → ${d.name}`).join(", ")}); el máximo es ${max}. Espera a que acabe uno con delegate_status {"id", "wait": true}.`;
@@ -231,8 +240,6 @@ async function delegate(host: DelegationHost, call: ToolCall, signal: AbortSigna
       return `Encargo ${d.id} enviado a ${d.name}. Sigue con lo tuyo y recoge el resultado con delegate_status {"id": "${d.id}", "wait": true} antes de dar tu respuesta final. Si terminas antes, dots-acp esperará a que acabe y te enviará el resultado para que lo integres y lo verifiques.`;
     }
     await waitFor(d, signal);
-    // Cancelled along with this turn: let it settle so the answer says so.
-    if (isActive(d) && d.abort.signal.aborted) await Promise.race([d.done, new Promise((r) => setTimeout(r, 2000).unref())]);
     return isActive(d)
       ? `error: dejaste de esperar al encargo ${d.id}, pero ${d.name} sigue trabajando. Recógelo con delegate_status {"id": "${d.id}", "wait": true}.`
       : report(d, deps.timeoutMs);
