@@ -679,3 +679,22 @@ test("cancellation during resend preparation leaves the original send as the onl
   ), "cancelled");
   assert.equal(fake.userCount(), 1);
 });
+
+test("flushes a complete correction when the DOM rewrites text already streamed", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-rewrite-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const fake = createStreamableFakeBrowser();
+  const dot = quickBackend(fake, root);
+  fake.onSent(() => fake.pushAssistant("reply", "Consulta README para los pasos."));
+  const signal = new AbortController().signal;
+  const chunks: string[] = [];
+  const finalReply = "Consulta [README](https://example.com/readme) para los pasos.";
+  const reason = await dot.runTurn("sess-rewrite", signal, (conv) =>
+    conv.send("¿Dónde están los pasos?", (chunk) => {
+      chunks.push(chunk);
+      if (chunks.length === 1) fake.pushAssistant("reply", finalReply);
+    }, signal),
+  );
+  assert.equal(reason, "end_turn");
+  assert.deepEqual(chunks, ["Consulta README para los pasos.", `\n\n${finalReply}`]);
+});

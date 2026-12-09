@@ -323,6 +323,10 @@ describe("dots-acp ACP stdio conformance (DOTS_ACP_FAKE=1)", () => {
 
       // Switch s2 to Muse: s1 (Dot) and s2 (Muse) both complete cleanly with isolated session updates.
       await client.call("session/set_config_option", { sessionId: s2, configId: "model", value: "muse" });
+      assert.equal((await client.call("session/resume", { sessionId: s2, cwd: tmpdir(), mcpServers: [] })).models.currentModelId, "muse");
+      assert.deepEqual(await client.call("session/set_model", { sessionId: s1, modelId: "muse" }), {});
+      assert.equal((await client.call("session/resume", { sessionId: s1, cwd: tmpdir(), mcpServers: [] })).models.currentModelId, "muse");
+      await client.call("session/set_model", { sessionId: s1, modelId: "dot" });
       const idx2 = client.notifications.length;
       const [resDot, resMuse] = await Promise.all([
         client.call("session/prompt", { sessionId: s1, prompt: [{ type: "text", text: "Para Dot" }] }),

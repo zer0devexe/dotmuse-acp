@@ -1,24 +1,49 @@
 import fs from "node:fs";
-import { LOG_FILE as file } from "./paths.js";
-import path from "node:path";
-import { chmodQuiet, ensurePrivateDir } from "./secure.js";
+import { LOG_FILE } from "./paths.js";
+import { chmodQuiet } from "./secure.js";
+import { acquireFileLock } from "./sessions.js";
 
-// stdout is the ACP channel: log to stderr, plus a local file for debugging
-// Override the file with DOTS_LOG_FILE or disable it with DOTS_LOG_FILE=0.
-// The file is created 0600 (owner only). Callers keep sensitive content out unless DOTS_DEBUG=1.
-let prepared = false;
+const MAX_LOG_BYTES = 5 * 1024 * 1024;
 
-export const log = (...a: unknown[]) => {
-  console.error("[dots-acp]", ...a);
-  if (file === "0") return;
-  try {
-    const line = `${new Date().toISOString()} [${process.pid}] ${a.map((x) => (typeof x === "string" ? x : String(x))).join(" ")}\n`;
-    if (!prepared) {
-      ensurePrivateDir(path.dirname(file));
-      fs.appendFileSync(file, "", { mode: 0o600 });
-      chmodQuiet(file, 0o600);
-      prepared = true;
-    }
-    fs.appendFileSync(file, line, { mode: 0o600 });
-  } catch {}
+export function createFileLogger(file: string, maxBytes = MAX_LOG_BYTES) {
+  let pending = Promise.resolve();
+  const marker = "…\n";
+  const markerBytes = Buffer.byteLength(marker);
+
+  return (line: string): Promise<void> => {
+    if (file === "0") return pending;
+    // Serialize the size check, rotation and append across ACP processes and the MCP daemon.
+    pending = pending.then(async () => {
+      const unlock = await acquireFileLock(`${file}.lock`, AbortSignal.timeout(1000));
+      if (!unlock) return;
+      try {
+        const bytes = Buffer.from(line);
+        const record = bytes.length > maxBytes
+          ? Buffer.from(new TextDecoder().decode(bytes.subarray(0, maxBytes - markerBytes), { stream: true }) + marker)
+          : bytes;
+        const size = fs.statSync(file, { throwIfNoEntry: false })?.size ?? 0;
+        if (size > 0 && size + record.length > maxBytes) {
+          chmodQuiet(file, 0o600);
+          fs.renameSync(file, `${file}.1`);
+        }
+        fs.appendFileSync(file, record, { mode: 0o600 });
+        chmodQuiet(file, 0o600);
+      } finally {
+        unlock();
+      }
+    }).catch(() => {});
+    return pending;
+  };
+}
+
+const write = createFileLogger(LOG_FILE);
+let pending = Promise.resolve();
+export const flushLog = () => pending;
+
+// stdout is the ACP channel. Log to stderr and, unless disabled, to a private local file.
+export const log = (...args: unknown[]) => {
+  console.error("[dots-acp]", ...args);
+  if (LOG_FILE === "0") return;
+  const line = `${new Date().toISOString()} [${process.pid}] ${args.map(String).join(" ")}\n`;
+  pending = write(line);
 };

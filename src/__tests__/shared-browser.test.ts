@@ -147,6 +147,26 @@ test("a registered but dead browser is relaunched", async (t) => {
   await h.release();
 });
 
+test("skips the stale CDP endpoint of a dead detached process", async (t) => {
+  const profileDir = tmpProfile(t);
+  const w = fakeWorld();
+  const stale = `ws://127.0.0.1:${PORT}/devtools/browser/stale`;
+  fs.mkdirSync(profileDir, { recursive: true });
+  fs.writeFileSync(path.join(profileDir, CDP_FILE), JSON.stringify({
+    port: PORT, ws: stale, detached: true, pid: 2 ** 31 - 1,
+  }));
+  const connect = w.deps.connect;
+  const attempts: string[] = [];
+  w.deps.connect = (ws, timeoutMs) => {
+    attempts.push(ws);
+    return connect(ws, timeoutMs);
+  };
+  const handle = await attachSharedBrowser(baseOpts(profileDir, w.deps));
+  assert.equal(handle.launched, true);
+  assert.deepEqual(attempts, [`ws://127.0.0.1:${PORT}/devtools/browser/fake-1`]);
+  await handle.release();
+});
+
 test("never closes a browser launched by an older dots-acp (not detached)", async (t) => {
   const profileDir = tmpProfile(t);
   const w = fakeWorld();
@@ -224,10 +244,12 @@ test("failed connect after launch kills spawned browser and removes CDP_FILE", a
       return { ...child, kill: () => { killed = true; child.kill(); } };
     },
     async connect() {
-      throw new Error("connect boom");
+      throw new Error("connect boom ws://127.0.0.1:9555/devtools/browser/private-id");
     },
   };
-  await assert.rejects(attachSharedBrowser(baseOpts(profileDir, deps)), /connect boom/);
+  await assert.rejects(attachSharedBrowser(baseOpts(profileDir, deps)), {
+    message: "Chromium arrancó, pero no pude conectar por CDP al puerto 9555.",
+  });
   assert.equal(killed, true, "spawned child must be killed when connect fails");
   assert.equal(fs.existsSync(path.join(profileDir, CDP_FILE)), false, "CDP_FILE must be cleaned up");
 });

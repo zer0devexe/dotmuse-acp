@@ -112,7 +112,7 @@ export function safeStreamingPrefix(text: string): string {
  */
 export function nextStreamChunk(emitted: string, target: string, flush: boolean): { chunk: string; emitted: string } {
   if (target.startsWith(emitted)) return { chunk: target.slice(emitted.length), emitted: target };
-  if (!flush || !target.trim() || emitted.startsWith(target)) return { chunk: "", emitted };
+  if (!flush || !target.trim()) return { chunk: "", emitted };
   return { chunk: (emitted ? "\n\n" : "") + target, emitted: target };
 }
 
@@ -1185,22 +1185,12 @@ async function sendAndStreamNow(
   const emit = (flush: boolean) => {
     const reply = [...latest.values()].join("\n\n");
     const target = flush ? reply : safeStreamingPrefix(reply);
-    if (target.startsWith(emitted)) {
-      if (target.length > emitted.length) onDelta(target.slice(emitted.length));
-      emitted = target;
-    } else if (flush) {
-      log("la respuesta cambió después de empezar a enviarse; emito el resto pendiente");
-      let common = 0;
-      while (common < emitted.length && common < target.length && emitted[common] === target[common]) common++;
-      const tail = target.slice(common);
-      const needsBreak =
-        tail.length > 0 &&
-        emitted.length > 0 &&
-        !emitted.endsWith("\n") &&
-        (/^[ \t]*(?:`{3,}|~{3,})/.test(tail) || common < emitted.length);
-      if (tail) onDelta(needsBreak ? `\n\n${tail}` : tail);
-      emitted = target;
+    const next = nextStreamChunk(emitted, target, flush);
+    if (flush && next.chunk && !target.startsWith(emitted)) {
+      log("la respuesta cambió después de empezar a enviarse; emito la versión final completa");
     }
+    if (next.chunk) onDelta(next.chunk);
+    emitted = next.emitted;
   };
 
   const newReplies = async () => (await repliesAfter(page, text)).filter((m) => !seen.has(m.id) && m.text.trim());
