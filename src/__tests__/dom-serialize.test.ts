@@ -841,3 +841,14 @@ test("Muse links leave a matching label in tool JSON intact and preserve nested 
   assert.ok(received.includes('````markdown\n```tool\n'));
   assert.deepEqual(parseToolCalls(received), { calls: [{ name: "read_file", path: "documento" }], errors: [] });
 });
+
+test("nextStreamChunk never throws when the reply is rewritten after streaming began", async () => {
+  const { nextStreamChunk } = await import("../browser.js");
+  assert.deepEqual(nextStreamChunk("Hola", "Hola mundo", false), { chunk: " mundo", emitted: "Hola mundo" });
+  assert.deepEqual(nextStreamChunk("Hola mundo", "Adiós", false), { chunk: "", emitted: "Hola mundo" });
+  assert.deepEqual(nextStreamChunk("Hola mundo", "Hola", true), { chunk: "", emitted: "Hola mundo" });
+  const final = 'Voy:\n\n```tool\n{"name":"list_dir"}\n```';
+  const r = nextStreamChunk("Voy a mirar", final, true);
+  assert.equal(r.chunk, "\n\n" + final);
+  assert.ok(("Voy a mirar" + r.chunk).includes('```tool\n{"name":"list_dir"}\n```'));
+});

@@ -97,6 +97,18 @@ export function safeStreamingPrefix(text: string): string {
   return opening ? text.slice(0, opening.index).trimEnd() : text;
 }
 
+/**
+ * Computes what to stream next given what was already emitted. Never throws: if the reply was
+ * rewritten after part of it was sent, streaming pauses and, on flush, the complete final text is
+ * appended (separated by a blank line) so consumers that parse the final reply (e.g. tool blocks
+ * in agentLoop) still see it in full.
+ */
+export function nextStreamChunk(emitted: string, target: string, flush: boolean): { chunk: string; emitted: string } {
+  if (target.startsWith(emitted)) return { chunk: target.slice(emitted.length), emitted: target };
+  if (!flush || !target.trim() || emitted.startsWith(target)) return { chunk: "", emitted };
+  return { chunk: (emitted ? "\n\n" : "") + target, emitted: target };
+}
+
 export type ExtractRepliesArgs = {
   msg: string;
   md: string;
@@ -1074,12 +1086,9 @@ async function sendAndStreamNow(
   const emit = (flush: boolean) => {
     const reply = [...latest.values()].join("\n\n");
     const target = flush ? reply : safeStreamingPrefix(reply);
-    if (target.startsWith(emitted)) {
-      if (target.length > emitted.length) onDelta(target.slice(emitted.length));
-      emitted = target;
-    } else if (flush) {
-      throw new Error("La respuesta cambió después de empezar a enviarse.");
-    }
+    const next = nextStreamChunk(emitted, target, flush);
+    if (next.chunk) onDelta(next.chunk);
+    emitted = next.emitted;
   };
 
   const newReplies = async () => (await repliesAfter(page, text)).filter((m) => !seen.has(m.id) && m.text.trim());

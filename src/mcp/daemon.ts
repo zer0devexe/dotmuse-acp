@@ -37,6 +37,11 @@ const REPLY_TOOL = {
 export type Subscription = { id: string; name: string; arguments: unknown; url: string; secret: string; expiresAt: number | null };
 export type DaemonOptions = { token: string; ipcToken?: string; stateDir: string; mcpPort: number; ipcPort: number; host?: string; verifyTimeoutMs?: number; retryBaseMs?: number; permissionTimeoutMs?: number };
 
+const NO_SUB_ERROR =
+  "No hay ninguna suscripción activa a t3.prompt (puede haber caducado mientras el daemon o el túnel estaban caídos). " +
+  "Para arreglarlo: comprueba que el daemon y el túnel están en marcha y, en ChatGPT, desconecta y vuelve a conectar el conector MCP " +
+  "(o abre una conversación con tu DotA.Y. para que vuelva a suscribirse a t3.prompt).";
+
 class RpcError extends Error { constructor(public code: number, msg: string, public data?: unknown) { super(msg); } }
 
 /** Read a secret file in `dir` (0600) or create it with a random value. */
@@ -103,6 +108,14 @@ export class Daemon {
   activeSubs(): Subscription[] {
     const now = Date.now();
     return [...this.subs.values()].filter((s) => s.name === "t3.prompt" && (s.expiresAt === null || s.expiresAt > now));
+  }
+
+  /** Most recently expired t3.prompt subscription, used as a fallback when none is active. */
+  latestExpiredSub(): Subscription | undefined {
+    const now = Date.now();
+    return [...this.subs.values()]
+      .filter((s) => s.name === "t3.prompt" && s.expiresAt !== null && s.expiresAt <= now)
+      .sort((a, b) => (b.expiresAt ?? 0) - (a.expiresAt ?? 0))[0];
   }
 
   async start(): Promise<{ mcpPort: number; ipcPort: number }> {
@@ -223,12 +236,21 @@ export class Daemon {
   /** Deliver a t3.prompt to every active subscription. Returns number of successful deliveries. */
   async emitPrompt(payload: { sessionId: string; turnId: string; text: string }): Promise<number> {
     let ok = 0;
-    for (const s of this.activeSubs()) {
+    const active = this.activeSubs();
+    const revived = active.length ? undefined : this.latestExpiredSub();
+    if (revived) log(`sin suscripciones activas; reintentando con la caducada ${revived.id}`);
+    for (const s of revived ? [revived] : active) {
       const eventId = "evt_" + randomUUID();
       const body = JSON.stringify({ eventId, name: "t3.prompt", timestamp: new Date().toISOString(), data: payload, cursor: null });
       const r = await deliver(s.url, s.secret, s.id, body, eventId, 5, this.o.retryBaseMs ?? 500);
-      if (r.ok) ok++;
-      else {
+      if (r.ok) {
+        ok++;
+        if (s === revived) {
+          s.expiresAt = Date.now() + DEFAULT_TTL_MS;
+          this.persist();
+          log(`suscripción ${s.id} reactivada hasta ${new Date(s.expiresAt).toISOString()}`);
+        }
+      } else {
         log(`entrega a ${s.id} falló: ${r.status} ${r.error ?? ""}`);
         if (r.status === 410) { this.subs.delete(s.id); this.persist(); }
       }
@@ -253,15 +275,21 @@ export class Daemon {
     if (req.url !== "/prompt") { res.writeHead(404).end(); return; }
     const key = `${p.sessionId}/${p.turnId}`;
     res.writeHead(200, { "content-type": "application/x-ndjson" });
-    if (!this.activeSubs().length) {
-      res.end(JSON.stringify({ error: "No hay ninguna suscripción activa a t3.prompt. ¿Está el conector MCP añadido y conectado a tu DotA.Y. en ChatGPT?" }) + "\n");
+    if (!this.activeSubs().length && !this.latestExpiredSub()) {
+      res.end(JSON.stringify({ error: NO_SUB_ERROR }) + "\n");
       return;
     }
     const cleanup = () => this.waiters.delete(key);
     this.waiters.set(key, (m) => { res.write(JSON.stringify(m) + "\n"); if (m.done) { cleanup(); res.end(); } });
     res.on("close", cleanup);
     const n = await this.emitPrompt({ sessionId: p.sessionId, turnId: p.turnId, text: p.text });
-    if (!n && this.waiters.has(key)) { cleanup(); res.end(JSON.stringify({ error: "No se pudo entregar el evento t3.prompt a ChatGPT (ver logs del daemon)." }) + "\n"); }
+    if (!n && this.waiters.has(key)) {
+      cleanup();
+      const error = this.activeSubs().length
+        ? "No se pudo entregar el evento t3.prompt a ChatGPT (ver logs del daemon)."
+        : NO_SUB_ERROR;
+      res.end(JSON.stringify({ error }) + "\n");
+    }
   }
 
   private async handleToolIpc(url: string, p: any, res: http.ServerResponse) {

@@ -135,3 +135,36 @@ test("event/reply round trip", async () => {
   cb.srv.closeAllConnections(); cb.srv.close();
   await d.close();
 });
+
+test("expired subscription is revived on successful delivery, removed on 410", async () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "dots-acp-"));
+  let gone = false;
+  const cb = await fakeCallback((j, res) => {
+    if (gone) return res.writeHead(410).end();
+    res.writeHead(202).end();
+    const { sessionId, turnId, text } = j.data;
+    setTimeout(() => fetch(`http://127.0.0.1:${ports.mcpPort}/mcp/tok`, { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "t3_reply", arguments: { sessionId, turnId, text, done: true } } }) }), 10);
+  });
+  const old = Date.now() - 1000;
+  fs.writeFileSync(path.join(stateDir, "subscriptions.json"), JSON.stringify([
+    { id: "sub_old", name: "t3.prompt", arguments: {}, url: cb.url, secret: SECRET, expiresAt: old - 5000 },
+    { id: "sub_new", name: "t3.prompt", arguments: {}, url: cb.url, secret: SECRET, expiresAt: old },
+  ]));
+  const d = new Daemon({ token: "tok", stateDir, mcpPort: 0, ipcPort: 0, host: "127.0.0.1", retryBaseMs: 1 });
+  const ports = await d.start();
+  assert.equal(d.activeSubs().length, 0);
+  let out = "";
+  for await (const m of promptViaDaemon("s", "t1", "hola", new AbortController().signal, ports.ipcPort, d.ipcToken)) out += m.text;
+  assert.equal(out, "hola");
+  assert.deepEqual(d.activeSubs().map((s) => s.id), ["sub_new"]);
+  assert.ok(JSON.parse(fs.readFileSync(path.join(stateDir, "subscriptions.json"), "utf8")).find((s: any) => s.id === "sub_new").expiresAt > Date.now());
+
+  // Expire it again; webhook now answers 410 -> deleted, clear error with remedy.
+  d.subs.get("sub_new")!.expiresAt = old;
+  gone = true;
+  await assert.rejects(async () => { for await (const _ of promptViaDaemon("s", "t2", "x", new AbortController().signal, ports.ipcPort, d.ipcToken)); }, /suscripción activa.*conector MCP/s);
+  assert.equal(d.subs.has("sub_new"), false);
+  cb.srv.closeAllConnections(); cb.srv.close();
+  await d.close();
+});
