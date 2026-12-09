@@ -8,7 +8,7 @@ import { toDotText, AVAILABLE_COMMANDS } from "./prompt.js";
 import { backend, closeContext, DOTS_NAME, parseMs, RESPONSE_TIMEOUT_MS, type SendOptions } from "./browser.js";
 import { promptViaDaemon, registerToolSession, type ToolSessionClient } from "./mcp/client.js";
 import { PROJECT_TOOLS, type ToolActivity, type ToolEvent } from "./mcp/tool-sessions.js";
-import { TOOLS_ENABLED, MAX_TOOL_STEPS, toolInstructions, parseToolCalls, runTool, formatResults, needsPermission, toolKind, toolTitle, isDelegateTool, delegateGuide, type TeamInfo, type ToolCall } from "./tools.js";
+import { TOOLS_ENABLED, MAX_TOOL_STEPS, toolInstructions, parseToolCalls, toolProseStream, runTool, formatResults, needsPermission, toolKind, toolTitle, isDelegateTool, delegateGuide, type TeamInfo, type ToolCall } from "./tools.js";
 import { KeyedLock } from "./sessions.js";
 import { cancelDelegations, runDelegateTool, unsettledDelegations, waitDelegations, finishedMessage, progressLines, MAX_ACTIVE_DELEGATIONS, MAX_DELEGATE_DEPTH, type Delegation, type DelegateRunHooks, type DelegationHost } from "./delegate.js";
 
@@ -374,12 +374,14 @@ export async function agentLoop(
     if (signal.aborted) return "cancelled";
     let reply = "";
     opts?.onStep?.();
-    const reason = await turn(msg, (c) => { reply += c; onChunk(c); });
+    const streamProse = toolProseStream(onChunk);
+    const reason = await turn(msg, (c) => { reply += c; streamProse(c); });
     if (step === 0 && (reason === "end_turn" || reply.length > 0)) {
       s.primed.add(assistantId);
       opts?.onFirstStepSent?.();
     }
     if (reason === "cancelled" || signal.aborted) return "cancelled";
+    streamProse("", true);
     if (step > 0 && reply.trim() && reply.trim() === prevReply) {
       // The page handed back the previous message again (no new reply): don't re-run its tools.
       onChunk("\n\n[dots-acp] Error: el asistente no respondió a los resultados de las herramientas (se recibió de nuevo el mensaje anterior). Vuelve a intentarlo.");

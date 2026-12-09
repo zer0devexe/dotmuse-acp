@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { parseToolCalls, runTool, needsPermission, resolveInside, SENSITIVE_GLOBS } from "../tools.js";
+import { parseToolCalls, toolProseStream, runTool, needsPermission, resolveInside, SENSITIVE_GLOBS } from "../tools.js";
 
 test("parses tool blocks and reports bad JSON", () => {
   const { calls, errors } = parseToolCalls('hola\n```tool\n{"name":"read_file","path":"a"}\n```\n```tool\n{oops}\n```');
@@ -190,4 +190,34 @@ test("search and directory listing honor sensitive paths after resolution", asyn
   assert.match(await runTool({ name: "search", path: "alias", pattern: "example" }, dir, signal), /^error:/);
   assert.equal(needsPermission({ name: "search", path: "secrets" }), true);
   assert.match(await runTool({ name: "list_dir", path: "secrets" }, dir, signal), /entry\.txt/);
+});
+
+test("tool display filtering preserves prose and Markdown across delta boundaries", () => {
+  const example = '~~~~md\n```tool\n{"name":"example"}\n```\n~~~~\n';
+  const input = 'Antes\r\n```tool\r\n{"name":"read_file"}\r\n```\r\n' +
+    'En medio\ntool\n  [{"name":"search","pattern":"}"}] después\n' +
+    example + 'tool\nnormal\nAl final';
+  const expected = 'Antes\r\nEn medio\n después\n' + example + 'tool\nnormal\nAl final';
+  for (let split = 0; split <= input.length; split++) {
+    let output = "";
+    const stream = toolProseStream((chunk) => { output += chunk; });
+    stream(input.slice(0, split));
+    stream(input.slice(split), true);
+    assert.equal(output, expected, `split at ${split}`);
+  }
+});
+
+test("tool display filtering streams prose before an incomplete tool block", () => {
+  for (const block of ['```tool\n{"name":', 'tool\n{"name":']) {
+    let output = "";
+    const stream = toolProseStream((chunk) => { output += chunk; });
+    stream("Leyendo");
+    assert.equal(output, "Leyendo");
+    for (const char of "\n" + block) {
+      stream(char);
+      assert.ok("Leyendo\n".startsWith(output));
+    }
+    stream("", true);
+    assert.equal(output, "Leyendo\n");
+  }
 });
