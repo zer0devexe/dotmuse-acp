@@ -42,7 +42,7 @@ export type DaemonOptions = { token: string; ipcToken?: string; stateDir: string
 const NO_SUB_ERROR =
   "No hay ninguna suscripción activa a t3.prompt (puede haber caducado mientras el daemon o el túnel estaban caídos). " +
   "Para arreglarlo: comprueba que el daemon y el túnel están en marcha y, en ChatGPT, desconecta y vuelve a conectar el conector MCP " +
-  "(o abre una conversación con tu DotA.Y. para que vuelva a suscribirse a t3.prompt).";
+  "(o abre una conversación con tu Dot (F.R.I.D.A.Y) para que vuelva a suscribirse a t3.prompt).";
 
 class RpcError extends Error { constructor(public code: number, msg: string, public data?: unknown) { super(msg); } }
 

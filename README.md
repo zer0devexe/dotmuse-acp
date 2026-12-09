@@ -100,7 +100,7 @@ Para usar tu Dot sin navegador (vía oficial de OpenAI MCP Events) y con herrami
 
 1. Arranca el daemon local: `node bin/dots-acp.js serve` (escucha MCP en `127.0.0.1:8787` e IPC local en `127.0.0.1:8788`).
 2. Expón **solo** el puerto `8787` por HTTPS con **Cloudflare Tunnel** (`cloudflared`, preferiblemente un Named Tunnel con subdominio fijo).
-3. En Linux, déjalos corriendo en segundo plano con los servicios `systemd --user` (`dotmuse-mcp-daemon.service` y `dotmuse-cloudflared.service`).
+3. En Linux, déjalos corriendo en segundo plano con los servicios `systemd --user` (`dotmuse-mcp.service` y `dotmuse-tunnel.service`).
 4. Conecta `https://<tu-host>/mcp/<token>` en ChatGPT (**Ajustes → Apps y conectores**), suscribe tu Dot a `t3.prompt`, comprueba `subscriptions >= 1` en `http://127.0.0.1:8788/status` y activa `"transport": "mcp-events"` en `config.json`.
 
 > Guía completa con ficheros `systemd`, Quick/Named Tunnel de Cloudflare, verificación y uso multi-dispositivo: **[`docs/mcp-tunnel.md`](docs/mcp-tunnel.md)**.
@@ -125,9 +125,9 @@ Friday y Jarvis pueden dividirse tareas o pedirse revisiones dentro del mismo ch
 | Problema | Acción rápida |
 |---|---|
 | **Suscripción `t3.prompt` caducada** | Las suscripciones caducan a las 24h si el daemon o el túnel estuvieron caídos (`subscriptions: 0`). Comprueba ambos servicios, desconecta/vuelve a conectar el conector en ChatGPT (o pide al Dot que se resuscriba a `t3.prompt`) y confirma `subscriptions >= 1`. |
-| **Túnel Cloudflare caído** | Revisa `systemctl --user status dotmuse-cloudflared.service` y `journalctl --user -u dotmuse-cloudflared.service`. Si usas Quick Tunnel (`trycloudflare.com`), la URL cambia al reiniciar y debes actualizarla en ChatGPT; usa un Named Tunnel para evitarlo. |
+| **Túnel Cloudflare caído** | Revisa `systemctl --user status dotmuse-tunnel.service` y `journalctl --user -u dotmuse-tunnel.service`. Si usas Quick Tunnel (`trycloudflare.com`), la URL cambia al reiniciar y debes actualizarla en ChatGPT; usa un Named Tunnel para evitarlo. |
 | **Muse sin chat nuevo (`no_button`)** | Si el log indica `no_button`, Muse cae a conversación compartida en serie. Define `DOTS_MUSE_NEW_CHAT_URL` o actualiza `metaSelectors.newChatButton` en [`src/selectors.ts`](src/selectors.ts). |
-| **«Refresh tools» en ChatGPT** | Tras actualizar `dotmuse-acp` (p. ej. nuevas herramientas como `delegate`), compila, reinicia `dotmuse-mcp-daemon.service` y pulsa **Refresh tools** en **Ajustes → Apps y conectores → tu conector** en ChatGPT. |
+| **«Refresh tools» en ChatGPT** | Tras actualizar `dotmuse-acp` (p. ej. nuevas herramientas como `delegate`), compila, reinicia `dotmuse-mcp.service` y pulsa **Refresh tools** en **Ajustes → Apps y conectores → tu conector** en ChatGPT. |
 
 > Guía completa de diagnósticos y comandos de verificación: **[`docs/troubleshooting.md`](docs/troubleshooting.md)**.
 

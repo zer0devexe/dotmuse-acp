@@ -27,7 +27,7 @@ Las suscripciones a `t3.prompt` en ChatGPT tienen un TTL por defecto de **24 hor
 
 1. Verifica que tanto el daemon como el túnel están en marcha:
    ```bash
-   systemctl --user status dotmuse-mcp-daemon.service dotmuse-cloudflared.service
+   systemctl --user status dotmuse-mcp.service dotmuse-tunnel.service
    ```
 2. Comprueba que el endpoint público responde desde fuera (ver sección siguiente).
 3. En ChatGPT ve a **Ajustes → Apps y conectores**, abre el conector de `dots-acp` y pulsa **Disconnect** → **Connect** (o abre una conversación con tu Dot y envíale de nuevo el prompt de suscripción de [`docs/mcp-tunnel.md`](mcp-tunnel.md#activar-mcp-events-t3prompt-en-orden)).
@@ -50,12 +50,12 @@ Las suscripciones a `t3.prompt` en ChatGPT tienen un TTL por defecto de **24 hor
 
 1. Comprueba el servicio del túnel y sus últimos logs:
    ```bash
-   systemctl --user status dotmuse-cloudflared.service
-   journalctl --user -u dotmuse-cloudflared.service -n 50 --no-pager
+   systemctl --user status dotmuse-tunnel.service
+   journalctl --user -u dotmuse-tunnel.service -n 50 --no-pager
    ```
 2. Comprueba que el daemon MCP local escucha en `127.0.0.1:8787` y responde en el IPC `127.0.0.1:8788`:
    ```bash
-   systemctl --user status dotmuse-mcp-daemon.service
+   systemctl --user status dotmuse-mcp.service
    curl -sS -H "Authorization: Bearer $(cat ~/.config/dots-acp/ipc-token)" http://127.0.0.1:8788/status
    ```
 3. Prueba el endpoint público del túnel con `events/list`:
@@ -70,12 +70,12 @@ Las suscripciones a `t3.prompt` en ChatGPT tienen un TTL por defecto de **24 hor
 
 - **Usas Quick Tunnel (`*.trycloudflare.com`) y se reinició el equipo o `cloudflared`:** cada reinicio genera un subdominio aleatorio nuevo. Obtén la URL activa:
   ```bash
-  echo "$(journalctl --user -u dotmuse-cloudflared.service -n 200 --no-pager | grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' | tail -n1)/mcp/$(cat ~/.config/dots-acp/mcp-token)"
+  echo "$(journalctl --user -u dotmuse-tunnel.service -n 200 --no-pager | grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' | tail -n1)/mcp/$(cat ~/.config/dots-acp/mcp-token)"
   ```
   Actualiza la URL en ChatGPT (**Ajustes → Apps y conectores**), reconecta y vuelve a suscribir al Dot. Para evitarlo definitivamente, migra a un **Named Tunnel** con dominio fijo (ver [`docs/mcp-tunnel.md`](mcp-tunnel.md#opción-b--named-tunnel-recomendado-para-uso-diario-y-varios-dispositivos)).
 - **Usas Named Tunnel y el servicio falló:** revisa el token (`--token <TUNNEL_TOKEN>`), conectividad a internet y que en Cloudflare Zero Trust el Public Hostname apunte exactamente a `http://127.0.0.1:8787`. Reinicia el servicio si hace falta:
   ```bash
-  systemctl --user restart dotmuse-cloudflared.service
+  systemctl --user restart dotmuse-tunnel.service
   ```
 - **Dos equipos usando el mismo Named Tunnel:** nunca ejecutes el mismo túnel/hostname en dos máquinas simultáneamente; cada equipo necesita su propio túnel y conector en ChatGPT.
 
@@ -127,7 +127,7 @@ ChatGPT cachea la lista de herramientas (`tools/list`) y eventos (`events/list`)
 1. Compila la nueva versión y reinicia el daemon MCP para que sirva los esquemas actualizados:
    ```bash
    pnpm build
-   systemctl --user restart dotmuse-mcp-daemon.service
+   systemctl --user restart dotmuse-mcp.service
    ```
 2. Comprueba que el daemon ya publica las herramientas actuales (incluidas `t3_reply`, herramientas del proyecto y `delegate` / `delegate_status`):
    ```bash
@@ -155,7 +155,7 @@ ChatGPT cachea la lista de herramientas (`tools/list`) y eventos (`events/list`)
 |---|---|---|
 | `HTTP 401` en `/mcp/<token>` o `/status` | El token usado no coincide con `~/.config/dots-acp/mcp-token` o `ipc-token` (o `DOTS_MCP_TOKEN` / `DOTS_IPC_TOKEN`). | Compara la URL del conector en ChatGPT con `cat ~/.config/dots-acp/mcp-token`. Comprueba también que el agente ACP y `dots-acp serve` comparten el mismo `DOTS_CONFIG_DIR` / `DOTS_IPC_TOKEN`. |
 | `El puerto 9333/9334 ya está en uso` | Otro proceso escucha en el puerto CDP local de Dot (`9333`) o Muse (`9334`). | Cierra el proceso que ocupa ese puerto o define `DOTS_CDP_PORT` con otro puerto libre. |
-| `No se puede contactar con el daemon` | `DOTS_TRANSPORT=mcp-events` o `DOTS_MCP_TOOLS=1` activo sin `dots-acp serve` en marcha. | Arranca `dots-acp serve` (o `systemctl --user start dotmuse-mcp-daemon.service`) y revisa `DOTS_IPC_PORT` (por defecto `8788`). |
+| `No se puede contactar con el daemon` | `DOTS_TRANSPORT=mcp-events` o `DOTS_MCP_TOOLS=1` activo sin `dots-acp serve` en marcha. | Arranca `dots-acp serve` (o `systemctl --user start dotmuse-mcp.service`) y revisa `DOTS_IPC_PORT` (por defecto `8788`). |
 | `toolToken no válido o caducado` | El Dot reutilizó un `toolToken` de un turno anterior o la sesión ACP ya terminó/se canceló. | Vuelve a enviar el mensaje en un turno nuevo; asegúrate de usar la versión actual del daemon y de haber hecho **Refresh tools** si actualizaste recientemente. |
 
 ---

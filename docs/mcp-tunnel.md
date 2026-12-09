@@ -69,7 +69,7 @@ cloudflared tunnel --no-autoupdate run --token <TUNNEL_TOKEN>
 
 ## 3. Servicios en segundo plano en Linux (`systemd --user`)
 
-Crea `~/.config/systemd/user/dotmuse-mcp-daemon.service`:
+Crea `~/.config/systemd/user/dotmuse-mcp.service`:
 
 ```ini
 [Unit]
@@ -88,7 +88,7 @@ RestartSec=3
 WantedBy=default.target
 ```
 
-Crea `~/.config/systemd/user/dotmuse-cloudflared.service`:
+Crea `~/.config/systemd/user/dotmuse-tunnel.service`:
 
 - Con **Named Tunnel** (recomendado), usa `ExecStart=/ruta/a/cloudflared tunnel --no-autoupdate run --token <TUNNEL_TOKEN>` (o guarda el token en un `EnvironmentFile` con permisos `0600`).
 - Con **Quick Tunnel**, usa `ExecStart=/ruta/a/cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8787`.
@@ -96,8 +96,8 @@ Crea `~/.config/systemd/user/dotmuse-cloudflared.service`:
 ```ini
 [Unit]
 Description=Cloudflare Tunnel for DotMuse MCP (127.0.0.1:8787)
-After=network-online.target dotmuse-mcp-daemon.service
-Wants=dotmuse-mcp-daemon.service
+After=network-online.target dotmuse-mcp.service
+Wants=dotmuse-mcp.service
 
 [Service]
 ExecStart=/ruta/a/cloudflared tunnel --no-autoupdate run --token <TUNNEL_TOKEN>
@@ -112,21 +112,21 @@ Recarga `systemd`, habilita y arranca ambos servicios:
 
 ```bash
 systemctl --user daemon-reload
-systemctl --user enable --now dotmuse-mcp-daemon.service dotmuse-cloudflared.service
+systemctl --user enable --now dotmuse-mcp.service dotmuse-tunnel.service
 ```
 
 Comandos útiles de operación y diagnóstico:
 
 ```bash
 # Ver estado de ambos servicios
-systemctl --user status dotmuse-mcp-daemon.service dotmuse-cloudflared.service
+systemctl --user status dotmuse-mcp.service dotmuse-tunnel.service
 
 # Ver logs recientes
-journalctl --user -u dotmuse-mcp-daemon.service -n 50 --no-pager
-journalctl --user -u dotmuse-cloudflared.service -n 50 --no-pager
+journalctl --user -u dotmuse-mcp.service -n 50 --no-pager
+journalctl --user -u dotmuse-tunnel.service -n 50 --no-pager
 
 # Reiniciar tras compilar una nueva versión (pnpm build)
-systemctl --user restart dotmuse-mcp-daemon.service
+systemctl --user restart dotmuse-mcp.service
 
 # Opcional: mantener los servicios activos incluso sin sesión gráfica abierta
 loginctl enable-linger "$USER"
@@ -135,7 +135,7 @@ loginctl enable-linger "$USER"
 Si usas Quick Tunnel, puedes consultar la URL completa activa con:
 
 ```bash
-echo "$(journalctl --user -u dotmuse-cloudflared.service -n 200 --no-pager | grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' | tail -n1)/mcp/$(cat ~/.config/dots-acp/mcp-token)"
+echo "$(journalctl --user -u dotmuse-tunnel.service -n 200 --no-pager | grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' | tail -n1)/mcp/$(cat ~/.config/dots-acp/mcp-token)"
 ```
 
 ---
@@ -172,7 +172,7 @@ echo "$(journalctl --user -u dotmuse-cloudflared.service -n 200 --no-pager | gre
 
 Siempre que actualices el repositorio y añadas o cambies herramientas MCP (como `delegate` / `delegate_status`):
 
-1. Compila y reinicia el daemon (`pnpm build && systemctl --user restart dotmuse-mcp-daemon.service`).
+1. Compila y reinicia el daemon (`pnpm build && systemctl --user restart dotmuse-mcp.service`).
 2. En ChatGPT ve a **Ajustes → Apps y conectores → tu conector** y pulsa **Refresh tools** (o desconecta y vuelve a conectar si el catálogo no se actualiza).
 
 ---
@@ -216,6 +216,6 @@ curl -sS -X POST "https://<tu-host>/mcp/$(cat ~/.config/dots-acp/mcp-token)" \
 | `GET /status` devuelve `{"subscriptions":0}` o `No hay ninguna suscripción activa a t3.prompt` | Falta pulsar **Connect** en el conector, falta suscribir el Dot, o la suscripción caducó (TTL 24h) mientras el daemon o el túnel estaban caídos. | Comprueba daemon + túnel, desconecta y vuelve a conectar el conector en ChatGPT (o reenvía el prompt de suscripción al Dot) y verifica `subscriptions >= 1`. |
 | `HTTP 401` en el endpoint público o IPC | Token MCP o `ipc-token` distinto o mal copiado en la URL. | Revisa `~/.config/dots-acp/mcp-token` e `ipc-token` (o `DOTS_MCP_TOKEN` / `DOTS_IPC_TOKEN`). |
 | Dejó de funcionar tras reiniciar (`trycloudflare.com`) | Quick Tunnel cambió de subdominio al reiniciar `cloudflared`. | Obtén la nueva URL con `journalctl` y actualízala en ChatGPT, o pasa a un **Named Tunnel** con dominio fijo. |
-| El Dot no ve `delegate` o herramientas nuevas tras actualizar | ChatGPT conserva la caché anterior de `tools/list`. | Reinicia `dotmuse-mcp-daemon.service` y pulsa **Refresh tools** en el conector de ChatGPT. |
+| El Dot no ve `delegate` o herramientas nuevas tras actualizar | ChatGPT conserva la caché anterior de `tools/list`. | Reinicia `dotmuse-mcp.service` y pulsa **Refresh tools** en el conector de ChatGPT. |
 
 Para más diagnósticos (túnel caído, Muse sin chat nuevo, sesiones de navegador, `DOTS_DEBUG=1`), consulta [`docs/troubleshooting.md`](troubleshooting.md).
