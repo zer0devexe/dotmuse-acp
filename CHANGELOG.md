@@ -21,6 +21,8 @@ El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y e
 
 ### Cambiado
 
+- CI ejecuta las pruebas con Node.js 22 y 24 en Ubuntu y macOS y audita las dependencias en un job independiente que falla ante vulnerabilidades altas o críticas.
+
 - **Navegador oculto (`headless`) por defecto (`DOTS_HEADLESS=1`):** Chromium se lanza en segundo plano con un `User-Agent` estándar (configurable con `DOTS_USER_AGENT`) para evitar bloqueos de Cloudflare sin robar foco ni ratón; pasa `DOTS_HEADLESS=0` si prefieres ventana visible.
 - **Aviso en `dots-acp login` con navegador compartido oculto:** avisa al usuario si el perfil ya está abierto en modo headless/oculto para que cierre sesiones activas antes de iniciar sesión.
 - **Mensajes al usuario mejorados:** descripción genérica de `/goal` (válida para Dot y Muse), confirmación de ruta de perfil al guardar sesión en `login` y sugerencia de `DOTS_CDP_PORT` ante conflictos de puerto CDP.
