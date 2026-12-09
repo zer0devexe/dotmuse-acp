@@ -38,6 +38,9 @@ function createStreamableFakeBrowser() {
   let composerClicks = 0;
   let focused = false;
   let onComposerClick: (() => void) | undefined;
+  // Replies the server has but the live view never painted (shown only after a reload).
+  const hidden: MockDomMessage[] = [];
+  let reloads = 0;
 
   const norm = (t: string) => t.replace(/\s+/g, " ").trim();
 
@@ -47,6 +50,7 @@ function createStreamableFakeBrowser() {
     on: () => {},
     close: async () => { closed = true; },
     goto: async (target: string) => { url = target; },
+    reload: async () => { reloads++; messages.push(...hidden.splice(0)); },
     waitForTimeout: (ms: number) => sleep(ms),
     waitForSelector: async (selector: string) => {
       if (selector === sel.loginButton) return new Promise(() => {});
@@ -163,6 +167,8 @@ function createStreamableFakeBrowser() {
       else messages.push({ role: "assistant", id, text });
     },
     onSent: (fn: (text: string) => void) => { onUserSent = fn; },
+    pushHiddenAssistant: (id: string, text: string) => { hidden.push({ role: "assistant", id, text }); },
+    reloads: () => reloads,
     failComposerClicks: (n: number) => { composerClickFails = n; },
     composerClicks: () => composerClicks,
     onComposerClick: (fn: () => void) => { onComposerClick = fn; },
@@ -569,7 +575,7 @@ test("live /tools/status confirmation prevents closing when an MCP call starts b
   assert.equal(received, "Ok.\n\nCambio aplicado en race.txt.");
 });
 
-function quickBackend(fake: ReturnType<typeof createStreamableFakeBrowser>, root: string, responseTimeoutMs = 5_000) {
+function quickBackend(fake: ReturnType<typeof createStreamableFakeBrowser>, root: string, responseTimeoutMs = 5_000, stallReloadMs = 60_000) {
   return createBackend("chatgpt", {
     dataDir: root,
     profileDir: path.join(root, "profile"),
@@ -579,8 +585,43 @@ function quickBackend(fake: ReturnType<typeof createStreamableFakeBrowser>, root
     continuationMs: 60,
     quietMs: 60,
     pollIntervalMs: 10,
+    stallReloadMs,
   });
 }
+
+test("a reply the live view never painted is found by reloading once, without resending", async (t) => {
+  // Live bug: Muse answered the first message of a /thread/new chat, but the tab did not show it.
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-stall-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const fake = createStreamableFakeBrowser();
+  const dot = quickBackend(fake, root, 5_000, 100);
+  fake.onSent(() => fake.pushHiddenAssistant("h1", "OK"));
+  let received = "";
+  const started = Date.now();
+  const reason = await dot.runTurn("sess-stall", new AbortController().signal, (conv) =>
+    conv.send("Hola, responde solo OK", (c) => { received += c; }, new AbortController().signal),
+  );
+  assert.equal(reason, "end_turn");
+  assert.equal(received, "OK");
+  assert.equal(fake.reloads(), 1);
+  assert.equal(fake.userCount(), 1, "no duplicate message");
+  assert.ok(Date.now() - started < 3_000, "does not wait for the response timeout");
+});
+
+test("at the response timeout a reload that reveals the reply prevents the resend", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-timeout-reload-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const fake = createStreamableFakeBrowser();
+  const dot = quickBackend(fake, root, 200);
+  fake.onSent(() => fake.pushHiddenAssistant("h2", "Respuesta oculta."));
+  let received = "";
+  const reason = await dot.runTurn("sess-timeout-reload", new AbortController().signal, (conv) =>
+    conv.send("Primer mensaje", (c) => { received += c; }, new AbortController().signal),
+  );
+  assert.equal(reason, "end_turn");
+  assert.equal(received, "Respuesta oculta.");
+  assert.equal(fake.userCount(), 1);
+});
 
 test("composer click blocked by an overlay focuses the editor directly and still sends", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-click-"));

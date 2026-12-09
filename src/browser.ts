@@ -20,6 +20,8 @@ export const DOTS_HOME_URL = "https://chatgpt.com/dots/home";
 export const DEFAULT_QUIET_MS = 20_000;
 export const DEFAULT_SETTLE_MS = 4_000;
 export const DEFAULT_CONTINUATION_MS = 20_000;
+/** Reload a silent tab once after this long without a reply or indicator (see stallReloadMs). */
+export const DEFAULT_STALL_RELOAD_MS = 45_000;
 export const DEFAULT_MCP_TOOL_QUIET_MS = 20_000;
 
 export function parseMs(value: string | undefined, fallback: number): number {
@@ -563,6 +565,12 @@ export type BackendOptions = {
   continuationMs?: number;
   mcpToolQuietMs?: number;
   pollIntervalMs?: number;
+  /**
+   * With no reply and no working indicator this long after sending, reload the tab once to re-read the
+   * thread from the server. Muse can stop painting a new chat's first reply after it swaps the URL from
+   * /thread/new to /thread/<uuid>, although the server already answered (DOTS_STALL_RELOAD_MS).
+   */
+  stallReloadMs?: number;
 };
 
 type SessionEntry = {
@@ -1217,6 +1225,22 @@ async function sendAndStreamNow(
   if (!(await typeAndSend(mineBefore)) || !(await waitForSent(mineBefore, "El mensaje no apareció en el chat del Dot."))) {
     return "cancelled";
   }
+  const sentAt = Date.now();
+  const stallReloadMs = opts?.stallReloadMs ?? parseMs(process.env.DOTS_STALL_RELOAD_MS, DEFAULT_STALL_RELOAD_MS);
+  let reloaded = false;
+  // Re-read the thread from the server once. Returns true if our message is still there afterwards
+  // (the anchor for replies); the caller keeps polling either way.
+  const reloadView = async (why: string): Promise<boolean> => {
+    reloaded = true;
+    log(`${why}: recargo la pestaña para releer el hilo (${page.url()})`);
+    await page.reload({ waitUntil: "domcontentloaded" }).catch(() => {});
+    await page.waitForSelector(selectors.composer, { timeout: 15_000 }).catch(() => {});
+    for (let i = 0; i < 20 && !signal.aborted; i++) {
+      if ((await countMine(page, text).catch(() => 0)) > 0) return true;
+      await page.waitForTimeout(Math.min(250, pollIntervalMs));
+    }
+    return false;
+  };
 
   const responseTimeoutMs = opts?.responseTimeoutMs ?? parseMs(process.env.DOTS_TIMEOUT_MS, RESPONSE_TIMEOUT_MS);
   let deadline = Date.now() + responseTimeoutMs;
@@ -1324,6 +1348,12 @@ async function sendAndStreamNow(
       mcpBusy = isMcpBusy(activity, now);
     }
 
+    if (!reloaded && latest.size === 0 && !sawBusy && !streaming && !mcpBusy && now - sentAt >= stallReloadMs && now < deadline) {
+      await reloadView("sin respuesta ni indicador");
+      if (signal.aborted) continue;
+      continue;
+    }
+
     if (latest.size > 0 && !streaming && !mcpBusy) {
       const looksPending = looksLikePendingReply(lastMessageText);
       const baseWaitMs = sawBusy ? settleMs : quietMs;
@@ -1363,6 +1393,15 @@ async function sendAndStreamNow(
       return finish();
     }
     if (retryChecked) throw new Error(timeoutError);
+    if (!reloaded) {
+      // The reply may already exist server-side; check before sending a duplicate.
+      await reloadView("timeout sin respuesta visible");
+      if (signal.aborted) continue;
+      if ((await newReplies()).length || (await isStreaming())) {
+        deadline = Date.now() + responseTimeoutMs;
+        continue;
+      }
+    }
     retryChecked = true;
 
     const mineBeforeResend = await countMine(page, text);
