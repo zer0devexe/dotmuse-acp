@@ -403,7 +403,6 @@ test("MCP tool activity from daemon holds turn open while active and for mcpTool
     refresh ? client.status(pollStop.signal) : client.activity;
 
   let mcpCallPromise!: Promise<any>;
-  let toolFinishedAt = 0;
 
   fake.onSent(() => {
     fake.setBusy(true);
@@ -439,7 +438,7 @@ test("MCP tool activity from daemon holds turn open while active and for mcpTool
   assert.equal(await client.decide(pendingToolId, true, new AbortController().signal), true);
   const toolRes = await mcpCallPromise;
   assert.equal(toolRes.isError, undefined);
-  toolFinishedAt = Date.now();
+  const toolFinishedAt = Date.now();
 
   // Wait 110ms after tool finished (> settleMs, < mcpToolQuietMs) -> turn MUST still remain open!
   await sleep(110);

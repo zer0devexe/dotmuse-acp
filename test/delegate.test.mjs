@@ -250,7 +250,7 @@ test("at most 2 delegated tasks at once; 'allow always' skips later prompts; the
 });
 
 test("a turn that ends with tasks still running waits for them, keeps their permission prompts in the turn and hands the results back", async (t) => {
-  const { prompt, nextPermission, answer, client, cwd, sessionId, updates, toolOutputs, waitFor } = await setup(t);
+  const { prompt, nextPermission, answer, client, cwd, sessionId, updates, waitFor } = await setup(t);
   const task = script({ reply: tools({ name: "write_file", path: "api.txt", content: "API" }), delay: 300 }, "API lista en api.txt.");
   let settled = false;
   const turn = prompt(script(

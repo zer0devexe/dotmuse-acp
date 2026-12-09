@@ -111,7 +111,7 @@ function ipv4Blocked(ip: string): boolean {
 
 /** Loopback, private (RFC1918/ULA) and link-local addresses a callback must not target. */
 export function isBlockedAddress(host: string): boolean {
-  let h = host.toLowerCase().replace(/^\[|\]$/g, "");
+  const h = host.toLowerCase().replace(/^\[|\]$/g, "");
   if (h === "localhost" || h.endsWith(".localhost")) return true;
   const v = net.isIP(h);
   if (v === 4) return ipv4Blocked(h);

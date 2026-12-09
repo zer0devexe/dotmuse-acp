@@ -99,7 +99,8 @@ class FakeElement {
   }
 
   closest(selectorList: string): FakeElement | null {
-    let cur: FakeElement | null = this;
+    if (this.matches(selectorList)) return this;
+    let cur = this.parentNode;
     while (cur) {
       if (cur.matches(selectorList)) return cur;
       cur = cur.parentNode;
@@ -126,14 +127,14 @@ class FakeElement {
   }
 
   compareDocumentPosition(other: FakeElement): number {
-    let root: FakeElement = this;
-    while (root.parentNode) root = root.parentNode;
+    let root = this.parentNode;
+    while (root?.parentNode) root = root.parentNode;
     const order: FakeElement[] = [];
     const visit = (el: FakeElement) => {
       order.push(el);
       for (const c of el.childNodes) if (c.nodeType === 1) visit(c as FakeElement);
     };
-    visit(root);
+    visit(root ?? this);
     const a = order.indexOf(this);
     const b = order.indexOf(other);
     return a >= 0 && b > a ? FAKE_NODE.DOCUMENT_POSITION_FOLLOWING : 0;
@@ -315,7 +316,7 @@ function createDomFakeBrowser(kind: Backend) {
       };
       return loc;
     },
-    evaluate: async (fn: Function, arg: unknown) => {
+    evaluate: async (fn: (...args: any[]) => unknown, arg: unknown) => {
       // Run `fn.toString()` in an isolated VM context so any accidental closure over Node globals fails!
       const document = getDocument();
       const compiled = vm.runInNewContext(`(${fn.toString()})`, {
