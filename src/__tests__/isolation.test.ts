@@ -20,6 +20,8 @@ type FakePageOpts = {
   invalidSavedUrls?: Set<string>;
   /** The new-chat button opens a create menu; the chat starts from its menu entry. */
   newChatMenu?: boolean;
+  /** Called on page.keyboard.press(key). */
+  onKey?: (page: FakePageState, key: string) => void;
 };
 
 type FakePageState = {
@@ -55,6 +57,7 @@ function createFakeBrowser(opts: FakePageOpts) {
     };
 
     const pageMock: any = {
+      keyboard: { press: async (key: string) => opts.onKey?.(state, key) },
       url: () => state.url,
       isClosed: () => state.closed,
       on: (ev: string, fn: () => void) => {
@@ -690,4 +693,27 @@ test("Muse can open a new chat by URL (opt-in) and refuses one that shows old me
   assert.ok(empty.gotos.includes("https://muse.ai/new"));
   const shared = await run(4, "sess-shared");
   assert.equal(shared.isolated, false, "a page with old messages is the shared conversation");
+});
+
+test("Muse falls back to the new-chat keyboard shortcut when no button is visible", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-key-muse-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const keys: string[] = [];
+  const browser = createFakeBrowser({
+    backend: "meta", hasNewChatButton: false, initialMessages: 3,
+    onKey: (state, key) => { keys.push(key); state.messages = 0; state.url = "https://muse.ai/c/from-key"; },
+  });
+  const muse = createBackend("meta", {
+    dataDir: root, profileDir: path.join(root, "meta-profile"), newChatSettleMs: 30, lockPollMs: 5,
+    getContext: async () => browser.ctx,
+    sendRaw: async (_page, _text, onDelta) => { onDelta("ok"); return "end_turn"; },
+  });
+  let url = "";
+  await muse.runTurn("sess-key", new AbortController().signal, async (conv) => {
+    assert.equal(conv.isolated, true);
+    url = conv.url;
+    return "end_turn";
+  });
+  assert.equal(url, "https://muse.ai/c/from-key");
+  assert.deepEqual(keys, [selectorsFor("meta").newChatShortcut]);
 });

@@ -682,7 +682,10 @@ async function tryStartNewChat(page: Page): Promise<{ ok: boolean; reason?: stri
       visible = await newChatBtn.isVisible().catch(() => false);
     }
   }
-  if (!visible) return newChatUrl ? openNewChatUrl(page) : { ok: false, reason: "no_button" };
+  if (!visible) {
+    if (await tryNewChatShortcut(page, beforeUrl, beforeMsgs)) return { ok: true };
+    return newChatUrl ? openNewChatUrl(page) : { ok: false, reason: "no_button" };
+  }
 
   try {
     await newChatBtn.click({ timeout: 5_000 });
@@ -710,6 +713,32 @@ async function tryStartNewChat(page: Page): Promise<{ ok: boolean; reason?: stri
   if (afterUrl !== beforeUrl && isConversationUrl(afterUrl, CHATGPT_URL)) return { ok: true };
   if (afterMsgs === 0) return { ok: true };
   return { ok: false, reason: "unchanged" };
+}
+
+/**
+ * Fallback when no button is visible: press `selectors.newChatShortcut` and accept it only if the
+ * page visibly moved to a new chat (new conversation URL, or a non-empty chat emptied).
+ */
+async function tryNewChatShortcut(page: Page, beforeUrl: string, beforeMsgs: number): Promise<boolean> {
+  const key = (selectors as { newChatShortcut?: string }).newChatShortcut;
+  if (!key || beforeMsgs === 0) return false; // an empty page gives nothing to verify against
+  try {
+    await page.locator(selectors.composer).first().click({ timeout: 2_000 }).catch(() => {});
+    await page.keyboard.press(key);
+  } catch {
+    return false;
+  }
+  const deadline = Date.now() + newChatSettleMs;
+  while (Date.now() < deadline) {
+    const url = page.url();
+    if (url !== beforeUrl && isConversationUrl(url, CHATGPT_URL)) return true;
+    if ((await countConversationMessages(page)) === 0) {
+      await page.waitForSelector(selectors.composer, { timeout: 15_000 }).catch(() => {});
+      return true;
+    }
+    await page.waitForTimeout(100);
+  }
+  return false;
 }
 
 /**
