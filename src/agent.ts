@@ -42,7 +42,7 @@ const modelConfig = (current: string) => [{
   id: "model", name: "Model", category: "model", type: "select" as const,
   currentValue: current, options: ASSISTANTS.map((a) => ({ value: a.id, name: a.name })),
 }];
-/** Transport for Friday: env wins, then config.json {"transport": "mcp-events"}. Muse always uses the browser. */
+/** Transport for F.R.I.D.A.Y: env wins, then config.json {"transport": "mcp-events"}. Muse always uses the browser. */
 function configTransport(): string | undefined {
   try { return JSON.parse(fs.readFileSync(path.join(DATA_DIR, "config.json"), "utf8"))?.transport; } catch { return undefined; }
 }
