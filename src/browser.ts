@@ -104,6 +104,18 @@ export function safeStreamingPrefix(text: string): string {
   return header ? prefix.trimEnd().slice(0, header.index).trimEnd() : prefix;
 }
 
+/**
+ * Computes what to stream next given what was already emitted. Never throws: if the reply was
+ * rewritten after part of it was sent, streaming pauses and, on flush, the complete final text is
+ * appended (separated by a blank line) so consumers that parse the final reply (e.g. tool blocks
+ * in agentLoop) still see it in full.
+ */
+export function nextStreamChunk(emitted: string, target: string, flush: boolean): { chunk: string; emitted: string } {
+  if (target.startsWith(emitted)) return { chunk: target.slice(emitted.length), emitted: target };
+  if (!flush || !target.trim() || emitted.startsWith(target)) return { chunk: "", emitted };
+  return { chunk: (emitted ? "\n\n" : "") + target, emitted: target };
+}
+
 export type ExtractRepliesArgs = {
   msg: string;
   md: string;

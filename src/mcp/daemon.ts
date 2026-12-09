@@ -39,6 +39,11 @@ const REPLY_TOOL = {
 export type Subscription = { id: string; name: string; arguments: unknown; url: string; secret: string; expiresAt: number | null };
 export type DaemonOptions = { token: string; ipcToken?: string; stateDir: string; mcpPort: number; ipcPort: number; host?: string; verifyTimeoutMs?: number; retryBaseMs?: number; permissionTimeoutMs?: number; turnTimeoutMs?: number };
 
+const NO_SUB_ERROR =
+  "No hay ninguna suscripción activa a t3.prompt (puede haber caducado mientras el daemon o el túnel estaban caídos). " +
+  "Para arreglarlo: comprueba que el daemon y el túnel están en marcha y, en ChatGPT, desconecta y vuelve a conectar el conector MCP " +
+  "(o abre una conversación con tu DotA.Y. para que vuelva a suscribirse a t3.prompt).";
+
 class RpcError extends Error { constructor(public code: number, msg: string, public data?: unknown) { super(msg); } }
 
 /** Read a secret file in `dir` (0600) or create it with a random value. */
@@ -340,7 +345,7 @@ export class Daemon {
     }
     res.writeHead(200, { "content-type": "application/x-ndjson" });
     if (!this.activeSubs().length) {
-      res.end(JSON.stringify({ error: "No hay ninguna suscripción activa a t3.prompt. ¿Está el conector MCP añadido y conectado a tu DotA.Y. en ChatGPT?" }) + "\n");
+      res.end(JSON.stringify({ error: NO_SUB_ERROR }) + "\n");
       return;
     }
     res.flushHeaders();
@@ -366,7 +371,7 @@ export class Daemon {
     arm();
     res.on("close", cleanup);
     const n = await this.emitPrompt({ sessionId: p.sessionId, turnId: p.turnId, text: p.text, ...(p.toolToken ? { toolToken: p.toolToken } : {}) });
-    if (!n && this.waiters.get(key) === waiter) { cleanup(); res.end(JSON.stringify({ error: "No se pudo entregar el evento t3.prompt a ChatGPT (ver logs del daemon)." }) + "\n"); }
+    if (!n && this.waiters.get(key) === waiter) { cleanup(); res.end(JSON.stringify({ error: this.activeSubs().length ? "No se pudo entregar el evento t3.prompt a ChatGPT (ver logs del daemon)." : NO_SUB_ERROR }) + "\n"); }
   }
 
   private async handleToolIpc(url: string, p: any, res: http.ServerResponse) {
