@@ -550,6 +550,42 @@ test("Muse falls back cleanly to shared chat with full-turn serialization when n
   assert.equal(browser.ctx.pages().length, 1, "fallback should not leak extra tabs");
 });
 
+test("Muse cancellation while waiting for the new-chat button stops polling with no click or send", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-cancel-newchat-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  // The button would hydrate after 300 ms, well inside the 5 s wait; we cancel at 40 ms.
+  const browser = createFakeBrowser({
+    backend: "meta", hasNewChatButton: true, buttonDelayMs: 300, initialMessages: 2,
+    onNewChat: (s) => { s.messages = 0; },
+  });
+  let sends = 0;
+  let keys = 0;
+  const muse = createBackend("meta", {
+    dataDir: root,
+    profileDir: path.join(root, "meta-profile"),
+    newChatSettleMs: 30, newChatButtonWaitMs: 5_000,
+    lockPollMs: 5,
+    getContext: async () => browser.ctx,
+    sendRaw: async () => { sends++; return "end_turn"; },
+  });
+  for (const s of browser.states) s.page.keyboard.press = async () => { keys++; };
+
+  const ac = new AbortController();
+  const started = Date.now();
+  setTimeout(() => ac.abort(), 40);
+  let fnCalled = false;
+  const res = await muse.runTurn("sess-cancel", ac.signal, async () => { fnCalled = true; return "end_turn"; });
+  const elapsed = Date.now() - started;
+
+  assert.equal(res, "cancelled");
+  assert.ok(elapsed < 250, `polling should stop at once on cancel (took ${elapsed} ms)`);
+  await sleep(400); // past hydration: nothing may click late
+  assert.equal(fnCalled, false);
+  assert.equal(sends, 0, "no message may be sent");
+  assert.equal(keys, 0, "no shortcut fallback");
+  assert.deepEqual(browser.states.map((s) => s.newChatClicks), browser.states.map(() => 0), "no new-chat click");
+});
+
 test("Pinned conversation URL disables per-session chats and serializes turns", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-pinned-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
