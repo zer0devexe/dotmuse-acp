@@ -144,6 +144,24 @@ Friday y Jarvis pueden dividirse tareas o pedirse revisiones dentro del mismo ch
 - **Tests:** ejecuta `pnpm test` (detalles en [`test/README.md`](test/README.md))
 - **Historial de cambios:** [`CHANGELOG.md`](CHANGELOG.md)
 
+## Publicar una versión
+
+Main está protegido: la versión y el CHANGELOG van en una rama con PR, y el tag se crea sobre main ya fusionado.
+
+1. Crea una rama desde main (p. ej. `release-1.1.0`).
+2. Sube la versión en `package.json` (campo `version`, p. ej. `1.1.0`).
+3. Actualiza `CHANGELOG.md`: mueve los cambios de `[Unreleased]` a una sección `## [1.1.0] - YYYY-MM-DD` y deja un `[Unreleased]` vacío.
+4. Abre un PR a main y fusiónalo tras la revisión.
+5. Actualiza main en local y crea el tag sobre el commit fusionado:
+
+```bash
+git checkout main && git pull
+git tag v1.1.0
+git push origin v1.1.0
+```
+
+Al subir el tag, el workflow de release ejecuta los tests y crea la release de GitHub con las notas generadas a partir de los PR fusionados.
+
 ## Licencia
 
 MIT. Proyecto no afiliado a OpenAI, Meta ni T3 Code.
