@@ -673,6 +673,7 @@ test("agentLoop does not present a stale, unexecuted tool call as the final answ
 
 test("Muse new-chat selectors cover the sidebar \"+\" (English and Spanish labels) and its create menu", () => {
   const sel = selectorsFor("meta");
+  assert.ok(sel.newChatButton.startsWith('button[data-testid="hatch-chat-compose"]:visible'), "verified live muse.ai new side chat button comes first");
   for (const label of ["New chat", "Nuevo chat", "New conversation"]) assert.ok(sel.newChatButton.includes(`[aria-label*="${label}" i]`), label);
   assert.match(sel.newChatButton, /:is\(nav, aside, \[role="navigation"\]\) :is\(button, a, \[role="button"\]\)\[aria-label="Create" i\]:visible/);
   assert.match(sel.newChatButton, /svg\[aria-label\*="plus" i\]/);
