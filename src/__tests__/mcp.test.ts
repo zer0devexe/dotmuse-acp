@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createHmac, randomBytes } from "node:crypto";
-import { sign, verifySignature, secretKey, verifyCallback, deliver } from "../mcp/webhook.js";
+import { sign, verifySignature, secretKey, verifyCallback, deliver, postSigned, MAX_PAYLOAD } from "../mcp/webhook.js";
 import { Daemon, loadOrCreateToken, loadOrCreateIpcToken, isBlockedAddress } from "../mcp/daemon.js";
 import { promptViaDaemon } from "../mcp/client.js";
 
@@ -269,4 +269,246 @@ test("cancelling webhook delivery stops its retry backoff", async (t) => {
   assert.equal(result.ok, false);
   assert.equal(abort.signal.aborted, true);
   assert.equal(callback.got.length, 1);
+});
+
+test("webhook postSigned and deliver enforce payload limit, no-retry statuses (3xx/410/413), retries and pre-abort", async (t) => {
+  // Payload exceeding MAX_PAYLOAD returns 413 without hitting the network.
+  const oversize = await postSigned("http://127.0.0.1:1/unreachable", SECRET, "sub_1", "evt_1", "a".repeat(MAX_PAYLOAD + 1));
+  assert.deepEqual(oversize, { ok: false, status: 413, error: "payload too large" });
+
+  // Pre-aborted deliver makes zero requests.
+  const preAborted = new AbortController();
+  preAborted.abort();
+  const skipped = await deliver("http://127.0.0.1:1/unreachable", SECRET, "sub_1", "{}", "evt_0", 3, 10, preAborted.signal);
+  assert.deepEqual(skipped, { ok: false, status: 0 });
+
+  // Non-JSON 200 response returns ok:true, json:undefined; 302 redirect and 410 Gone are NOT retried.
+  let mode: "text200" | "redirect" | "gone" | "flaky" = "text200";
+  let hits = 0;
+  const cb = await fakeCallback((_body, res) => {
+    hits++;
+    if (mode === "text200") res.writeHead(200, { "content-type": "text/plain" }).end("OK");
+    else if (mode === "redirect") res.writeHead(302, { location: "http://127.0.0.1/other" }).end();
+    else if (mode === "gone") res.writeHead(410).end();
+    else if (hits === 1) res.writeHead(502).end();
+    else res.writeHead(202).end();
+  });
+  t.after(() => { cb.srv.closeAllConnections(); cb.srv.close(); });
+
+  const plain = await postSigned(cb.url, SECRET, "sub_1", "evt_plain", "{}");
+  assert.equal(plain.ok, true);
+  assert.equal(plain.status, 200);
+  assert.equal(plain.json, undefined);
+
+  mode = "redirect";
+  hits = 0;
+  const redir = await deliver(cb.url, SECRET, "sub_1", "{}", "evt_redir", 3, 5);
+  assert.equal(redir.ok, false);
+  assert.equal(redir.status, 302);
+  assert.equal(hits, 1, "redirects must not be retried");
+
+  mode = "gone";
+  hits = 0;
+  const gone = await deliver(cb.url, SECRET, "sub_1", "{}", "evt_gone", 3, 5);
+  assert.equal(gone.ok, false);
+  assert.equal(gone.status, 410);
+  assert.equal(hits, 1, "410 Gone must not be retried");
+
+  mode = "flaky";
+  hits = 0;
+  const recovered = await deliver(cb.url, SECRET, "sub_1", "{}", "evt_flaky", 3, 5);
+  assert.equal(recovered.ok, true);
+  assert.equal(recovered.status, 202);
+  assert.equal(hits, 2, "502 should retry and succeed on attempt 2");
+});
+
+test("isBlockedAddress blocks hex IPv6-mapped IPv4, ULA, link-local, unspecified and subdomains of localhost", () => {
+  for (const blocked of [
+    "sub.localhost",
+    "[::1]",
+    "::",
+    "::ffff:7f00:1",     // 127.0.0.1 in hex
+    "::ffff:a00:1",      // 10.0.0.1 in hex
+    "::ffff:c0a8:101",   // 192.168.1.1 in hex
+    "::ffff:a9fe:a9fe",  // 169.254.169.254 in hex
+    "fd12:3456::1",
+    "fe90::1",
+    "febf::1",
+  ]) {
+    assert.equal(isBlockedAddress(blocked), true, blocked);
+  }
+  assert.equal(isBlockedAddress("::ffff:808:808"), false); // 8.8.8.8 in hex
+  assert.equal(isBlockedAddress("example.com"), false);
+});
+
+test("loadOrCreateSecret overwrites an existing empty token file", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dots-empty-secret-"));
+  const orig = process.env.DOTS_IPC_TOKEN;
+  t.after(() => {
+    if (orig === undefined) delete process.env.DOTS_IPC_TOKEN;
+    else process.env.DOTS_IPC_TOKEN = orig;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  delete process.env.DOTS_IPC_TOKEN;
+  const file = path.join(dir, "ipc-token");
+  fs.writeFileSync(file, "   \n");
+  const token = loadOrCreateIpcToken(dir);
+  assert.ok(token.length >= 24);
+  assert.equal(fs.readFileSync(file, "utf8").trim(), token);
+});
+
+test("Daemon MCP HTTP handles Bearer auth, 405, 400 parse errors, oversized payloads/batches, notifications and RPC errors", async (t) => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "dots-mcp-http-"));
+  const d = new Daemon({ token: "public-bearer-token-1234", ipcToken: "i".repeat(24), stateDir, mcpPort: 0, ipcPort: 0, retryBaseMs: 5 });
+  const { mcpPort, ipcPort } = await d.start();
+  t.after(async () => {
+    await d.close();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  });
+  const mcpUrl = `http://127.0.0.1:${mcpPort}/mcp`;
+  const authHeaders = { authorization: "Bearer public-bearer-token-1234", "content-type": "application/json" };
+
+  // Method not allowed on GET
+  assert.equal((await fetch(mcpUrl, { method: "GET", headers: authHeaders })).status, 405);
+  // Missing / wrong Bearer on /mcp
+  assert.equal((await fetch(mcpUrl, { method: "POST", body: "{}" })).status, 401);
+  // Parse error -> 400 with -32700
+  const badJson = await fetch(mcpUrl, { method: "POST", headers: authHeaders, body: "{broken" });
+  assert.equal(badJson.status, 400);
+  assert.equal((await badJson.json()).error.code, -32700);
+  // Body > 1 MiB rejected without crashing daemon
+  const hugeRes = await fetch(mcpUrl, { method: "POST", headers: authHeaders, body: "x".repeat((1 << 20) + 10) }).catch(() => null);
+  if (hugeRes) assert.equal(hugeRes.status, 400);
+
+  // Batch > 16 rejected with 413
+  const bigBatch = Array.from({ length: 17 }, (_, i) => ({ jsonrpc: "2.0", id: i, method: "ping" }));
+  assert.equal((await fetch(mcpUrl, { method: "POST", headers: authHeaders, body: JSON.stringify(bigBatch) })).status, 413);
+
+  // initialize via Bearer returns mcp-session-id header
+  const initRes = await fetch(mcpUrl, {
+    method: "POST",
+    headers: authHeaders,
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+  });
+  assert.equal(initRes.status, 200);
+  assert.ok(initRes.headers.get("mcp-session-id"));
+
+  // Single notification -> 202 empty body
+  const notifRes = await fetch(mcpUrl, {
+    method: "POST",
+    headers: authHeaders,
+    body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+  });
+  assert.equal(notifRes.status, 202);
+
+  // Notification with tools/call is ignored (not executed)
+  const toolNotif = await fetch(mcpUrl, {
+    method: "POST",
+    headers: authHeaders,
+    body: JSON.stringify({ jsonrpc: "2.0", method: "tools/call", params: { name: "t3_reply", arguments: {} } }),
+  });
+  assert.equal(toolNotif.status, 202);
+
+  // Mixed batch: notification + server/discover + ping + unknown method + unknown tool + bad t3_reply args
+  const batchRes = await fetch(mcpUrl, {
+    method: "POST",
+    headers: authHeaders,
+    body: JSON.stringify([
+      { jsonrpc: "2.0", method: "ping" },
+      { jsonrpc: "2.0", id: "disc", method: "server/discover" },
+      { jsonrpc: "2.0", id: "p", method: "ping" },
+      { jsonrpc: "2.0", id: "unk", method: "no/such/method" },
+      { jsonrpc: "2.0", id: "badtool", method: "tools/call", params: { name: "nope", arguments: {} } },
+      { jsonrpc: "2.0", id: "badreply", method: "tools/call", params: { name: "t3_reply", arguments: { sessionId: 1 } } },
+    ]),
+  });
+  assert.equal(batchRes.status, 200);
+  const batch = (await batchRes.json()) as any[];
+  assert.equal(batch.length, 5, "notification produces no response entry");
+  assert.equal(batch[0].id, "disc");
+  assert.equal(batch[0].result.resultType, "complete");
+  assert.deepEqual(batch[1].result, {});
+  assert.equal(batch[2].error.code, -32601);
+  assert.equal(batch[3].error.code, -32602);
+  assert.equal(batch[4].result.isError, true);
+
+  // IPC error routes: GET /status, non-POST 404, invalid JSON 400, array JSON 400, unknown POST 404, unknown /tools/* 404
+  const ipcHeaders = { authorization: `Bearer ${d.ipcToken}`, "content-type": "application/json" };
+  const stRes = await fetch(`http://127.0.0.1:${ipcPort}/status`, { headers: ipcHeaders });
+  assert.equal(stRes.status, 200);
+  assert.deepEqual(await stRes.json(), { subscriptions: 0 });
+  assert.equal((await fetch(`http://127.0.0.1:${ipcPort}/prompt`, { method: "DELETE", headers: ipcHeaders })).status, 404);
+  assert.equal((await fetch(`http://127.0.0.1:${ipcPort}/prompt`, { method: "POST", headers: ipcHeaders, body: "{bad" })).status, 400);
+  assert.equal((await fetch(`http://127.0.0.1:${ipcPort}/prompt`, { method: "POST", headers: ipcHeaders, body: "[]" })).status, 400);
+  assert.equal((await fetch(`http://127.0.0.1:${ipcPort}/other`, { method: "POST", headers: ipcHeaders, body: "{}" })).status, 404);
+  assert.equal((await fetch(`http://127.0.0.1:${ipcPort}/tools/unknown`, { method: "POST", headers: ipcHeaders, body: "{}" })).status, 404);
+});
+
+test("Daemon subscribe validation, re-subscribe without re-verify, 410 auto-removal and delivery failures", async (t) => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "dots-mcp-sub-"));
+  const d = new Daemon({ token: "tok", ipcToken: "i".repeat(24), stateDir, mcpPort: 0, ipcPort: 0, retryBaseMs: 5, verifyTimeoutMs: 200 });
+  const { ipcPort } = await d.start();
+  let verifyCount = 0;
+  let deliverStatus = 202;
+  let challengeOk = true;
+  const cb = await fakeCallback((j, res) => {
+    if (j.type === "verification") {
+      verifyCount++;
+      return challengeOk ? echo(j, res) : res.writeHead(200).end('{"challenge":"wrong"}');
+    }
+    res.writeHead(deliverStatus).end();
+  });
+  t.after(async () => {
+    cb.srv.closeAllConnections(); cb.srv.close();
+    await d.close();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  });
+
+  // Invalid event name and invalid delivery mode
+  await assert.rejects(d.rpc("events/subscribe", { name: "other.event", delivery: { mode: "webhook", url: cb.url, secret: SECRET } }), (e: any) => e.code === -32602);
+  await assert.rejects(d.rpc("events/subscribe", { name: "t3.prompt", delivery: { mode: "sse", url: cb.url, secret: SECRET } }), (e: any) => e.code === -32602);
+
+  // Non-https callback rejected when DOTS_ALLOW_HTTP_CALLBACK is unset
+  const prevAllow = process.env.DOTS_ALLOW_HTTP_CALLBACK;
+  delete process.env.DOTS_ALLOW_HTTP_CALLBACK;
+  try {
+    await assert.rejects(d.rpc("events/subscribe", { name: "t3.prompt", delivery: { mode: "webhook", url: cb.url, secret: SECRET } }), (e: any) => e.code === -32602);
+  } finally {
+    process.env.DOTS_ALLOW_HTTP_CALLBACK = prevAllow;
+  }
+
+  // Verification failure -> -32015 with reason
+  challengeOk = false;
+  await assert.rejects(
+    d.rpc("events/subscribe", { name: "t3.prompt", delivery: { mode: "webhook", url: cb.url, secret: SECRET } }),
+    (e: any) => e.code === -32015 && e.data?.reason === "challenge_failed",
+  );
+
+  // Successful subscribe with null TTL, then re-subscribe with same secret skips verifyCallback
+  challengeOk = true;
+  verifyCount = 0;
+  const sub1 = await d.rpc("events/subscribe", { name: "t3.prompt", delivery: { mode: "webhook", url: cb.url, secret: SECRET }, ttlMs: null });
+  assert.equal(sub1.refreshBefore, null);
+  assert.equal(verifyCount, 1);
+  const sub2 = await d.rpc("events/subscribe", { name: "t3.prompt", delivery: { mode: "webhook", url: cb.url, secret: SECRET }, ttlMs: 1_000 });
+  assert.equal(sub2.id, sub1.id);
+  assert.equal(verifyCount, 1, "re-subscribing with same secret skips verification handshake");
+  assert.ok(sub2.refreshBefore, "ttlMs=1000 is clamped to MIN_TTL_MS");
+
+  // Delivery failure (500) returns clear error on /prompt while keeping subscription
+  deliverStatus = 500;
+  await assert.rejects(
+    async () => { for await (const _ of promptViaDaemon("s", "t-fail", "hi", new AbortController().signal, ipcPort, d.ipcToken)); },
+    /No se pudo entregar el evento t3\.prompt/,
+  );
+  assert.equal(d.activeSubs().length, 1);
+
+  // 410 Gone removes the subscription and persists removal, returning NO_SUB_ERROR
+  deliverStatus = 410;
+  await assert.rejects(
+    async () => { for await (const _ of promptViaDaemon("s", "t-gone", "hi", new AbortController().signal, ipcPort, d.ipcToken)); },
+    /No hay ninguna suscripción activa/,
+  );
+  assert.equal(d.activeSubs().length, 0);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(stateDir, "subscriptions.json"), "utf8")), []);
 });

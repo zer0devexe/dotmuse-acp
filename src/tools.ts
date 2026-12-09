@@ -282,6 +282,9 @@ export function resolveInside(cwd: string, p: unknown): string {
 }
 
 const isLink = (f: string) => { try { return fs.lstatSync(f).isSymbolicLink(); } catch { return false; } };
+/** True if the requested path (before symlink resolution) or resolved path is a symlink. */
+const isTargetLink = (cwd: string, p: unknown, resolved: string) =>
+  isLink(resolved) || isLink(path.resolve(fs.realpathSync(cwd), String(p ?? ".")));
 /** Reads only regular files of bounded size (no FIFOs or devices that could block). */
 function readRegular(f: string): string {
   const st = fs.statSync(f);
@@ -385,14 +388,14 @@ export async function runTool(c: ToolCall, cwd: string, signal: AbortSignal, pen
       }
       case "write_file": {
         const f = resolveInside(cwd, c.path);
-        if (isLink(f)) return `error: ${c.path} es un enlace simbólico; no se escribe a través de enlaces`;
+        if (isTargetLink(cwd, c.path, f)) return `error: ${c.path} es un enlace simbólico; no se escribe a través de enlaces`;
         fs.mkdirSync(path.dirname(f), { recursive: true });
         fs.writeFileSync(f, String(c.content ?? ""));
         return `escrito ${path.relative(cwd, f)} (${String(c.content ?? "").length} caracteres)`;
       }
       case "edit_file": {
         const f = resolveInside(cwd, c.path);
-        if (isLink(f)) return `error: ${c.path} es un enlace simbólico; no se escribe a través de enlaces`;
+        if (isTargetLink(cwd, c.path, f)) return `error: ${c.path} es un enlace simbólico; no se escribe a través de enlaces`;
         const src = readRegular(f);
         const old = String(c.old ?? "");
         const n = old ? src.split(old).length - 1 : 0;

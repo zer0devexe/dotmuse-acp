@@ -7,6 +7,7 @@ import { spawnSync } from "node:child_process";
 import {
   KeyedLock,
   acquireFileLock,
+  isPidAlive,
   ConversationStore,
   SharedSessionTracker,
   isConversationUrl,
@@ -213,4 +214,128 @@ test("aborting the last queued waiter keeps the active owner locked", async () =
   }
   await successor;
   assert.equal(acquired, true);
+});
+
+test("KeyedLock handles pre-aborted signals and idempotent double release", async () => {
+  const lock = new KeyedLock();
+  const ac = new AbortController();
+  ac.abort();
+  assert.equal(await lock.acquire("k", ac.signal), null);
+  assert.equal(await lock.withLock("k", ac.signal, async () => "nope"), null);
+
+  const rel = await lock.acquire("k");
+  assert.ok(rel);
+  rel();
+  rel(); // second call must be a safe no-op
+  assert.equal(await lock.withLock("k", undefined, async () => "ok"), "ok");
+});
+
+test("isPidAlive rejects invalid and dead PIDs and accepts current PID", () => {
+  for (const bad of [0, -1, 1.5, NaN, Infinity, -Infinity]) {
+    assert.equal(isPidAlive(bad), false, String(bad));
+  }
+  assert.equal(isPidAlive(process.pid), true);
+  const dead = spawnSync(process.execPath, ["-e", ""]).pid!;
+  assert.equal(isPidAlive(dead), false);
+});
+
+test("acquireFileLock handles pre-aborted signal, corrupt lockfile aging, double release and non-EEXIST errors", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dots-lock-edge-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const lockPath = path.join(dir, "test.lock");
+
+  const preAborted = new AbortController();
+  preAborted.abort();
+  assert.equal(await acquireFileLock(lockPath, preAborted.signal), null);
+  assert.equal(fs.existsSync(lockPath), false);
+
+  // Fresh corrupt lockfile is respected until corruptAgeMs elapses, then recovered.
+  fs.writeFileSync(lockPath, "{corrupt");
+  const shortAbort = new AbortController();
+  setTimeout(() => shortAbort.abort(), 30);
+  assert.equal(await acquireFileLock(lockPath, shortAbort.signal, { pollMs: 10, corruptAgeMs: 5_000 }), null);
+  assert.equal(fs.existsSync(lockPath), true, "fresh corrupt lockfile must not be stolen immediately");
+
+  // Once corruptAgeMs passes, it is reclaimed.
+  const rel = await acquireFileLock(lockPath, undefined, { pollMs: 10, corruptAgeMs: 10 });
+  assert.ok(rel);
+  rel();
+  // Re-acquire by a new owner, then call old rel() again -> must NOT unlink new owner's lock.
+  const rel2 = await acquireFileLock(lockPath, undefined, { pollMs: 10 });
+  assert.ok(rel2);
+  rel();
+  assert.equal(fs.existsSync(lockPath), true, "stale release callback must not remove another owner's lock");
+  rel2();
+  assert.equal(fs.existsSync(lockPath), false);
+
+  // A directory at lockPath must fail fast instead of spinning forever on EEXIST/EISDIR.
+  const dirLock = path.join(dir, "as-dir");
+  fs.mkdirSync(dirLock);
+  await assert.rejects(acquireFileLock(dirLock, undefined, { pollMs: 5 }), /es un directorio/);
+});
+
+test("isConversationUrl rejects malformed, non-http, hash-root and auth routes while allowing query/hash routes", () => {
+  for (const bad of [
+    "not a url",
+    "javascript:alert(1)",
+    "file:///etc/passwd",
+    "https://muse.ai/#/",
+    "https://muse.ai/signin",
+    "https://muse.ai/sign-in",
+    "https://muse.ai/oauth/callback",
+    "https://muse.ai/signup",
+    "https://muse.ai/join",
+    "https://muse.ai/new",
+    "https://muse.ai/threads/new",
+    "https://muse.ai/chats/new",
+  ]) {
+    assert.equal(isConversationUrl(bad, "https://muse.ai/"), false, bad);
+  }
+  assert.equal(isConversationUrl("https://muse.ai/home#chat-1", "https://muse.ai/"), true);
+  assert.equal(isConversationUrl("https://muse.ai/new?id=1", "https://muse.ai/"), true);
+});
+
+test("ConversationStore evicts oldest entries past 500, ignores array JSON and no-ops missing deletes", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dots-conv-evict-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new ConversationStore(dir);
+
+  // Deleting an absent key does not even create the file.
+  store.delete("meta", "missing");
+  assert.equal(fs.existsSync(store.filePath), false);
+
+  // Array JSON or empty url entries are handled safely.
+  fs.writeFileSync(store.filePath, "[]");
+  assert.equal(store.get("meta", "any"), undefined);
+  fs.writeFileSync(store.filePath, JSON.stringify({ "meta:empty": { url: "", updatedAt: 1 } }));
+  assert.equal(store.get("meta", "empty"), undefined);
+
+  // Pre-seed 502 records with ascending updatedAt, then set 1 more -> trims to 500 newest.
+  const seeded: Record<string, { url: string; updatedAt: number }> = {};
+  for (let i = 1; i <= 502; i++) {
+    seeded[`meta:s${i}`] = { url: `https://muse.ai/c/${i}`, updatedAt: i };
+  }
+  fs.writeFileSync(store.filePath, JSON.stringify(seeded));
+  store.set("meta", "s503", "https://muse.ai/c/503");
+
+  const stored = JSON.parse(fs.readFileSync(store.filePath, "utf8")) as Record<string, unknown>;
+  assert.equal(Object.keys(stored).length, 500);
+  assert.equal(store.get("meta", "s1"), undefined);
+  assert.equal(store.get("meta", "s3"), undefined);
+  assert.equal(store.get("meta", "s4"), "https://muse.ai/c/4");
+  assert.equal(store.get("meta", "s503"), "https://muse.ai/c/503");
+});
+
+test("SharedSessionTracker ignores corrupt or incomplete JSON", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dots-tracker-bad-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const tracker = new SharedSessionTracker(dir);
+
+  fs.writeFileSync(tracker.filePath, "{bad");
+  assert.equal(tracker.read(), null);
+  assert.equal(tracker.didSwitch("s", "/p"), false);
+
+  fs.writeFileSync(tracker.filePath, JSON.stringify({ sessionId: "s" }));
+  assert.equal(tracker.read(), null);
+  assert.equal(tracker.didSwitch("s", "/p"), false);
 });
