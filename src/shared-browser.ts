@@ -183,7 +183,7 @@ function removeClientFile(file: string) {
 /** Other processes still attached to the profile's browser (dead ones are pruned). */
 export function liveClients(profileDir: string, exceptFile?: string): string[] {
   const dir = path.join(profileDir, CLIENTS_DIR);
-  let names: string[] = [];
+  let names: string[];
   try { names = fs.readdirSync(dir); } catch { return []; }
   const alive: string[] = [];
   for (const name of names) {

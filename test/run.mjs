@@ -12,9 +12,10 @@ const suites = [
 const files = suites.flatMap(([dir, suffix]) =>
   readdirSync(dir).filter((name) => name.endsWith(suffix)).map((name) => join(dir, name)),
 );
+const extraArgs = process.argv.slice(2);
 const tempDataDir = process.env.DOTS_DATA_DIR ? null : mkdtempSync(join(tmpdir(), "dots-acp-test-data-"));
 try {
-  const result = spawnSync(process.execPath, ["--test", ...files], {
+  const result = spawnSync(process.execPath, ["--test", ...extraArgs, ...files], {
     stdio: "inherit",
     env: {
       ...process.env,

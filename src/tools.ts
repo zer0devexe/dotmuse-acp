@@ -17,7 +17,7 @@ export const TOOL_PROCESS_GRACE_MS = 3_000;
 const CMD_TIMEOUT_MS = posInt(process.env.DOTS_TOOL_TIMEOUT_MS, 120_000, 3_600_000);
 const MAX_READ_BYTES = 5_000_000;
 /** Files whose content should not reach a web chat without asking. */
-const SENSITIVE = /(^|[\/\\])(\.env(\..*)?|\.npmrc|\.netrc|\.pypirc|id_[a-z0-9]+|.*\.(pem|key|p12|pfx)|credentials(\.json)?|secrets?(\.[a-z]+)?)$/i;
+const SENSITIVE = /(^|[/\\])(\.env(\..*)?|\.npmrc|\.netrc|\.pypirc|id_[a-z0-9]+|.*\.(pem|key|p12|pfx)|credentials(\.json)?|secrets?(\.[a-z]+)?)$/i;
 /** Glob form of SENSITIVE, excluded from `rg` and `grep` searches unless the user names a sensitive path. */
 export const SENSITIVE_GLOBS = [".env*", ".npmrc", ".netrc", ".pypirc", "id_*", "*.pem", "*.key", "*.p12", "*.pfx", "*credentials*", "*secret*"];
 
@@ -100,7 +100,7 @@ function balancedJson(text: string, i: number): string | null {
 /** Web chats may render the fence as a code block, so the page text loses the ```: "tool\n{...}". */
 function unfencedBlocks(text: string): string[] {
   const out: string[] = [];
-  const re = /^tool[ \t]*\n[ \t]*(?=[{\[])/gm;
+  const re = /^tool[ \t]*\n[ \t]*(?=[{[])/gm;
   let m;
   while ((m = re.exec(text))) {
     const body = balancedJson(text, m.index + m[0].length);
@@ -273,11 +273,10 @@ export function toolTitle(c: ToolCall): string {
 export function resolveInside(cwd: string, p: unknown): string {
   const root = fs.realpathSync(cwd);
   const target = path.resolve(root, String(p ?? "."));
-  let real = target;
   // For files not created yet, check the closest existing parent.
   let probe = target;
   while (!fs.existsSync(probe) && path.dirname(probe) !== probe) probe = path.dirname(probe);
-  real = path.join(fs.realpathSync(probe), path.relative(probe, target));
+  const real = path.join(fs.realpathSync(probe), path.relative(probe, target));
   if (real !== root && !real.startsWith(root + path.sep)) throw new Error(`ruta fuera del proyecto: ${p}`);
   return real;
 }

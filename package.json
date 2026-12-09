@@ -10,22 +10,30 @@
   "main": "dist/index.js",
   "scripts": {
     "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "lint": "eslint .",
     "login": "node bin/dots-acp.js login",
     "start": "node bin/dots-acp.js",
     "serve": "node bin/dots-acp.js serve",
     "test": "pnpm run build && node test/run.mjs",
+    "coverage": "pnpm run build && node test/run.mjs --experimental-test-coverage",
     "postinstall": "playwright install chromium"
   },
   "engines": {
-    "node": ">=20"
+    "node": "^20.19.0 || ^22.13.0 || >=24"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "^2.12.1",
     "playwright": "^1.65.2"
   },
   "devDependencies": {
+    "@eslint/js": "^10.0.1",
     "@types/node": "^26.6.11",
-    "typescript": "^7.0.2"
+    "eslint": "^10.16.0",
+    "globals": "^17.15.0",
+    "typescript": "npm:@typescript/typescript6@^6.0.2",
+    "typescript-eslint": "^8.75.0",
+    "typescript7": "npm:typescript@^7.0.2"
   },
   "license": "MIT",
   "keywords": [
