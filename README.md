@@ -1,3 +1,5 @@
+[![CI](https://github.com/zer0devexe/dotmuse-acp/actions/workflows/ci.yml/badge.svg)](https://github.com/zer0devexe/dotmuse-acp/actions/workflows/ci.yml)
+
 ![dotmuse-acp — Conector ACP y MCP para Dot y Muse](docs/banner.svg)
 
 # dotmuse-acp
