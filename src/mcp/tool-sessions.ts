@@ -86,6 +86,8 @@ export type DelegateMode = "yes" | "nested" | "no";
 export type ToolCredentials = { registrationId: string; toolToken: string };
 export type ToolRegistration = { sessionId: string; registrationId: string };
 export type ToolActivity = { activeCalls: number; lastCallAt: number | null };
+type PermissionOutcome = "allowed" | "denied" | "expired" | "cancelled";
+
 export type ToolEvent =
   | { type: "started"; toolCallId: string; call: ToolCall; permissionDeadline?: number }
   | { type: "running"; toolCallId: string }
@@ -280,19 +282,28 @@ export class ToolSessions {
     }
   }
 
-  private ask(session: ToolSession, id: string, signal: AbortSignal, deadline: number): Promise<boolean> {
+  private ask(session: ToolSession, id: string, signal: AbortSignal, deadline: number): Promise<PermissionOutcome> {
     return new Promise((resolve) => {
-      const onAbort = () => done(false);
-      const timer = setTimeout(onAbort, Math.max(0, deadline - Date.now()));
-      function done(allowed: boolean) {
+      const onAbort = () => done("cancelled");
+      const timer = setTimeout(() => done("expired"), Math.max(0, deadline - Date.now()));
+      function done(outcome: PermissionOutcome) {
         clearTimeout(timer);
         signal.removeEventListener("abort", onAbort);
         session.permissions.delete(id);
-        const accepted = !signal.aborted && Date.now() < deadline;
-        resolve(allowed && accepted);
-        return accepted;
+        resolve(outcome);
       }
-      session.permissions.set(id, done);
+      session.permissions.set(id, (allowed) => {
+        if (signal.aborted) {
+          done("cancelled");
+          return false;
+        }
+        if (Date.now() >= deadline) {
+          done("expired");
+          return false;
+        }
+        done(allowed ? "allowed" : "denied");
+        return true;
+      });
       signal.addEventListener("abort", onAbort, { once: true });
     });
   }
@@ -331,10 +342,9 @@ export class ToolSessions {
     session.active.add(toolCallId);
     session.lastCallAt = Date.now();
     this.emit(session, { type: "started", toolCallId, call, permissionDeadline });
-    const allowed = permissionDeadline === undefined || await this.ask(session, toolCallId, signal, permissionDeadline);
-    if (!allowed || signal.aborted) {
-      const expired = permissionDeadline !== undefined && Date.now() >= permissionDeadline;
-      const output = signal.aborted ? "Llamada MCP cancelada." : expired
+    const permission = permissionDeadline === undefined ? "allowed" : await this.ask(session, toolCallId, signal, permissionDeadline);
+    if (permission !== "allowed" || signal.aborted) {
+      const output = signal.aborted || permission === "cancelled" ? "Llamada MCP cancelada." : permission === "expired"
         ? "Permiso rechazado por tiempo de espera agotado." : "Permiso rechazado en T3 Code.";
       this.finish(session, toolCallId, output, true);
       return result(output, true);
