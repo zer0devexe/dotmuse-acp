@@ -90,7 +90,7 @@ Las suscripciones a `t3.prompt` en ChatGPT tienen un TTL por defecto de **24 hor
   ```text
   no pude iniciar un chat nuevo … (no_button)
   ```
-- Si Jarvis intenta autodelegarse una subtarea, `dots-acp` la rechaza indicando que la conversación es compartida.
+- Si J.A.R.V.I.S intenta autodelegarse una subtarea, `dots-acp` la rechaza indicando que la conversación es compartida.
 
 ### Por qué ocurre
 
