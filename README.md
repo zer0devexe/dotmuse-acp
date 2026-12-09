@@ -20,6 +20,14 @@ Usa tus asistentes de **ChatGPT Dot** (`chatgpt.com/dots`) y **Muse** (`muse.ai`
 
 ---
 
+## Diagnóstico local
+
+Ejecuta `dots-acp doctor` para comprobar Node.js, el ejecutable de Chromium, el acceso CDP de Dot y Muse, el IPC del daemon MCP, el archivo `mcp-token`, las suscripciones caducadas en disco y el tamaño del log.
+
+El comando lee el estado local sin crear archivos, iniciar procesos ni limpiar suscripciones. Un navegador cerrado aparece como CDP inaccesible, incluso si Chromium está instalado. La presencia del almacén de cookies indica que el perfil se ha inicializado. Para confirmar que la sesión sigue vigente, abre el perfil con `dots-acp login` o `muse-acp login`. En Windows, el diagnóstico comprueba el archivo del token sin validar su ACL.
+
+Usa `dots-acp doctor --json` para obtener un objeto con `ok` y `checks`. Cada comprobación tiene `id`, `status` (`OK` o `FALLO`), `detail` y, si falla, `advice`. El comando devuelve 0 si pasan todas las comprobaciones, 1 si alguna falla y 2 si recibe argumentos inválidos.
+
 ## Instalación e inicio rápido
 
 Requiere **Node.js 20.19+, 22.13+ o 24+** (el runtime funciona en Node 20+, pero desarrollo y `pnpm run lint` con ESLint 10 exigen `^20.19.0 || ^22.13.0 || >=24`) y **[pnpm](https://pnpm.io)** (`corepack enable`). En Windows, consulta además [`docs/windows.md`](docs/windows.md).
