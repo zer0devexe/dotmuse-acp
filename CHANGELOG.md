@@ -8,6 +8,8 @@ El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y e
 
 ### Añadido
 
+- **Apagado limpio ante `SIGTERM`/`SIGINT`:** el agente ACP deja de aceptar prompts, da a los turnos en curso hasta `DOTS_SHUTDOWN_TIMEOUT_MS` (10 s por defecto) para terminar y después los cancela antes de cerrar la conexión y liberar el navegador y sus locks. El daemon MCP (`serve`) deja de aceptar conexiones, espera a los turnos pendientes con el mismo límite, cierra los restantes con un error explícito, guarda las suscripciones de forma atómica (escritura temporal + `rename`) y cierra las sesiones de herramientas. Una segunda señal fuerza la salida.
+- **Reintentos con backoff ante caídas de CDP:** si la conexión CDP con Chromium se pierde en mitad de un turno, se reconecta y se reenvía el mensaje con backoff exponencial con jitter (hasta `DOTS_CDP_RETRIES`, 3 por defecto), solo mientras aún no se haya emitido texto de la respuesta para no duplicar salida.
 - **Logs estructurados:** `DOTS_LOG_FORMAT=json` emite un objeto JSON por línea en stderr y en el archivo de log.
 
 - **`dots-acp doctor [--json]`:** comprueba Node.js, Chromium y CDP, perfiles de Dot y Muse, IPC del daemon, permisos del token MCP, suscripciones caducadas y tamaño del log sin modificar el estado local.
