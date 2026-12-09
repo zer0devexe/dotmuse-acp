@@ -449,12 +449,12 @@ export class Daemon {
 
   /** IPC: POST /prompt {sessionId, turnId, text} -> NDJSON stream of {text, done} or {error}. */
   private async handleIpc(req: http.IncomingMessage, res: http.ServerResponse) {
-    const auth = req.headers.authorization ?? "";
-    if (!auth.startsWith("Bearer ") || !safeEqual(auth.slice(7), this.ipcToken)) { res.writeHead(401).end(); return; }
     if (req.method === "GET" && req.url === "/health") {
       res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true }));
       return;
     }
+    const auth = req.headers.authorization ?? "";
+    if (!auth.startsWith("Bearer ") || !safeEqual(auth.slice(7), this.ipcToken)) { res.writeHead(401).end(); return; }
     if (req.method === "GET" && req.url === "/status") {
       res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ subscriptions: this.activeSubs().length }));
       return;

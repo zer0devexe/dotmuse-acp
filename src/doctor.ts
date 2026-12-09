@@ -17,7 +17,6 @@ const defaults = {
   profileOverride: process.env.DOTS_PROFILE_DIR,
   cdpPortOverride: process.env.DOTS_CDP_PORT,
   ipcPort: IPC_PORT,
-  ipcToken: process.env.DOTS_IPC_TOKEN,
   stat: statSync,
   lstat: lstatSync,
   read: (file: string) => readFileSync(file, "utf8"),
@@ -33,13 +32,12 @@ function check(id: string, ok: boolean, detail: string, advice?: string): Check 
   return { id, status: ok ? "OK" : "FALLO", detail, ...(ok ? {} : { advice }) };
 }
 
-async function probe(fetchLocal: typeof fetch, port: number, route: string, token?: string) {
+async function probe(fetchLocal: typeof fetch, port: number, route: string) {
   if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
   try {
     const response = await fetchLocal(`http://127.0.0.1:${port}${route}`, {
       redirect: "error",
       signal: AbortSignal.timeout(1500),
-      headers: token ? { authorization: `Bearer ${token}` } : undefined,
     });
     if (response.ok) return await response.json();
     await response.body?.cancel();
@@ -87,14 +85,10 @@ export async function diagnose(overrides: Partial<typeof defaults> = {}): Promis
   }));
   results.push(...browsers.flat());
 
-  let ipcToken = d.ipcToken;
-  if (!ipcToken) {
-    try { ipcToken = d.read(join(d.configDir, "ipc-token")).trim(); } catch {}
-  }
-  const health = ipcToken ? await probe(d.fetch, d.ipcPort, "/health", ipcToken) : null;
+  const health = await probe(d.fetch, d.ipcPort, "/health");
   results.push(check("ipc", health?.ok === true, health?.ok === true
     ? "El daemon MCP responde por IPC." : "El daemon MCP no respondió al diagnóstico IPC.",
-  "Arranca dots-acp serve con la misma versión y comprueba DOTS_IPC_PORT y las credenciales IPC."));
+  "Arranca dots-acp serve con la misma versión y comprueba DOTS_IPC_PORT."));
 
   const tokenFile = join(d.configDir, "mcp-token");
   try {
