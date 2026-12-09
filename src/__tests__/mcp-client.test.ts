@@ -31,3 +31,15 @@ test("automatic text fallback logs the missing credential, transport or daemon e
   assert.equal(stderr.mock.callCount(), logged);
   assert.ok(!JSON.stringify(stderr.mock.calls.map((call) => call.arguments)).includes(process.env.DOTS_IPC_TOKEN));
 });
+
+test("a prompt stream that ends without a terminal message is an error", async (t) => {
+  const { promptViaDaemon } = await import("../mcp/client.js");
+  t.mock.method(globalThis, "fetch", async () => new Response('{"text":"partial","done":false}\n'));
+  const chunks: string[] = [];
+  await assert.rejects(async () => {
+    for await (const chunk of promptViaDaemon("session", "turn", "prompt", new AbortController().signal, 1, "token")) {
+      chunks.push(chunk.text);
+    }
+  }, /antes de finalizar el turno/);
+  assert.deepEqual(chunks, ["partial"]);
+});

@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from "node:timers/promises";
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 
 export const MAX_PAYLOAD = 256 * 1024;
@@ -34,12 +35,13 @@ import { safeEqual } from "../secure.js";
 
 export type PostResult = { ok: boolean; status: number; json?: any; error?: string };
 
-export async function postSigned(url: string, secret: string, subId: string, id: string, body: string, timeoutMs = 10_000): Promise<PostResult> {
+export async function postSigned(url: string, secret: string, subId: string, id: string, body: string, timeoutMs = 10_000, signal?: AbortSignal): Promise<PostResult> {
   if (Buffer.byteLength(body) > MAX_PAYLOAD) return { ok: false, status: 413, error: "payload too large" };
   const ts = Math.floor(Date.now() / 1000);
   try {
+    const timeout = AbortSignal.timeout(timeoutMs);
     const res = await fetch(url, {
-      method: "POST", redirect: "manual", signal: AbortSignal.timeout(timeoutMs),
+      method: "POST", redirect: "manual", signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       headers: {
         "content-type": "application/json", "webhook-id": id, "webhook-timestamp": String(ts),
         "webhook-signature": sign(secret, id, ts, body), "x-mcp-subscription-id": subId,
@@ -64,12 +66,17 @@ export async function verifyCallback(url: string, secret: string, subId: string,
 }
 
 /** Deliver with bounded exponential backoff; no retry on 410/413 or redirects. */
-export async function deliver(url: string, secret: string, subId: string, body: string, eventId: string, attempts = 5, baseMs = 500): Promise<PostResult> {
+export async function deliver(url: string, secret: string, subId: string, body: string, eventId: string, attempts = 5, baseMs = 500, signal?: AbortSignal): Promise<PostResult> {
   let r: PostResult = { ok: false, status: 0 };
   for (let i = 0; i < attempts; i++) {
-    r = await postSigned(url, secret, subId, eventId, body);
+    if (signal?.aborted) break;
+    r = await postSigned(url, secret, subId, eventId, body, undefined, signal);
     if (r.ok || r.status === 410 || r.status === 413 || (r.status >= 300 && r.status < 400)) return r;
-    if (i < attempts - 1) await new Promise((res) => setTimeout(res, baseMs * 2 ** i));
+    if (signal?.aborted) break;
+    if (i < attempts - 1) {
+      try { await sleep(baseMs * 2 ** i, undefined, { signal }); }
+      catch (error) { if (!signal?.aborted) throw error; }
+    }
   }
   return r;
 }

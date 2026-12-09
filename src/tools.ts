@@ -287,6 +287,7 @@ export async function runTool(c: ToolCall, cwd: string, signal: AbortSignal, pen
     switch (c.name) {
       case "list_dir": {
         const dir = resolveInside(cwd, c.path);
+        if (SENSITIVE.test(dir) && !touchesSensitive(c)) return "error: usa la ruta real del directorio sensible";
         return cap(fs.readdirSync(dir, { withFileTypes: true })
           .filter((e) => e.name !== ".git" && e.name !== "node_modules")
           .map((e) => e.name + (e.isDirectory() ? "/" : "")).sort().join("\n") || "(vacía)");
@@ -305,10 +306,11 @@ export async function runTool(c: ToolCall, cwd: string, signal: AbortSignal, pen
       }
       case "search": {
         const where = resolveInside(cwd, c.path);
-        const named = SENSITIVE.test(normPath(c.path));
+        const named = touchesSensitive(c);
+        if (SENSITIVE.test(where) && !named) return "error: usa la ruta real del archivo o directorio sensible";
         const hide = named ? [] : SENSITIVE_GLOBS.flatMap((g) => ["--glob", `!${g}`]);
         const grepHide = named ? [] : SENSITIVE_GLOBS.map((g) => `--exclude=${g}`);
-        return cap(await exec("rg", ["-n", "--no-heading", "-m", "50", ...hide, "--", String(c.pattern ?? ""), where], cwd, signal, pendingKills)
+        return cap(await exec("rg", ["--no-config", "-n", "--no-heading", "-m", "50", ...hide, "--", String(c.pattern ?? ""), where], cwd, signal, pendingKills)
           .then((r) => r.startsWith("error:") ? exec("grep", ["-rnE", "--exclude-dir=node_modules", "--exclude-dir=.git", ...grepHide, "--", String(c.pattern ?? ""), where], cwd, signal, pendingKills) : r));
       }
       case "write_file": {
