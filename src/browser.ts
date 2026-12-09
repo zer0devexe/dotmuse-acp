@@ -1184,12 +1184,11 @@ async function sendAndStreamNow(
   // only messages that appear after we send are part of this turn.
   let prevCount = -1;
   let zeroCount = 0;
-  let historyLoaded = false; // count settled (or stayed empty); false if we gave up waiting
   for (let i = 0; i < 15; i++) {
     if (signal.aborted) return "cancelled";
     const n = await page.locator(selectors.assistantMessage).count();
-    if (n === prevCount && n > 0) { historyLoaded = true; break; }
-    if (n === 0 && ++zeroCount >= 3) { historyLoaded = true; break; }
+    if (n === prevCount && n > 0) break;
+    if (n === 0 && ++zeroCount >= 3) break;
     if (n > 0) zeroCount = 0;
     prevCount = n;
     await page.waitForTimeout(pollIntervalMs);
@@ -1204,7 +1203,11 @@ async function sendAndStreamNow(
   let alreadySent = false;
   if (resume?.recovering && resume.mineBefore !== undefined) {
     alreadySent = await messageAlreadySent(
-      async () => ({ threadId: threadIdOf(page.url()), loaded: historyLoaded, mine: await countMine(page, text) }),
+      async () => {
+        const mine = await countMine(page, text);
+        // The UI can hydrate in batches. Only a new copy proves delivery.
+        return { threadId: threadIdOf(page.url()), loaded: mine > resume.mineBefore!, mine };
+      },
       { mineBefore: resume.mineBefore, threadId: resume.threadId },
     );
     if (alreadySent) {
