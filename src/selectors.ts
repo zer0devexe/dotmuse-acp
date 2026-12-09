@@ -40,6 +40,11 @@ const chatgptSelectors = {
    * Empty for ChatGPT Dots: each Dot has a single continuous conversation (chatgpt.com/dots/home).
    */
   newChatButton: "",
+  /**
+   * Exact, verified new-chat control, tried on its own before `newChatButton` (a comma list matches in
+   * DOM order, not in list order, so it cannot express priority).
+   */
+  newChatButtonExact: "",
   /** Optional menu entry to pick when `newChatButton` opens a "create" menu instead of a chat. */
   newChatMenuItem: "",
   /** Optional keyboard shortcut that opens a new chat, tried when no `newChatButton` is visible. */
@@ -53,7 +58,7 @@ const chatgptSelectors = {
   },
 };
 
-/** muse.ai (Meta). Core selectors checked against the live page on 2026-12-04; new-chat selectors proposed (see newChatButton). */
+/** muse.ai (Meta). Core selectors checked against the live page on 2026-12-04; new-chat button verified live on 2026-12-09. */
 const metaSelectors: typeof chatgptSelectors = {
   composer: 'textarea[aria-label="Message"]:visible, textarea[aria-label="Mensaje"]:visible, [contenteditable="true"][aria-label="Message"]:visible, [contenteditable="true"][aria-label="Mensaje"]:visible',
   sendButton: 'button[aria-label="Send" i], button[aria-label*="Send message" i], button[aria-label="Enviar" i], button[aria-label*="Enviar mensaje" i]',
@@ -66,11 +71,16 @@ const metaSelectors: typeof chatgptSelectors = {
   assistantMarkdown: '[data-message-accessibility-surrogate="true"]',
   assistantSurrogate: '[data-message-accessibility-surrogate="true"]',
   loginButton: 'a[href*="login" i]:visible, button:has-text("Log in"):visible, button:has-text("Iniciar sesión"):visible',
-  // New chat. Not verified against the live page (the browser was busy): candidates for the "+" in a
+  // New chat. The first entry was verified live; the rest are fallbacks: candidates for the "+" in a
   // square in the left icon rail (under chats / search / notes / ideas / tasks / apps), most specific
   // first. Playwright picks the first visible match in page order. If none matches, openSessionConversation
   // logs "no_button" and falls back to the shared conversation (turns run one at a time). See notes/selectors.md.
+  newChatButtonExact: 'button[data-testid="hatch-chat-compose"]:visible',
   newChatButton: [
+    // Verified live 2026-12-09: the "+" next to "Side chats" in the left panel is
+    // <button data-testid="hatch-chat-compose" aria-label="New side chat" title="New side chat">.
+    // There is no stable new-chat URL (/new and /chat/new just render the main chat).
+    'button[data-testid="hatch-chat-compose"]:visible',
     // Accessible name of the "+" (English / Spanish UI).
     ...["New chat", "New side chat", "New conversation", "Start a new chat", "Start new chat", "Nuevo chat", "Nueva conversación", "Nuevo chat lateral"]
       .flatMap((n) => [`button[aria-label*="${n}" i]:visible`, `a[aria-label*="${n}" i]:visible`, `[role="button"][aria-label*="${n}" i]:visible`, `[title*="${n}" i]:visible`]),
