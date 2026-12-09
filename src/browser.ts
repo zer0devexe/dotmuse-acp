@@ -5,6 +5,8 @@ import { BACKEND, urlFor, selectorsFor, type Backend } from "./selectors.js";
 import { log } from "./log.js";
 import { escapeRegExp } from "./secure.js";
 import { attachSharedBrowser, type SharedBrowserHandle } from "./shared-browser.js";
+import { messageAlreadySent, sendWithCdpRetry, type SendResume } from "./shutdown.js";
+export { UNCERTAIN_SEND, type SendResume } from "./shutdown.js";
 import {
   KeyedLock,
   acquireFileLock,
@@ -544,7 +546,14 @@ export type SendOptions = {
   onFinalReply?: (reply: string) => void;
   /** Optional MCP tool activity signal for this session (active call count + last call timestamp). */
   toolActivity?: (refresh?: boolean) => Promise<ToolActivity> | ToolActivity;
+  /**
+   * CDP-retry bookkeeping shared across attempts of one send. The first attempt records how many
+   * copies of the message were in the thread before sending; a recovering attempt recounts them
+   * in the same thread and only resends if the message is not there.
+   */
+  resume?: SendResume;
 };
+
 
 export type TurnContext = {
   /** True if this session has its own dedicated web conversation; false if sharing the assistant's chat. */
@@ -1095,6 +1104,12 @@ async function focusComposer(page: Page, composer: ReturnType<Page["locator"]>):
   await composer.focus({ timeout: 3_000 });
 }
 
+/** Stable id of the conversation the tab shows (its URL path), or undefined if it is not a conversation. */
+function threadIdOf(url: string): string | undefined {
+  if (!isConversationUrl(url, CHATGPT_URL)) return undefined;
+  return new URL(url).pathname.replace(/\/+$/, "");
+}
+
 /** How many of the user's own messages contain `sent`. */
 async function countMine(page: Page, sent: string): Promise<number> {
   return page.evaluate(
@@ -1184,6 +1199,23 @@ async function sendAndStreamNow(
     selectors.assistantMessage,
   ));
   const mineBefore = await countMine(page, text);
+  const resume = sendOpts?.resume;
+  let alreadySent = false;
+  if (resume?.recovering && resume.mineBefore !== undefined) {
+    alreadySent = await messageAlreadySent(
+      async () => {
+        const mine = await countMine(page, text);
+        // The UI can hydrate in batches. Only a new copy proves delivery.
+        return { threadId: threadIdOf(page.url()), loaded: mine > resume.mineBefore!, mine };
+      },
+      { mineBefore: resume.mineBefore, threadId: resume.threadId },
+    );
+    if (alreadySent) {
+      // Replies already under our message belong to this turn: do not treat them as history.
+      for (const m of await repliesAfter(page, text)) seen.delete(m.id);
+      log("CDP recuperado: el mensaje ya estaba en el chat; se reanuda la lectura sin reenviarlo.");
+    }
+  }
   // Type, making sure the text actually landed (the page may still be hydrating).
   const composer = page.locator(selectors.composer).first();
   const send = page.locator(selectors.sendButton).first();
@@ -1233,9 +1265,12 @@ async function sendAndStreamNow(
     }
     return false;
   };
-  if (!(await typeAndSend(mineBefore)) || !(await waitForSent(mineBefore, "El mensaje no apareció en el chat del Dot."))) {
+  if (!alreadySent && resume) { resume.mineBefore = mineBefore; resume.threadId = threadIdOf(page.url()); }
+  if (!alreadySent && (!(await typeAndSend(mineBefore)) || !(await waitForSent(mineBefore, "El mensaje no apareció en el chat del Dot.")))) {
     return "cancelled";
   }
+  // A new chat only gets its conversation URL once the message lands: record the thread it went to.
+  if (!alreadySent && resume) resume.threadId = threadIdOf(page.url());
   const sentAt = Date.now();
   const stallReloadMs = opts?.stallReloadMs ?? parseMs(process.env.DOTS_STALL_RELOAD_MS, DEFAULT_STALL_RELOAD_MS);
   let reloaded = false;
@@ -1466,10 +1501,14 @@ async function runWithSharedLock(
     if (!releaseFile) return "cancelled";
     const page = await openDot();
     if (signal.aborted) return "cancelled";
+    let current = page;
     return await fn({
       isolated: false,
       url: page.url(),
-      send: (text, onDelta, sig, sendOpts) => sendRaw(page, text, onDelta, sig, sendOpts),
+      send: (text, onDelta, sig, sendOpts) => sendWithCdpRetry(sig, onDelta, async (delta, n, resume) => {
+        if (n > 1) current = await openDot();
+        return sendRaw(current, text, delta, sig, { ...sendOpts, resume });
+      }),
     });
   } finally {
     releaseFile?.();
@@ -1496,12 +1535,20 @@ async function runTurn(
     const entry = await openSessionConversation(sessionId, signal);
     if (!entry || signal.aborted) return "cancelled";
     if (entry.isolated && entry.page) {
-      const page = entry.page;
+      const page: Page = entry.page;
       return await fn({
         isolated: true,
         url: page.url(),
         send: async (text, onDelta, sig, sendOpts) => {
-          const res = await sendRaw(page, text, onDelta, sig, sendOpts);
+          let current = page;
+          const res = await sendWithCdpRetry(sig, onDelta, async (delta, n, resume) => {
+            if (n > 1) {
+              const reopened = await openSessionConversation(sessionId, sig);
+              if (!reopened?.page) throw new Error("Browser has been closed: no se pudo reabrir la conversación tras perder CDP.");
+              current = reopened.page;
+            }
+            return sendRaw(current, text, delta, sig, { ...sendOpts, resume });
+          });
           captureUrl(sessionId, entry);
           return res;
         },

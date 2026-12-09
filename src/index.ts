@@ -44,7 +44,12 @@ async function run() {
   if (process.platform === "win32") signals.push("SIGBREAK");
 
   function stop(signal: NodeJS.Signals) {
-    if (shutdown.signal.aborted) return;
+    if (shutdown.signal.aborted) {
+      // Second signal: the user does not want to wait for the graceful drain.
+      log(`${signal} de nuevo: salida forzada.`);
+      void closeContext().finally(async () => { await flushLog(); process.exit(process.exitCode ?? 1); });
+      return;
+    }
     process.exitCode = signal === "SIGINT" ? 130 : signal === "SIGTERM" ? 143 : 149;
     shutdown.abort();
     if (cmd === "login") void closeContext().finally(async () => { await flushLog(); process.exit(); });
