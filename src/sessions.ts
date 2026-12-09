@@ -161,15 +161,21 @@ export async function acquireFileLock(
           continue;
         }
       } else {
+        let st: fs.Stats;
         try {
-          const st = fs.statSync(lockPath);
-          if (Date.now() - st.mtimeMs >= corruptAgeMs) {
-            try { fs.unlinkSync(lockPath); } catch {}
-            continue;
-          }
+          st = fs.statSync(lockPath);
         } catch {
           // Lockfile disappeared between open and stat: retry immediately.
           continue;
+        }
+        if (st.isDirectory()) throw new Error(`El lockfile ${lockPath} es un directorio`, { cause: e });
+        if (Date.now() - st.mtimeMs >= corruptAgeMs) {
+          try {
+            fs.unlinkSync(lockPath);
+            continue;
+          } catch (unlinkErr: any) {
+            if (unlinkErr?.code === "ENOENT") continue;
+          }
         }
       }
 
