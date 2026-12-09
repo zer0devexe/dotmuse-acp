@@ -26,10 +26,20 @@ async function start(t: TestContext, options: Partial<DaemonOptions> = {}) {
   return { daemon, mcpPort, url: `http://${options.host ?? "127.0.0.1"}:${mcpPort}/mcp/test-token` };
 }
 
-function rawRequest(port: number, initial: string, trickle?: string): Promise<string> {
+function rawRequest(port: number, initial: string, trickleForMs = 0): Promise<string> {
   return new Promise((resolve, reject) => {
-    const socket = net.createConnection(port, "127.0.0.1", () => socket.write(initial));
-    const timer = trickle ? setInterval(() => socket.write(trickle), 25) : undefined;
+    let timer: NodeJS.Timeout | undefined;
+    const socket = net.createConnection(port, "127.0.0.1", () => {
+      const stopAt = performance.now() + trickleForMs;
+      socket.write(initial);
+      if (trickleForMs > 0) {
+        timer = setInterval(() => {
+          // Stop writing before the server may close the socket with its timeout response.
+          if (performance.now() < stopAt) socket.write("x");
+          else clearInterval(timer);
+        }, 25);
+      }
+    });
     let response = "";
     socket.setEncoding("utf8");
     socket.on("data", (chunk) => { response += chunk; });
@@ -67,10 +77,12 @@ test("MCP rejects oversized fixed and chunked bodies", async (t) => {
 });
 
 test("MCP times out trickling headers and bodies without interrupting RPC execution", async (t) => {
-  const { daemon, mcpPort, url } = await start(t, { mcpReadTimeoutMs: 200 });
+  const mcpReadTimeoutMs = 200;
+  const { daemon, mcpPort, url } = await start(t, { mcpReadTimeoutMs });
+  const trickleForMs = mcpReadTimeoutMs - 25;
   const [headers, body] = await Promise.all([
-    rawRequest(mcpPort, requestStart + "X-Slow: ", "x"),
-    rawRequest(mcpPort, requestStart + "Content-Length: 1000\r\n\r\n", "x"),
+    rawRequest(mcpPort, requestStart + "X-Slow: ", trickleForMs),
+    rawRequest(mcpPort, requestStart + "Content-Length: 1000\r\n\r\n", trickleForMs),
   ]);
   assert.match(headers, /^HTTP\/1\.1 408 /);
   assert.match(body, /^HTTP\/1\.1 408 /);
