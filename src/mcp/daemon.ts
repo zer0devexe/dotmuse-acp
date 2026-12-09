@@ -595,11 +595,11 @@ export async function runServe(signal: AbortSignal) {
   const { token, created } = loadOrCreateToken();
   const mcpPort = Number(process.env.DOTS_MCP_PORT ?? 8787);
   const d = new Daemon({ token, stateDir: CONFIG_DIR, mcpPort, ipcPort: IPC_PORT });
-  await d.start();
+  const bound = await d.start();
   if (created) log(`Token MCP generado y guardado en ${path.join(CONFIG_DIR, "mcp-token")}`);
   const shown = DEBUG ? token : "<token>";
-  log(`MCP escuchando en http://127.0.0.1:${mcpPort}/mcp/${shown}  (o /mcp con Authorization: Bearer <token>; token en ${path.join(CONFIG_DIR, "mcp-token")})`);
-  log(`IPC local en http://127.0.0.1:${IPC_PORT}; suscripciones activas: ${d.activeSubs().length}`);
+  log(`MCP escuchando en http://127.0.0.1:${bound.mcpPort}/mcp/${shown}  (o /mcp con Authorization: Bearer <token>; token en ${path.join(CONFIG_DIR, "mcp-token")})`);
+  log(`IPC local en http://127.0.0.1:${bound.ipcPort}; suscripciones activas: ${d.activeSubs().length}`);
   if (!signal.aborted) {
     await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
   }

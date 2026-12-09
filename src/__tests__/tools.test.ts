@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { parseToolCalls, toolProseStream, runTool, needsPermission, resolveInside, SENSITIVE_GLOBS } from "../tools.js";
+import { parseToolCalls, toolProseStream, runTool, needsPermission, resolveInside, SENSITIVE_GLOBS, toolTitle, formatResults, TOOL_PROCESS_GRACE_MS } from "../tools.js";
 
 test("parses tool blocks and reports bad JSON", () => {
   const { calls, errors } = parseToolCalls('hola\n```tool\n{"name":"read_file","path":"a"}\n```\n```tool\n{oops}\n```');
@@ -220,4 +220,104 @@ test("tool display filtering streams prose before an incomplete tool block", () 
     stream("", true);
     assert.equal(output, "Leyendo\n");
   }
+});
+
+test("parseToolCalls reports blocks missing name and handles escaped quotes in unfenced JSON", () => {
+  const missing = parseToolCalls('```tool\n{"path":"a"}\n```');
+  assert.equal(missing.calls.length, 0);
+  assert.match(missing.errors[0], /bloque sin "name"/);
+
+  const unfenced = parseToolCalls('tool\n[{"name":"write_file","path":"a.txt","content":"escaped \\"}\\" brace"}]');
+  assert.equal(unfenced.errors.length, 0);
+  assert.equal(unfenced.calls.length, 1);
+  assert.equal(unfenced.calls[0].content, 'escaped "}" brace');
+
+  const unclosed = parseToolCalls('tool\n{"name":"read_file"');
+  assert.equal(unclosed.calls.length, 0);
+  assert.equal(unclosed.errors.length, 1);
+});
+
+test("toolTitle and formatResults format every tool variant and errors", () => {
+  assert.equal(toolTitle({ name: "run", command: "npm test" }), "run: npm test");
+  assert.equal(toolTitle({ name: "gh", args: ["pr", "list", "--limit", "5"] }), "gh pr list --limit 5");
+  assert.equal(toolTitle({ name: "gh", args: "bad" }), "gh ");
+  assert.equal(toolTitle({ name: "search", pattern: "TODO" }), "search: TODO");
+  assert.equal(toolTitle({ name: "delegate", assistant: "jarvis", task: "revisa\n  src/a.ts" }), "delegate → jarvis: revisa src/a.ts");
+  assert.equal(toolTitle({ name: "delegate_status" }), "delegate_status: todos");
+  assert.equal(toolTitle({ name: "delegate_status", id: "d2" }), "delegate_status: d2");
+  assert.equal(toolTitle({ name: "list_dir" }), "list_dir: .");
+
+  const formatted = formatResults(
+    [{ call: { name: "read_file", path: "a.txt" }, output: "1\thola" }],
+    ["JSON inválido"],
+  );
+  assert.match(formatted, /### read_file: a\.txt\n```\n1\thola\n```/);
+  assert.match(formatted, /### bloque tool no válido\nJSON inválido/);
+});
+
+test("runTool enforces boundaries: abort, empty list_dir, non-regular/oversized reads, edit_file mismatches, gh args and unknown tools", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dots-tools-edge-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const sig = new AbortController().signal;
+
+  const aborted = new AbortController();
+  aborted.abort();
+  assert.equal(await runTool({ name: "list_dir" }, dir, aborted.signal), "error: cancelado");
+
+  // Empty directory and filtering of .git / node_modules
+  assert.equal(await runTool({ name: "list_dir" }, dir, sig), "(vacía)");
+  fs.mkdirSync(path.join(dir, ".git"));
+  fs.mkdirSync(path.join(dir, "node_modules"));
+  fs.mkdirSync(path.join(dir, "sub"));
+  fs.writeFileSync(path.join(dir, "a.txt"), "hello hello");
+  assert.equal(await runTool({ name: "list_dir" }, dir, sig), "a.txt\nsub/");
+
+  // read_file rejects directories and files over MAX_READ_BYTES (5 MB sparse file)
+  assert.match(await runTool({ name: "read_file", path: "sub" }, dir, sig), /no es un archivo normal/);
+  const huge = path.join(dir, "huge.bin");
+  fs.writeFileSync(huge, "");
+  fs.truncateSync(huge, 5_000_001);
+  assert.match(await runTool({ name: "read_file", path: "huge.bin" }, dir, sig), /archivo demasiado grande/);
+
+  // write_file and edit_file reject live symlinks pointing inside the project without modifying the target
+  fs.symlinkSync(path.join(dir, "a.txt"), path.join(dir, "a-link.txt"));
+  assert.match(await runTool({ name: "write_file", path: "a-link.txt", content: "overwritten" }, dir, sig), /enlace simbólico/);
+  assert.match(await runTool({ name: "edit_file", path: "a-link.txt", old: "hello", new: "x" }, dir, sig), /enlace simbólico/);
+  assert.equal(fs.readFileSync(path.join(dir, "a.txt"), "utf8"), "hello hello");
+  assert.match(await runTool({ name: "edit_file", path: "a.txt", old: "missing", new: "x" }, dir, sig), /aparece 0 veces/);
+  assert.match(await runTool({ name: "edit_file", path: "a.txt", old: "hello", new: "x" }, dir, sig), /aparece 2 veces/);
+  assert.match(await runTool({ name: "edit_file", path: "a.txt", old: "", new: "x" }, dir, sig), /aparece 0 veces/);
+  assert.match(await runTool({ name: "edit_file", path: "a.txt", old: "hello hello", new: "$&$1" }, dir, sig), /editado/);
+  assert.equal(fs.readFileSync(path.join(dir, "a.txt"), "utf8"), "$&$1");
+
+  // gh non-array args & unknown tool
+  assert.match(await runTool({ name: "gh", args: "pr list" }, dir, sig), /"args" debe ser una lista/);
+  assert.match(await runTool({ name: "nonexistent" }, dir, sig), /herramienta desconocida "nonexistent"/);
+});
+
+test("runTool run captures exit code, truncates huge output and cancels running processes", {
+  skip: process.platform === "win32",
+}, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dots-tools-run-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const sig = new AbortController().signal;
+
+  const failed = await runTool({ name: "run", command: "echo out; echo err >&2; exit 3" }, dir, sig);
+  assert.match(failed, /out/);
+  assert.match(failed, /err/);
+  assert.match(failed, /\[exit 3\]/);
+
+  const big = await runTool({ name: "run", command: `${JSON.stringify(process.execPath)} -e "process.stdout.write('z'.repeat(13000))"` }, dir, sig);
+  assert.match(big, /\[recortado, \d+ caracteres más\]/);
+
+  const ac = new AbortController();
+  const pendingKills = new Set<() => void>();
+  const running = runTool({ name: "run", command: "sleep 30" }, dir, ac.signal, pendingKills);
+  setTimeout(() => ac.abort(), 50);
+  const cancelled = await running;
+  assert.match(cancelled, /cancelado/);
+  // The group's descendants can outlive the leader briefly; wait for the cleanup, well within the grace period.
+  const deadline = Date.now() + TOOL_PROCESS_GRACE_MS - 500;
+  while (pendingKills.size > 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 10));
+  assert.equal(pendingKills.size, 0, "exited process group should clean up its pending kill hook");
 });
