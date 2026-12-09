@@ -8,6 +8,8 @@ El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y e
 
 ### Añadido
 
+- **Apagado limpio ante `SIGTERM`/`SIGINT`:** el agente ACP deja de aceptar prompts, da a los turnos en curso hasta `DOTS_SHUTDOWN_TIMEOUT_MS` (10 s por defecto) para terminar y después los cancela antes de cerrar la conexión y liberar el navegador y sus locks. El daemon MCP (`serve`) deja de aceptar conexiones, espera a los turnos pendientes con el mismo límite, cierra los restantes con un error explícito, guarda las suscripciones de forma atómica (escritura temporal + `rename`) y cierra las sesiones de herramientas. Una segunda señal fuerza la salida.
+- **Reintentos con backoff ante caídas de CDP:** si la conexión CDP con Chromium se pierde en mitad de un turno, se reconecta y se reenvía el mensaje con backoff exponencial con jitter (hasta `DOTS_CDP_RETRIES`, 3 por defecto), solo mientras aún no se haya emitido texto de la respuesta para no duplicar salida.
 - **`data.toolToken` en eventos `t3.prompt`:** el token de herramientas por turno se envía en el campo `data.toolToken` del payload del evento MCP en lugar de incrustarlo en el texto del prompt.
 - **Mensaje de diagnóstico claro ante suscripción `t3.prompt` caducada:** el daemon descarta suscripciones caducadas (sin reactivarlas a ciegas) e indica cómo comprobar daemon/túnel y reconectar o resuscribir el conector MCP en ChatGPT.
 - **Ayuda CLI (`--help` / `-h` / `help`):** `dots-acp --help` muestra los subcomandos (`login`, `serve`) y las variables de entorno principales sin quedarse bloqueado esperando JSON-RPC por `stdin`.

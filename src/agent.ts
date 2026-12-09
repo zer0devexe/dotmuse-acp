@@ -119,6 +119,7 @@ import nodePath from "node:path";
 import { DATA_DIR } from "./paths.js";
 import { StringDecoder } from "node:string_decoder";
 import { BACKEND, type Backend } from "./selectors.js";
+import { SHUTDOWN_TIMEOUT_MS, drainWithTimeout } from "./shutdown.js";
 
 export type Session = {
   assistant: string; abort?: AbortController; busy: Promise<unknown>; cwd: string; primed: Set<string>; alwaysAllow: Set<string>;
@@ -775,7 +776,30 @@ function selectModel(sessionId: string, value: unknown): Session | undefined {
   return s;
 }
 
+/**
+ * Graceful stop: new prompts are refused at once, in-flight turns get `timeoutMs` to finish,
+ * then they are cancelled (and given a short grace to report "cancelled") before `close` runs.
+ */
+export async function drainTurns(
+  busy: () => Promise<unknown>[],
+  cancelTurns: () => void,
+  close: () => void,
+  timeoutMs: number,
+  deps: { sleep?: (ms: number) => Promise<unknown>; graceMs?: number } = {},
+): Promise<boolean> {
+  const finished = await drainWithTimeout(busy(), timeoutMs, deps);
+  if (!finished) {
+    log(`apagado: turnos en curso sin terminar tras ${timeoutMs} ms; se cancelan.`);
+    cancelTurns();
+    await drainWithTimeout(busy(), deps.graceMs ?? 2_000, deps);
+  }
+  close();
+  return finished;
+}
+
 export async function runAgent(shutdown = new AbortController().signal) {
+  // Turns are cancelled by this (after the drain timeout), not directly by the shutdown signal.
+  const turnStop = new AbortController();
   const app = agent({ name: "dots-acp" })
     .onRequest("initialize", () => {
       // Prewarm the browser safely so the first prompt doesn't pay for launch latency.
@@ -815,7 +839,7 @@ export async function runAgent(shutdown = new AbortController().signal) {
             update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: chunk } },
           });
         };
-        const signal = AbortSignal.any([s.abort.signal, requestSignal, shutdown]);
+        const signal = AbortSignal.any([s.abort.signal, requestSignal, turnStop.signal]);
         // Cancelling this chat also cancels the tasks it delegated, waited for or not.
         const cancelChildren = () => cancelDelegations(delegationHost(s));
         signal.addEventListener("abort", cancelChildren, { once: true });
@@ -856,7 +880,15 @@ export async function runAgent(shutdown = new AbortController().signal) {
     Readable.toWeb(tapStdin()) as unknown as ReadableStream<Uint8Array>,
   );
   const conn = app.connect(stream);
-  const stop = () => conn.close();
+  const stop = () => {
+    log(`apagando agente ACP (hasta ${SHUTDOWN_TIMEOUT_MS} ms para turnos en curso)…`);
+    void drainTurns(
+      () => [...sessions.values()].map((s) => s.busy),
+      () => turnStop.abort(),
+      () => conn.close(),
+      SHUTDOWN_TIMEOUT_MS,
+    );
+  };
   shutdown.addEventListener("abort", stop, { once: true });
   if (shutdown.aborted) stop();
   log("ACP listo (stdio)");

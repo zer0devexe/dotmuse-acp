@@ -10,6 +10,7 @@ import { log } from "../log.js";
 import { DEBUG, chmodQuiet, ensurePrivateDir, writePrivateFile } from "../secure.js";
 import { DELEGATE_TOOLS, PROJECT_TOOLS, ToolSessions, validToolToken } from "./tool-sessions.js";
 import { TOOLS_ENABLED } from "../tools.js";
+import { SHUTDOWN_TIMEOUT_MS, drainWithTimeout } from "../shutdown.js";
 
 export { CONFIG_DIR };
 export const IPC_PORT = Number(process.env.DOTS_IPC_PORT ?? 8788);
@@ -204,7 +205,7 @@ export function isBlockedAddress(host: string): boolean {
   return false;
 }
 
-type Waiter = (msg: { text: string; done: boolean }) => void;
+type Waiter = (msg: { text: string; done: boolean; error?: string }) => void;
 
 export class Daemon {
   subs = new Map<string, Subscription>();
@@ -235,7 +236,10 @@ export class Daemon {
 
   private persist() {
     ensurePrivateDir(this.o.stateDir);
-    writePrivateFile(this.subsFile, JSON.stringify([...this.subs.values()], null, 2));
+    // Write-then-rename so a shutdown mid-write never leaves a truncated subscriptions file.
+    const tmp = `${this.subsFile}.${process.pid}.tmp`;
+    writePrivateFile(tmp, JSON.stringify([...this.subs.values()], null, 2));
+    fs.renameSync(tmp, this.subsFile);
   }
 
   /** Drop expired subscriptions from memory and disk. */
@@ -284,10 +288,41 @@ export class Daemon {
     return { mcpPort: (this.mcp.address() as any).port, ipcPort: (this.ipc.address() as any).port };
   }
 
-  async close() {
-    await this.tools.close();
-    for (const s of [this.mcp, this.ipc]) if (s) { s.closeAllConnections(); await new Promise((r) => s.close(r)); }
+  /** Turns still waiting for a ChatGPT reply. */
+  pendingTurns(): number { return this.waiters.size; }
+
+  /**
+   * Graceful shutdown: stop accepting connections, let in-flight turns finish for up to `drainMs`,
+   * end the rest with an explicit error, persist subscriptions atomically and close tool sessions.
+   */
+  async close(drainMs = 0, deps: { sleep?: (ms: number) => Promise<unknown> } = {}) {
+    if (this.closing) return this.closing;
+    this.closing = (async () => {
+      const servers = [this.mcp, this.ipc].filter((s): s is http.Server => Boolean(s?.listening));
+      const closed = servers.map((s) => new Promise<void>((r) => s.close(() => r())));
+      for (const s of servers) s.closeIdleConnections();
+      if (drainMs > 0 && this.waiters.size) {
+        const drained = new Promise<void>((resolve) => {
+          const check = () => { if (!this.waiters.size) { clearInterval(timer); resolve(); } };
+          const timer = setInterval(check, 25);
+          timer.unref();
+          check();
+        });
+        const ok = await drainWithTimeout([drained], drainMs, deps);
+        if (!ok) log(`apagado: ${this.waiters.size} turno(s) sin terminar tras ${drainMs} ms; se cierran.`);
+      }
+      for (const w of [...this.waiters.values()]) {
+        try { w({ text: "", done: true, error: "El daemon MCP se está apagando." }); } catch {}
+      }
+      this.waiters.clear();
+      try { this.pruneExpired(); this.persist(); } catch (e: any) { log("apagado: no se pudieron guardar las suscripciones:", e?.message ?? e); }
+      await this.tools.close();
+      for (const s of servers) s.closeAllConnections();
+      await Promise.all(closed);
+    })();
+    return this.closing;
   }
+  private closing?: Promise<void>;
 
   private authorized(req: http.IncomingMessage): boolean {
     let url: URL;
@@ -561,5 +596,7 @@ export async function runServe(signal: AbortSignal) {
   if (!signal.aborted) {
     await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
   }
-  await d.close();
+  log(`apagando daemon MCP (hasta ${SHUTDOWN_TIMEOUT_MS} ms para ${d.pendingTurns()} turno(s) en curso)…`);
+  await d.close(SHUTDOWN_TIMEOUT_MS);
+  log("daemon MCP detenido.");
 }
