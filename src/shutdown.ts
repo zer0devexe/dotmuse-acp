@@ -1,4 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
+import { log } from "./log.js";
 
 /** Reads a positive millisecond value from the environment, falling back when unset or invalid. */
 export function envMs(value: string | undefined, fallback: number): number {
@@ -62,4 +63,56 @@ export async function withCdpRetry<T>(attempt: (n: number) => Promise<T>, o: Cdp
       try { await sleep(wait, o.signal); } catch { throw error; }
     }
   }
+}
+
+export type SendResume = { mineBefore?: number; recovering?: boolean };
+
+/** Raised when, after a CDP drop, we cannot tell whether the message reached the thread. Never retried. */
+export const UNCERTAIN_SEND = "Estado incierto tras perder CDP: no se puede confirmar si el mensaje llegó al chat; no se reenvía automáticamente.";
+
+/**
+ * After reconnecting: true if the message is already in the thread (resume reading), false if it
+ * never arrived (safe to send). Throws UNCERTAIN_SEND when the thread cannot be read reliably.
+ */
+export async function messageAlreadySent(count: () => Promise<number>, mineBefore: number): Promise<boolean> {
+  let now: number;
+  try { now = await count(); } catch (e) {
+    if (isCdpDisconnect(e)) throw e;
+    throw new Error(UNCERTAIN_SEND, { cause: e });
+  }
+  if (now > mineBefore) return true;
+  if (now === mineBefore) return false;
+  throw new Error(UNCERTAIN_SEND); // fewer copies than before: history not fully loaded, cannot decide
+}
+
+/**
+ * Sends one message, reconnecting with backoff if the CDP link to Chromium drops mid-turn.
+ * A retry first checks the same thread: if the message is already there it resumes reading
+ * instead of resending; if that cannot be determined the turn fails with UNCERTAIN_SEND.
+ * Text already forwarded to the client is not repeated when reading resumes.
+ */
+export function sendWithCdpRetry(
+  signal: AbortSignal,
+  onDelta: (chunk: string) => void,
+  attempt: (onDelta: (chunk: string) => void, n: number, resume: SendResume) => Promise<"end_turn" | "cancelled">,
+  retry: Pick<CdpRetryOptions, "sleep" | "retries" | "onRetry"> = {},
+): Promise<"end_turn" | "cancelled"> {
+  let forwarded = "";
+  const resume: SendResume = {};
+  return withCdpRetry((n) => {
+    resume.recovering = n > 1;
+    let local = "";
+    const delta = (chunk: string) => {
+      local += chunk;
+      if (local.length <= forwarded.length) return;
+      const out = local.slice(forwarded.length);
+      forwarded = local;
+      onDelta(out);
+    };
+    return attempt(delta, n, resume);
+  }, {
+    onRetry: (n, waitMs, e: any) => log(`conexión CDP perdida (${e?.message ?? e}); reintento ${n} en ${waitMs} ms`),
+    ...retry,
+    signal,
+  });
 }

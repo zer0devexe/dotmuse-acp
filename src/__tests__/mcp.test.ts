@@ -270,3 +270,47 @@ test("cancelling webhook delivery stops its retry backoff", async (t) => {
   assert.equal(abort.signal.aborted, true);
   assert.equal(callback.got.length, 1);
 });
+
+test("shutdown keeps accepting t3_reply on new connections for in-flight turns, refuses new turns", async (t) => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "dots-acp-"));
+  t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
+  const d = new Daemon({ token: "tok", stateDir, mcpPort: 0, ipcPort: 0, host: "127.0.0.1", retryBaseMs: 10 });
+  const { mcpPort, ipcPort } = await d.start();
+  // Each call on a fresh connection (agent: false), as a reply arriving after shutdown began would.
+  const rpc = (method: string, params: any) => new Promise<any>((resolve, reject) => {
+    const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method, params });
+    const req = http.request({ host: "127.0.0.1", port: mcpPort, path: "/mcp/tok", method: "POST", agent: false, headers: { "content-type": "application/json", "content-length": Buffer.byteLength(body) } }, (res) => {
+      let b = ""; res.on("data", (c) => (b += c)); res.on("end", () => resolve(JSON.parse(b)));
+    });
+    req.on("error", reject);
+    req.end(body);
+  });
+  let event!: (data: any) => void;
+  const gotEvent = new Promise<any>((r) => { event = r; });
+  const cb = await fakeCallback((j, res) => {
+    if (j.type === "verification") return echo(j, res);
+    res.writeHead(202).end();
+    event(j.data);
+  });
+  t.after(() => { cb.srv.closeAllConnections(); cb.srv.close(); });
+  await rpc("events/subscribe", { name: "t3.prompt", arguments: {}, delivery: { mode: "webhook", url: cb.url, secret: SECRET }, cursor: null, ttlMs: 3600_000 });
+
+  let out = "";
+  const turn = (async () => { for await (const m of promptViaDaemon("s1", "t1", "hola", new AbortController().signal, ipcPort, d.ipcToken)) out += m.text; })();
+  const { sessionId, turnId } = await gotEvent;
+  const closing = d.close(5_000);
+  assert.equal(d.pendingTurns(), 1);
+
+  // A new turn is refused while draining.
+  const fresh = await fetch(`http://127.0.0.1:${ipcPort}/prompt`, { method: "POST", headers: { authorization: `Bearer ${d.ipcToken}` }, body: JSON.stringify({ sessionId: "s2", turnId: "t2", text: "x" }) });
+  assert.equal(fresh.status, 503);
+  await fresh.body?.cancel();
+
+  // The in-flight turn still gets its replies, each on a new connection.
+  assert.equal((await rpc("tools/call", { name: "t3_reply", arguments: { sessionId, turnId, text: "eco: ", done: false } })).result.isError, undefined);
+  await rpc("tools/call", { name: "t3_reply", arguments: { sessionId, turnId, text: "hola", done: true } });
+  await turn;
+  await closing;
+  assert.equal(out, "eco: hola");
+  assert.equal(d.pendingTurns(), 0);
+});

@@ -298,9 +298,10 @@ export class Daemon {
   async close(drainMs = 0, deps: { sleep?: (ms: number) => Promise<unknown> } = {}) {
     if (this.closing) return this.closing;
     this.closing = (async () => {
+      // Servers stay open while draining: in-flight turns still need t3_reply/tool calls, which
+      // may arrive on new connections. Only new /prompt turns are refused (see handleIpc).
+      this.draining = true;
       const servers = [this.mcp, this.ipc].filter((s): s is http.Server => Boolean(s?.listening));
-      const closed = servers.map((s) => new Promise<void>((r) => s.close(() => r())));
-      for (const s of servers) s.closeIdleConnections();
       if (drainMs > 0 && this.waiters.size) {
         const drained = new Promise<void>((resolve) => {
           const check = () => { if (!this.waiters.size) { clearInterval(timer); resolve(); } };
@@ -317,12 +318,14 @@ export class Daemon {
       this.waiters.clear();
       try { this.pruneExpired(); this.persist(); } catch (e: any) { log("apagado: no se pudieron guardar las suscripciones:", e?.message ?? e); }
       await this.tools.close();
+      const closed = servers.map((s) => new Promise<void>((r) => s.close(() => r())));
       for (const s of servers) s.closeAllConnections();
       await Promise.all(closed);
     })();
     return this.closing;
   }
   private closing?: Promise<void>;
+  private draining = false;
 
   private authorized(req: http.IncomingMessage): boolean {
     let url: URL;
@@ -503,6 +506,10 @@ export class Daemon {
     }
     if (p.toolToken !== undefined && !validToolToken(p.toolToken)) {
       res.writeHead(400, { "content-type": "application/json" }).end(JSON.stringify({ error: "toolToken no válido." }));
+      return;
+    }
+    if (this.draining) {
+      res.writeHead(503, { "content-type": "application/json", "retry-after": "5" }).end(JSON.stringify({ error: "El daemon MCP se está apagando; no acepta turnos nuevos." }));
       return;
     }
     const key = JSON.stringify([p.sessionId, p.turnId]);

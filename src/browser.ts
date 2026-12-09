@@ -5,7 +5,8 @@ import { BACKEND, urlFor, selectorsFor, type Backend } from "./selectors.js";
 import { log } from "./log.js";
 import { escapeRegExp } from "./secure.js";
 import { attachSharedBrowser, type SharedBrowserHandle } from "./shared-browser.js";
-import { withCdpRetry } from "./shutdown.js";
+import { messageAlreadySent, sendWithCdpRetry, type SendResume } from "./shutdown.js";
+export { UNCERTAIN_SEND, type SendResume } from "./shutdown.js";
 import {
   KeyedLock,
   acquireFileLock,
@@ -532,7 +533,14 @@ export type SendOptions = {
   onFinalReply?: (reply: string) => void;
   /** Optional MCP tool activity signal for this session (active call count + last call timestamp). */
   toolActivity?: (refresh?: boolean) => Promise<ToolActivity> | ToolActivity;
+  /**
+   * CDP-retry bookkeeping shared across attempts of one send. The first attempt records how many
+   * copies of the message were in the thread before sending; a recovering attempt recounts them
+   * in the same thread and only resends if the message is not there.
+   */
+  resume?: SendResume;
 };
+
 
 export type TurnContext = {
   /** True if this session has its own dedicated web conversation; false if sharing the assistant's chat. */
@@ -1166,6 +1174,16 @@ async function sendAndStreamNow(
     selectors.assistantMessage,
   ));
   const mineBefore = await countMine(page, text);
+  const resume = sendOpts?.resume;
+  let alreadySent = false;
+  if (resume?.recovering && resume.mineBefore !== undefined) {
+    alreadySent = await messageAlreadySent(() => countMine(page, text), resume.mineBefore);
+    if (alreadySent) {
+      // Replies already under our message belong to this turn: do not treat them as history.
+      for (const m of await repliesAfter(page, text)) seen.delete(m.id);
+      log("CDP recuperado: el mensaje ya estaba en el chat; se reanuda la lectura sin reenviarlo.");
+    }
+  }
   // Type, making sure the text actually landed (the page may still be hydrating).
   const composer = page.locator(selectors.composer).first();
   const send = page.locator(selectors.sendButton).first();
@@ -1215,7 +1233,8 @@ async function sendAndStreamNow(
     }
     return false;
   };
-  if (!(await typeAndSend(mineBefore)) || !(await waitForSent(mineBefore, "El mensaje no apareció en el chat del Dot."))) {
+  if (!alreadySent && resume) resume.mineBefore = mineBefore;
+  if (!alreadySent && (!(await typeAndSend(mineBefore)) || !(await waitForSent(mineBefore, "El mensaje no apareció en el chat del Dot.")))) {
     return "cancelled";
   }
 
@@ -1402,33 +1421,15 @@ async function runWithSharedLock(
     return await fn({
       isolated: false,
       url: page.url(),
-      send: (text, onDelta, sig, sendOpts) => sendWithCdpRetry(sig, onDelta, async (delta, n) => {
+      send: (text, onDelta, sig, sendOpts) => sendWithCdpRetry(sig, onDelta, async (delta, n, resume) => {
         if (n > 1) current = await openDot();
-        return sendRaw(current, text, delta, sig, sendOpts);
+        return sendRaw(current, text, delta, sig, { ...sendOpts, resume });
       }),
     });
   } finally {
     releaseFile?.();
     releaseMem();
   }
-}
-
-/**
- * Sends one message, reconnecting with backoff if the CDP link to Chromium drops mid-turn.
- * Only retried while no reply text has been streamed, so the client never sees duplicated output.
- */
-function sendWithCdpRetry(
-  signal: AbortSignal,
-  onDelta: (chunk: string) => void,
-  attempt: (onDelta: (chunk: string) => void, n: number) => Promise<"end_turn" | "cancelled">,
-): Promise<"end_turn" | "cancelled"> {
-  let streamed = false;
-  const delta = (chunk: string) => { if (chunk) streamed = true; onDelta(chunk); };
-  return withCdpRetry((n) => attempt(delta, n), {
-    signal,
-    canRetry: () => !streamed,
-    onRetry: (n, waitMs, e: any) => log(`conexión CDP perdida (${e?.message ?? e}); reintento ${n} en ${waitMs} ms`),
-  });
 }
 
 /**
@@ -1456,13 +1457,13 @@ async function runTurn(
         url: page.url(),
         send: async (text, onDelta, sig, sendOpts) => {
           let current = page;
-          const res = await sendWithCdpRetry(sig, onDelta, async (delta, n) => {
+          const res = await sendWithCdpRetry(sig, onDelta, async (delta, n, resume) => {
             if (n > 1) {
               const reopened = await openSessionConversation(sessionId, sig);
               if (!reopened?.page) throw new Error("Browser has been closed: no se pudo reabrir la conversación tras perder CDP.");
               current = reopened.page;
             }
-            return sendRaw(current, text, delta, sig, sendOpts);
+            return sendRaw(current, text, delta, sig, { ...sendOpts, resume });
           });
           captureUrl(sessionId, entry);
           return res;

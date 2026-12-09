@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { backoffMs, drainWithTimeout, isCdpDisconnect, withCdpRetry } from "../shutdown.js";
+import { UNCERTAIN_SEND, backoffMs, drainWithTimeout, isCdpDisconnect, messageAlreadySent, sendWithCdpRetry, withCdpRetry } from "../shutdown.js";
 import { drainTurns } from "../agent.js";
 import { Daemon } from "../mcp/daemon.js";
 
@@ -91,4 +91,53 @@ test("daemon close persists subscriptions atomically and is idempotent", async (
   assert.deepEqual(saved.map((s: { id: string }) => s.id), ["s1"]);
   assert.deepEqual(fs.readdirSync(dir).filter((f) => f.endsWith(".tmp")), []);
   assert.equal(d.pendingTurns(), 0);
+});
+
+test("CDP drop after the message was sent: resumes reading in the same thread without resending", async () => {
+  // Fake thread: copies of our message in the chat, and the reply text.
+  let mine = 0;
+  const sends: number[] = [];
+  const out: string[] = [];
+  const res = await sendWithCdpRetry(new AbortController().signal, (c) => out.push(c), async (delta, n, resume) => {
+    const before = mine;
+    if (resume.recovering && resume.mineBefore !== undefined && await messageAlreadySent(async () => mine, resume.mineBefore)) {
+      delta("Hola, "); delta("mundo"); // reading resumes from the DOM: text already forwarded is not repeated
+      return "end_turn";
+    }
+    resume.mineBefore = before;
+    sends.push(n);
+    mine++; // message reached the thread
+    delta("Hola, ");
+    throw new Error("Browser has been closed");
+  }, { sleep: instant, onRetry: () => {} });
+  assert.equal(res, "end_turn");
+  assert.deepEqual(sends, [1]);
+  assert.equal(out.join(""), "Hola, mundo");
+});
+
+test("CDP drop before the message reached the thread: resends once", async () => {
+  let mine = 0;
+  const sends: number[] = [];
+  const res = await sendWithCdpRetry(new AbortController().signal, () => {}, async (_d, n, resume) => {
+    if (resume.recovering && resume.mineBefore !== undefined && await messageAlreadySent(async () => mine, resume.mineBefore)) return "end_turn";
+    resume.mineBefore = mine;
+    sends.push(n);
+    if (n === 1) throw new Error("Target closed");
+    mine++;
+    return "end_turn";
+  }, { sleep: instant, onRetry: () => {} });
+  assert.equal(res, "end_turn");
+  assert.deepEqual(sends, [1, 2]);
+});
+
+test("messageAlreadySent reports an uncertain state instead of guessing", async () => {
+  assert.equal(await messageAlreadySent(async () => 2, 1), true);
+  assert.equal(await messageAlreadySent(async () => 1, 1), false);
+  await assert.rejects(messageAlreadySent(async () => 0, 1), (e: Error) => e.message === UNCERTAIN_SEND);
+  await assert.rejects(messageAlreadySent(async () => { throw new Error("selector roto"); }, 1), (e: Error) => e.message === UNCERTAIN_SEND);
+  await assert.rejects(messageAlreadySent(async () => { throw new Error("Target closed"); }, 1), /Target closed/);
+  // An uncertain state is never retried (no automatic resend).
+  let calls = 0;
+  await assert.rejects(sendWithCdpRetry(new AbortController().signal, () => {}, async () => { calls++; throw new Error(UNCERTAIN_SEND); }, { sleep: instant }));
+  assert.equal(calls, 1);
 });
