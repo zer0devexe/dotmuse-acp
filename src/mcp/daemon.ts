@@ -7,7 +7,7 @@ import dns from "node:dns";
 import net from "node:net";
 import { deliver, safeEqual, secretKey, verifyCallback } from "./webhook.js";
 import { log } from "../log.js";
-import { DEBUG, chmodQuiet, ensurePrivateDir, writePrivateFile } from "../secure.js";
+import { chmodQuiet, ensurePrivateDir, writePrivateFile } from "../secure.js";
 import { DELEGATE_TOOLS, PROJECT_TOOLS, ToolSessions, validToolToken } from "./tool-sessions.js";
 import { TOOLS_ENABLED } from "../tools.js";
 
@@ -559,8 +559,7 @@ export async function runServe(signal: AbortSignal) {
   const d = new Daemon({ token, stateDir: CONFIG_DIR, mcpPort, ipcPort: IPC_PORT });
   const bound = await d.start();
   if (created) log(`Token MCP generado y guardado en ${path.join(CONFIG_DIR, "mcp-token")}`);
-  const shown = DEBUG ? token : "<token>";
-  log(`MCP escuchando en http://127.0.0.1:${bound.mcpPort}/mcp/${shown}  (o /mcp con Authorization: Bearer <token>; token en ${path.join(CONFIG_DIR, "mcp-token")})`);
+  log(`MCP escuchando en http://127.0.0.1:${bound.mcpPort}/mcp/<token>  (o /mcp con cabecera Authorization; token en ${path.join(CONFIG_DIR, "mcp-token")})`);
   log(`IPC local en http://127.0.0.1:${bound.ipcPort}; suscripciones activas: ${d.activeSubs().length}`);
   if (!signal.aborted) {
     await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
