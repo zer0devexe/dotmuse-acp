@@ -461,11 +461,13 @@ export function extractRepliesInPage({
       try {
         const u = new URL(href);
         const target = u.searchParams.get("u");
-        if (
-          target &&
-          /^(l\.meta\.ai|l\.facebook\.com|lm\.facebook\.com|l\.instagram\.com)$/i.test(u.hostname) &&
-          /^https?:\/\//i.test(target)
-        ) href = target;
+        if (target && /^(l\.meta\.ai|l\.facebook\.com|lm\.facebook\.com|l\.instagram\.com)$/i.test(u.hostname)) {
+          // Only absolute http(s) targets without control characters or whitespace; normalize via URL.
+          if (/^https?:\/\//i.test(target) && !/[\u0000-\u0020\u007f-\u009f]/.test(target)) {
+            const t = new URL(target);
+            if ((t.protocol === "http:" || t.protocol === "https:") && t.hostname) href = t.href;
+          }
+        }
       } catch {}
       if (!/^https?:\/\//i.test(href) || seenHref.has(href)) continue;
       seenHref.add(href);
@@ -475,7 +477,9 @@ export function extractRepliesInPage({
       try { host = new URL(href).hostname.replace(/^www\./, ""); } catch {}
       const words = raw.split(/\s+/).filter(Boolean);
       const isCard = !raw || (host !== "" && raw.includes(host) && words.length > 1) || /\n/.test(raw);
-      const repl = isCard ? href : `[${raw}](${href})`;
+      // Markdown link destination: percent-encode delimiters that would end or nest it.
+      const dest = href.replace(/[()<>\\\s]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0"));
+      const repl = isCard ? href : `[${raw}](${dest})`;
       if (raw) {
         const escaped = words.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("\\s+");
         const lead = /^[\p{L}\p{N}_]/u.test(raw) ? "(?<![\\p{L}\\p{N}_])" : "";
@@ -484,7 +488,7 @@ export function extractRepliesInPage({
         const i = prose.findIndex((part) => re.test(part));
         if (i !== -1) { prose[i] = prose[i].replace(re, () => repl); continue; }
       }
-      extra.push(raw && raw !== href && !isCard ? `[${raw}](${href})` : href);
+      extra.push(raw && raw !== href && !isCard ? `[${raw}](${dest})` : href);
     }
     text = parts.map((part, i) => i % 4 === 0 ? prose[i / 4] : i % 4 === 1 ? part : "").join("");
     return extra.length ? `${text.trimEnd()}\n\n${extra.join("\n")}` : text;

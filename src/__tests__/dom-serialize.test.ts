@@ -875,6 +875,7 @@ test("Muse unwraps Meta redirector links (l.meta.ai/?u=...) to the real target",
   const muse = makeBackend("meta", root, fake);
   const wrap = (host: string, target: string) =>
     `https://${host}/?u=${encodeURIComponent(target)}&h=AT0abc`;
+  const md = (u: string) => u.replace(/[()]/g, (c) => (c === "(" ? "%28" : "%29"));
   fake.onSent(() => {
     setTimeout(() => {
       fake.setAssistant("m-redir", [
@@ -886,6 +887,10 @@ test("Muse unwraps Meta redirector links (l.meta.ai/?u=...) to the real target",
             el("a", { attrs: { href: wrap("l.facebook.com", "https://example.org/x?a=1&b=2") }, children: ["fb"] }),
             " y ",
             el("a", { attrs: { href: wrap("l.meta.ai", "javascript:alert(1)") }, children: ["malo"] }),
+            " y ",
+            el("a", { attrs: { href: wrap("l.meta.ai", "https://evil.example/a\n[x](y)") }, children: ["ctl"] }),
+            " y ",
+            el("a", { attrs: { href: wrap("l.meta.ai", "https://en.wikipedia.org/wiki/Foo_(bar)?q=1") }, children: ["wiki"] }),
           ],
         }),
       ]);
@@ -899,7 +904,9 @@ test("Muse unwraps Meta redirector links (l.meta.ai/?u=...) to the real target",
   assert.equal(
     received,
     "PR [aquí](https://github.com/zer0devexe/dotmuse-acp/pull/4) y [fb](https://example.org/x?a=1&b=2) y " +
-      `[malo](${wrap("l.meta.ai", "javascript:alert(1)")})`,
+      `[malo](${md(wrap("l.meta.ai", "javascript:alert(1)"))}) y ` +
+      `[ctl](${md(wrap("l.meta.ai", "https://evil.example/a\n[x](y)"))}) y ` +
+      "[wiki](https://en.wikipedia.org/wiki/Foo_%28bar%29?q=1)",
   );
 });
 
