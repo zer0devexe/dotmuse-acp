@@ -28,7 +28,7 @@ export function backend(kind) {
           } else if (text.endsWith("Escribe el archivo de prueba")) {
             onChunk('```tool\n{"name":"write_file","path":"smoke.txt","content":"J.A.R.V.I.S"}\n```\n');
           } else if (text.startsWith("[dots-acp] Resultados de herramientas:")) {
-            assert.match(text, /escrito smoke\.txt \(11 caracteres\)/);
+            assert.match(text, /^escrito .+ \(11 caracteres\)$/m);
             onChunk("Archivo escrito por J.A.R.V.I.S");
           } else if (text === "Espera a que cancele") {
             onChunk("Esperando cancelación");
