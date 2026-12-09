@@ -400,7 +400,7 @@ export async function runTool(c: ToolCall, cwd: string, signal: AbortSignal, pen
         if (isTargetLink(cwd, c.path, f)) return `error: ${c.path} es un enlace simbólico; no se escribe a través de enlaces`;
         fs.mkdirSync(path.dirname(f), { recursive: true });
         fs.writeFileSync(f, String(c.content ?? ""));
-        return `escrito ${path.relative(cwd, f)} (${String(c.content ?? "").length} caracteres)`;
+        return `escrito ${path.relative(fs.realpathSync(cwd), f)} (${String(c.content ?? "").length} caracteres)`;
       }
       case "edit_file": {
         const f = resolveInside(cwd, c.path);

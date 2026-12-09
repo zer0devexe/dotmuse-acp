@@ -252,20 +252,33 @@ test("post-indicator grace period keeps turn open when a new message or indicato
     pollIntervalMs: 15,
   });
 
+  let now = Date.now();
+  let elapsed = 0;
+  let sent = false;
+  t.mock.method(Date, "now", () => now);
+  const wait = fake.page.waitForTimeout;
+  fake.page.waitForTimeout = async (ms) => {
+    if (!sent) return wait(ms);
+    now += ms;
+    elapsed += ms;
+    // Advance the DOM at poll boundaries so each indicator transition is observed.
+    switch (elapsed) {
+      case 30:
+        fake.pushAssistant("m1", "Primera parte.");
+        fake.setBusy(false);
+        break;
+      case 90:
+        fake.setBusy(true);
+        break;
+      case 135:
+        fake.pushAssistant("m2", "Segunda parte completa.");
+        fake.setBusy(false);
+        break;
+    }
+  };
   fake.onSent(() => {
+    sent = true;
     fake.setBusy(true);
-    setTimeout(() => {
-      fake.pushAssistant("m1", "Primera parte.");
-      fake.setBusy(false);
-    }, 25);
-    // Within the 120ms grace period, the indicator briefly returns and a second message arrives.
-    setTimeout(() => {
-      fake.setBusy(true);
-    }, 85);
-    setTimeout(() => {
-      fake.pushAssistant("m2", "Segunda parte completa.");
-      fake.setBusy(false);
-    }, 135);
   });
 
   let received = "";
@@ -275,6 +288,7 @@ test("post-indicator grace period keeps turn open when a new message or indicato
 
   assert.equal(reason, "end_turn");
   assert.equal(received, "Primera parte.\n\nSegunda parte completa.");
+  assert.equal(elapsed, 135 + 120);
 });
 
 test("continuation heuristic extends wait after 'Voy a comprobar…' and trailing ':' even after indicator disappears", async (t) => {

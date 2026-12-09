@@ -6,10 +6,12 @@ El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y e
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-09
+
 ### Añadido
 
 - **Apagado limpio ante `SIGTERM`/`SIGINT`:** el agente ACP deja de aceptar prompts, da a los turnos en curso hasta `DOTS_SHUTDOWN_TIMEOUT_MS` (10 s por defecto) para terminar y después los cancela antes de cerrar la conexión y liberar el navegador y sus locks. El daemon MCP (`serve`) deja de aceptar conexiones, espera a los turnos pendientes con el mismo límite, cierra los restantes con un error explícito, guarda las suscripciones de forma atómica (escritura temporal + `rename`) y cierra las sesiones de herramientas. Una segunda señal fuerza la salida.
-- **Reintentos con backoff ante caídas de CDP:** si la conexión CDP con Chromium se pierde en mitad de un turno, se reconecta y se reenvía el mensaje con backoff exponencial con jitter (hasta `DOTS_CDP_RETRIES`, 3 por defecto), solo mientras aún no se haya emitido texto de la respuesta para no duplicar salida.
+- **Reintentos con backoff ante caídas de CDP:** si la conexión CDP con Chromium se pierde en mitad de un turno, se intenta recuperar la conexión con backoff exponencial con jitter (hasta `DOTS_CDP_RETRIES`, 3 por defecto), solo mientras aún no se haya emitido texto de la respuesta para no duplicar salida. Ante una entrega incierta se detiene el turno.
 - **Logs estructurados:** `DOTS_LOG_FORMAT=json` emite un objeto JSON por línea en stderr y en el archivo de log.
 
 - **`dots-acp doctor [--json]`:** comprueba Node.js, Chromium y CDP, perfiles de Dot y Muse, IPC del daemon, permisos del token MCP, suscripciones caducadas y tamaño del log sin modificar el estado local.
@@ -26,6 +28,7 @@ El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y e
 
 ### Cambiado
 
+- CI ejecuta las pruebas con Node.js 22 y 24 en Ubuntu y macOS y audita las dependencias en un job independiente que falla ante vulnerabilidades altas o críticas.
 - **Redacción de logs:** se ocultan credenciales, se abrevian las rutas del usuario y las URLs de chat se reducen al host y un prefijo del identificador. Por defecto solo se registra la longitud del prompt.
 
 - **Navegador oculto (`headless`) por defecto (`DOTS_HEADLESS=1`):** Chromium se lanza en segundo plano con un `User-Agent` estándar (configurable con `DOTS_USER_AGENT`) para evitar bloqueos de Cloudflare sin robar foco ni ratón; pasa `DOTS_HEADLESS=0` si prefieres ventana visible.
@@ -53,5 +56,6 @@ Primera versión estable de **dotmuse-acp**.
 - **Serialización DOM de bloques de código y resiliencia en navegador:** extracción literal por `textContent` para preservar bloques ```` ```tool ```` y Markdown anidado, reintento ante timeouts de respuesta, gestión de `/goal` y limpieza de envoltorios del cliente ACP (`<user_request>`, handoffs de contexto).
 - **Soporte multiplataforma e integraciones:** lanzadores y guía de Windows (`bin/*.cmd`, `docs/windows.md`), reglas e instalador para Omarchy/Hyprland (`integrations/omarchy/`), almacenamiento privado (`0700`/`0600` o ACL con `icacls`) y suite completa de pruebas unitarias, de conformidad ACP y smoke test en vivo (`pnpm test`, `test/live/delegate-smoke.mjs`).
 
-[Unreleased]: https://github.com/zer0devexe/dotmuse-acp/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/zer0devexe/dotmuse-acp/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/zer0devexe/dotmuse-acp/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/zer0devexe/dotmuse-acp/releases/tag/v1.0.0

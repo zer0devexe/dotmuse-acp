@@ -22,15 +22,23 @@ test("permissions: reads are free, writes and commands are not", () => {
   assert.equal(needsPermission({ name: "write_file" }), true);
 });
 
-test("file tools stay inside the project", async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dots-tools-"));
+test("file tools stay inside the project with a symlinked cwd", async (t) => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), "dots-tools-"));
+  t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
+  const project = path.join(temp, "project");
+  const dir = path.join(temp, "alias");
+  fs.mkdirSync(project);
+  fs.symlinkSync(project, dir, "junction");
+
   const sig = new AbortController().signal;
-  assert.match(await runTool({ name: "write_file", path: "x/a.txt", content: "uno\ndos" }, dir, sig), /escrito/);
+  assert.equal(
+    await runTool({ name: "write_file", path: "x/a.txt", content: "uno\ndos" }, dir, sig),
+    `escrito ${path.join("x", "a.txt")} (7 caracteres)`,
+  );
   assert.match(await runTool({ name: "edit_file", path: "x/a.txt", old: "dos", new: "tres" }, dir, sig), /editado/);
   assert.match(await runTool({ name: "read_file", path: "x/a.txt" }, dir, sig), /2\ttres/);
   assert.match(await runTool({ name: "read_file", path: "../../etc/passwd" }, dir, sig), /fuera del proyecto/);
   assert.throws(() => resolveInside(dir, "/etc"));
-  fs.rmSync(dir, { recursive: true });
 });
 
 test("review fixes: exact tag, gh allowlist, secrets, symlinks", async () => {
