@@ -697,23 +697,33 @@ async function tryStartNewChat(page: Page): Promise<{ ok: boolean; reason?: stri
   const beforeUrl = page.url();
   const beforeMsgs = await countConversationMessages(page);
 
-  const newChatBtn = page.locator(selectors.newChatButton || "dots-acp-no-new-chat-button").first();
-  let visible = Boolean(selectors.newChatButton) && await newChatBtn.isVisible().catch(() => false);
-  if (!visible && selectors.newChatButton && selectors.sidebarToggle) {
+  // The exact, verified control first, on its own: in a comma list Playwright follows DOM order.
+  const exact = (selectors as { newChatButtonExact?: string }).newChatButtonExact || "";
+  const pick = async () => {
+    if (exact) {
+      const btn = page.locator(exact).first();
+      if (await btn.isVisible().catch(() => false)) return btn;
+    }
+    const btn = page.locator(selectors.newChatButton || "dots-acp-no-new-chat-button").first();
+    return selectors.newChatButton && await btn.isVisible().catch(() => false) ? btn : null;
+  };
+  let newChatBtn = await pick();
+  if (!newChatBtn && selectors.newChatButton && selectors.sidebarToggle) {
     const toggle = page.locator(selectors.sidebarToggle).first();
     if (await toggle.isVisible().catch(() => false)) {
       await toggle.click({ timeout: 2_000 }).catch(() => {});
-      await newChatBtn.waitFor({ state: "visible", timeout: 2_000 }).catch(() => {});
-      visible = await newChatBtn.isVisible().catch(() => false);
+      const deadline = Date.now() + 2_000;
+      while (!(newChatBtn = await pick()) && Date.now() < deadline) await page.waitForTimeout(100);
     }
   }
+  const visible = Boolean(newChatBtn);
   if (!visible) {
     if (await tryNewChatShortcut(page, beforeUrl, beforeMsgs)) return { ok: true };
     return newChatUrl ? openNewChatUrl(page) : { ok: false, reason: "no_button" };
   }
 
   try {
-    await newChatBtn.click({ timeout: 5_000 });
+    await newChatBtn!.click({ timeout: 5_000 });
   } catch {
     return { ok: false, reason: "click_failed" };
   }
@@ -725,19 +735,8 @@ async function tryStartNewChat(page: Page): Promise<{ ok: boolean; reason?: stri
     }
   }
 
-  const deadline = Date.now() + newChatSettleMs;
-  while (Date.now() < deadline) {
-    if (page.url() !== beforeUrl) break;
-    if (beforeMsgs > 0 && (await countConversationMessages(page)) === 0) break;
-    await page.waitForTimeout(100);
-  }
-
-  await page.waitForSelector(selectors.composer, { timeout: 15_000 }).catch(() => {});
-  const afterUrl = page.url();
-  const afterMsgs = await countConversationMessages(page);
-  if (afterUrl !== beforeUrl && isConversationUrl(afterUrl, CHATGPT_URL)) return { ok: true };
-  if (afterMsgs === 0) return { ok: true };
-  return { ok: false, reason: "unchanged" };
+  // Same strict check as the shortcut: a visible button does not prove the chat is independent.
+  return (await confirmIsolatedChat(page, beforeUrl)) ? { ok: true } : { ok: false, reason: "unchanged" };
 }
 
 /**
@@ -753,6 +752,14 @@ async function tryNewChatShortcut(page: Page, beforeUrl: string, beforeMsgs: num
   } catch {
     return false;
   }
+  return confirmIsolatedChat(page, beforeUrl);
+}
+
+/**
+ * Accepts the page as a brand-new chat only if it moved (new conversation URL or an empty history),
+ * shows its composer and stays readable and empty for the whole settle time (fail closed).
+ */
+async function confirmIsolatedChat(page: Page, beforeUrl: string): Promise<boolean> {
   let deadline = Date.now() + newChatSettleMs;
   let moved = false;
   while (Date.now() < deadline) {

@@ -40,6 +40,11 @@ const chatgptSelectors = {
    * Empty for ChatGPT Dots: each Dot has a single continuous conversation (chatgpt.com/dots/home).
    */
   newChatButton: "",
+  /**
+   * Exact, verified new-chat control, tried on its own before `newChatButton` (a comma list matches in
+   * DOM order, not in list order, so it cannot express priority).
+   */
+  newChatButtonExact: "",
   /** Optional menu entry to pick when `newChatButton` opens a "create" menu instead of a chat. */
   newChatMenuItem: "",
   /** Optional keyboard shortcut that opens a new chat, tried when no `newChatButton` is visible. */
@@ -70,6 +75,7 @@ const metaSelectors: typeof chatgptSelectors = {
   // square in the left icon rail (under chats / search / notes / ideas / tasks / apps), most specific
   // first. Playwright picks the first visible match in page order. If none matches, openSessionConversation
   // logs "no_button" and falls back to the shared conversation (turns run one at a time). See notes/selectors.md.
+  newChatButtonExact: 'button[data-testid="hatch-chat-compose"]:visible',
   newChatButton: [
     // Verified live 2026-12-09: the "+" next to "Side chats" in the left panel is
     // <button data-testid="hatch-chat-compose" aria-label="New side chat" title="New side chat">.

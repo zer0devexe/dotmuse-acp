@@ -22,6 +22,8 @@ type FakePageOpts = {
   newChatMenu?: boolean;
   /** Called on page.keyboard.press(key). */
   onKey?: (page: FakePageState, key: string) => void;
+  /** Only the generic fallback list is visible (the exact button is not on the page). */
+  noExactButton?: boolean;
 };
 
 type FakePageState = {
@@ -33,6 +35,8 @@ type FakePageState = {
   /** When true, message-count reads throw (simulates a broken selector / detached frame). */
   countFails?: boolean;
   newChatClicks: number;
+  /** Selector of each new-chat click, in order. */
+  clickedSelectors: string[];
   menuOpen: boolean;
   gotoHistory: string[];
   closeListeners: (() => void)[];
@@ -41,6 +45,8 @@ type FakePageState = {
 
 function createFakeBrowser(opts: FakePageOpts) {
   const sel = selectorsFor(opts.backend);
+  const isNewChatBtn = (s: string) =>
+    Boolean((s === sel.newChatButton && sel.newChatButton) || (!opts.noExactButton && s === sel.newChatButtonExact && sel.newChatButtonExact));
   const states: FakePageState[] = [];
   let nextId = 1;
 
@@ -52,6 +58,7 @@ function createFakeBrowser(opts: FakePageOpts) {
       messages: opts.initialMessages ?? 0,
       sidebarOpen: !opts.newChatInSidebar,
       newChatClicks: 0,
+      clickedSelectors: [],
       menuOpen: false,
       gotoHistory: [],
       closeListeners: [],
@@ -100,7 +107,7 @@ function createFakeBrowser(opts: FakePageOpts) {
           },
           isVisible: async () => {
             if (selector === sel.composer) return state.url !== "about:blank";
-            if (selector === sel.newChatButton && sel.newChatButton) {
+            if (isNewChatBtn(selector)) {
               return Boolean(opts.hasNewChatButton && state.sidebarOpen);
             }
             if (selector === sel.sidebarToggle && sel.sidebarToggle) {
@@ -117,8 +124,9 @@ function createFakeBrowser(opts: FakePageOpts) {
               state.sidebarOpen = true;
               return;
             }
-            if (selector === sel.newChatButton && sel.newChatButton) {
+            if (isNewChatBtn(selector)) {
               state.newChatClicks++;
+              state.clickedSelectors.push(selector);
               if (opts.newChatMenu) state.menuOpen = true;
               else opts.onNewChat?.(state);
             }
@@ -790,4 +798,66 @@ test("Muse rejects the keyboard shortcut when the message count cannot be read",
     return "end_turn";
   });
   assert.equal(isolated, false, "a failed count read must not be taken as an empty new chat");
+});
+
+test("Muse clicks the exact hatch-chat-compose button before the fallback list", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-exact-muse-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const sel = selectorsFor("meta");
+  assert.equal(sel.newChatButtonExact, 'button[data-testid="hatch-chat-compose"]:visible');
+  const run = async (noExactButton: boolean, id: string) => {
+    const browser = createFakeBrowser({
+      backend: "meta", hasNewChatButton: true, noExactButton, initialMessages: 2,
+      onNewChat: (state) => { state.messages = 0; state.url = `https://muse.ai/c/${id}`; },
+    });
+    const muse = createBackend("meta", {
+      dataDir: root, profileDir: path.join(root, `meta-profile-${id}`), newChatSettleMs: 30, lockPollMs: 5,
+      getContext: async () => browser.ctx,
+      sendRaw: async (_page, _text, onDelta) => { onDelta("ok"); return "end_turn"; },
+    });
+    let isolated: boolean | undefined;
+    await muse.runTurn(id, new AbortController().signal, async (conv) => { isolated = conv.isolated; return "end_turn"; });
+    return { isolated, clicks: browser.states.flatMap((st) => st.clickedSelectors) };
+  };
+  const exact = await run(false, "exact");
+  assert.equal(exact.isolated, true);
+  assert.deepEqual(exact.clicks, [sel.newChatButtonExact]);
+  const fallback = await run(true, "fallback");
+  assert.equal(fallback.isolated, true);
+  assert.deepEqual(fallback.clicks, [sel.newChatButton]);
+});
+
+test("Muse rejects the new-chat button when the old history comes back late", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-btn-reload-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const browser = createFakeBrowser({
+    backend: "meta", hasNewChatButton: true, initialMessages: 3,
+    // The click empties the view, then the shared history renders again.
+    onNewChat: (state) => { state.messages = 0; setTimeout(() => { state.messages = 3; }, 10); },
+  });
+  const muse = createBackend("meta", {
+    dataDir: root, profileDir: path.join(root, "meta-profile"), newChatSettleMs: 60, lockPollMs: 5,
+    getContext: async () => browser.ctx,
+    sendRaw: async (_page, _text, onDelta) => { onDelta("ok"); return "end_turn"; },
+  });
+  let isolated: boolean | undefined;
+  await muse.runTurn("sess-btn-reload", new AbortController().signal, async (conv) => { isolated = conv.isolated; return "end_turn"; });
+  assert.equal(isolated, false, "a button click that shows shared history is not an isolated chat");
+});
+
+test("Muse rejects the new-chat button when the message count cannot be read", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-btn-counterr-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const browser = createFakeBrowser({
+    backend: "meta", hasNewChatButton: true, initialMessages: 3,
+    onNewChat: (state) => { state.url = "https://muse.ai/c/unreadable"; state.countFails = true; },
+  });
+  const muse = createBackend("meta", {
+    dataDir: root, profileDir: path.join(root, "meta-profile"), newChatSettleMs: 30, lockPollMs: 5,
+    getContext: async () => browser.ctx,
+    sendRaw: async (_page, _text, onDelta) => { onDelta("ok"); return "end_turn"; },
+  });
+  let isolated: boolean | undefined;
+  await muse.runTurn("sess-btn-counterr", new AbortController().signal, async (conv) => { isolated = conv.isolated; return "end_turn"; });
+  assert.equal(isolated, false);
 });
