@@ -7,7 +7,7 @@ Esta carpeta contiene el smoke test de conformidad ACP sobre `stdio` (NDJSON JSO
 Primero compila el proyecto y luego ejecuta el runner nativo de Node:
 
 ```bash
-npm run build
+pnpm run build
 node --test test/*.test.mjs
 ```
 

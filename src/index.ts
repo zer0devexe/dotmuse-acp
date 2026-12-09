@@ -5,6 +5,22 @@ import { closeContext } from "./browser.js";
 import { log } from "./log.js";
 
 const cmd = process.argv[2];
+if (cmd === "--help" || cmd === "-h" || cmd === "help") {
+  console.log(
+    "Uso: dots-acp [comando]\n\n" +
+    "Comandos:\n" +
+    "  (sin comando)  Inicia el agente ACP por stdio (para T3 Code u otro cliente ACP)\n" +
+    "  login          Abre Chromium para iniciar sesión en Dot (o Muse con DOTS_BACKEND=meta)\n" +
+    "  serve          Arranca el daemon MCP + IPC local para herramientas nativas y MCP Events\n" +
+    "  --help, -h     Muestra esta ayuda\n\n" +
+    "Variables útiles:\n" +
+    "  DOTS_BACKEND=chatgpt|meta      Asistente por defecto (muse-acp fija meta)\n" +
+    "  DOTS_TRANSPORT=mcp-events      Usa MCP Events en Dot (prioridad sobre config.json)\n" +
+    "  DOTS_HEADLESS=0                Muestra la ventana de Chromium (1 por defecto)\n" +
+    "  DOTS_DEBUG=1                   Activa logs detallados en ~/.config/dots-acp/dots-acp.log\n",
+  );
+  process.exit(0);
+}
 const shutdown = new AbortController();
 const signals: NodeJS.Signals[] = ["SIGINT", "SIGTERM"];
 if (process.platform === "win32") signals.push("SIGBREAK");

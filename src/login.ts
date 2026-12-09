@@ -6,7 +6,7 @@ import { CDP_FILE, type CdpInfo } from "./shared-browser.js";
 import { log } from "./log.js";
 
 export async function runLogin() {
-  log(`Abriendo navegador con perfil ${PROFILE_DIR}. Inicia sesión en ${CHATGPT_URL} y cierra la ventana al terminar.`);
+  log(`Abriendo navegador con perfil ${PROFILE_DIR}. Inicia sesión en ${CHATGPT_URL} y cierra la pestaña o la ventana al terminar.`);
   const ctx = await getContext(false, true);
   try {
     const info = JSON.parse(fs.readFileSync(path.join(PROFILE_DIR, CDP_FILE), "utf8")) as CdpInfo;
@@ -29,5 +29,5 @@ export async function runLogin() {
     ctx.browser()?.on("disconnected", () => r());
   });
   await closeContext();
-  log("Sesión guardada.");
+  log(`Sesión guardada en ${PROFILE_DIR}.`);
 }
