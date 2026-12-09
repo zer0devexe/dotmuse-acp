@@ -113,6 +113,75 @@ function unfencedBlocks(text: string): string[] {
 const BROKEN_CALL = /"name"\s*:\s*"(list_dir|read_file|search|write_file|edit_file|run|gh|delegate|delegate_status)"|^tool[ \t]*$|\\n\\n|\\n"\s*\}\s*$|^\s*"\s*\}\s*$/m;
 const BROKEN_HINT = `parecía una llamada a herramienta pero no se pudo leer (la web pudo renderizar su contenido). Repítela dentro de un bloque \`\`\`tool con JSON válido. Para archivos largos o con Markdown (tablas, imágenes, \`\`\`), escríbelos en varias partes: write_file con la primera y edit_file para añadir el resto.`;
 
+const FENCE_LINE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+
+function openingFence(match: RegExpExecArray | null) {
+  if (!match || (match[1][0] === "`" && match[2].includes("`"))) return;
+  return { marker: match[1], tool: match[1][0] === "`" && match[2].trimEnd() === "tool" };
+}
+
+function closesFence(match: RegExpExecArray | null, marker: string) {
+  return match && match[1][0] === marker[0] && match[1].length >= marker.length && !match[2].trim();
+}
+
+/** Filters display deltas while the caller retains the original reply for tool execution. */
+export function toolProseStream(emit: (text: string) => void) {
+  let pending = "";
+  let fence: ReturnType<typeof openingFence>;
+  let midLine = false;
+  let jsonStart: number | undefined;
+
+  return (delta: string, final = false) => {
+    pending += delta;
+    while (pending) {
+      if (jsonStart !== undefined) {
+        const body = balancedJson(pending, jsonStart);
+        if (!body) {
+          if (final) pending = "";
+          return;
+        }
+        pending = pending.slice(jsonStart + body.length);
+        jsonStart = undefined;
+        midLine = true;
+        continue;
+      }
+
+      const newline = pending.indexOf("\n");
+      const complete = newline !== -1;
+      const length = complete ? newline + 1 : pending.length;
+      const line = pending.slice(0, length).replace(/\r?\n$|\r$/, "");
+      if (!midLine && !fence && /^tool[ \t]*$/.test(line)) {
+        const tail = pending.slice(length);
+        const first = /[^ \t]/.exec(tail);
+        if (!first && !final) return;
+        if (first && (first[0] === "{" || first[0] === "[")) {
+          jsonStart = length + first.index;
+          continue;
+        }
+      }
+
+      if (!midLine && !complete && !final &&
+          (/^ {0,3}(?:`.*|~.*)?$/.test(line) ||
+           (!fence && ("tool".startsWith(line) || /^tool[ \t]*$/.test(line))))) return;
+
+      let visible = !fence?.tool;
+      if (!midLine && (complete || final)) {
+        const match = FENCE_LINE.exec(line);
+        if (fence) {
+          if (closesFence(match, fence.marker)) fence = undefined;
+        } else {
+          fence = openingFence(match);
+          visible = !fence?.tool;
+        }
+      }
+
+      if (visible) emit(pending.slice(0, length));
+      pending = pending.slice(length);
+      midLine = !complete;
+    }
+  };
+}
+
 export function parseToolCalls(text: string): { calls: ToolCall[]; errors: string[] } {
   const calls: ToolCall[] = [];
   const errors: string[] = [];
@@ -121,18 +190,20 @@ export function parseToolCalls(text: string): { calls: ToolCall[]; errors: strin
   const lines = text.split(/\r?\n/);
   let fence: { marker: string; tool: boolean; start: number } | undefined;
   for (const [i, line] of lines.entries()) {
-    const match = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    const match = FENCE_LINE.exec(line);
     if (fence) {
-      if (match && match[1][0] === fence.marker[0] &&
-          match[1].length >= fence.marker.length && !match[2].trim()) {
+      if (closesFence(match, fence.marker)) {
         if (fence.tool) framed.push(lines.slice(fence.start, i).join("\n"));
         fence = undefined;
       }
-    } else if (match && (match[1][0] === "~" || !match[2].includes("`"))) {
-      fence = { marker: match[1], tool: match[1][0] === "`" && match[2].trimEnd() === "tool", start: i + 1 };
-      plain.push("");
     } else {
-      plain.push(line);
+      const opener = openingFence(match);
+      if (opener) {
+        fence = { ...opener, start: i + 1 };
+        plain.push("");
+      } else {
+        plain.push(line);
+      }
     }
   }
   if (fence?.tool) errors.push("bloque tool sin cierre");

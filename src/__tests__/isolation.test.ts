@@ -628,6 +628,32 @@ test("Cancellation while queued and while awaiting tool permission releases lock
   assert.equal(await turnC, "end_turn");
 });
 
+test("agentLoop streams prose and reports text tool calls through ACP updates", async () => {
+  const updates: string[] = [];
+  const client = {
+    notify: (_method: string, event: { update: { sessionUpdate: string } }) => {
+      updates.push(event.update.sessionUpdate);
+    },
+  };
+  let output = "";
+  let sends = 0;
+  const reason = await agentLoop(client, "sess-prose", makeSession(process.cwd()), "muse", "Lista los archivos",
+    async (_msg, cb) => {
+      if (sends++ === 0) {
+        cb("Voy a mirar.\n``");
+        assert.equal(output, "Voy a mirar.\n");
+        cb('`tool\n{"name":"list_dir","path":"."}\n```');
+        assert.equal(output, "Voy a mirar.\n");
+      } else {
+        cb("Listo.");
+      }
+      return "end_turn";
+    }, (chunk) => { output += chunk; }, new AbortController().signal);
+  assert.equal(reason, "end_turn");
+  assert.equal(output, "Voy a mirar.\n\n\nListo.");
+  assert.deepEqual(updates, ["tool_call", "tool_call_update", "tool_call_update"]);
+});
+
 test("agentLoop does not present a stale, unexecuted tool call as the final answer", async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dots-stale-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
