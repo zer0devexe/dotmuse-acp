@@ -14,7 +14,7 @@ Usa tus asistentes de **ChatGPT Dot** (`chatgpt.com/dots`) y **Muse** (`muse.ai`
 
 - **Dos asistentes en un proveedor:** cambia entre **Dot** (`friday`) y **Muse** (`jarvis`) en el mismo chat y personaliza sus nombres e IDs desde `config.json`.
 - **Modo agente con permisos:** lectura (`list_dir`, `read_file`, `search`, `gh` solo lectura) y escritura/comandos (`write_file`, `edit_file`, `run`, `gh`) acotados al proyecto, con protección de archivos sensibles y aprobación interactiva en T3 Code.
-- **Trabajo en equipo (`delegate`):** Friday y Jarvis pueden encargarse subtareas entre sí (`delegate` / `delegate_status`), con sus acciones y permisos visibles en tu chat y el turno abierto hasta recoger resultados.
+- **Trabajo en equipo (`delegate`):** F.R.I.D.A.Y y J.A.R.V.I.S pueden encargarse subtareas entre sí (`delegate` / `delegate_status`), con sus acciones y permisos visibles en tu chat y el turno abierto hasta recoger resultados.
 - **MCP Events oficial (Dot):** `dots-acp serve` envía eventos firmados `t3.prompt` (con `data.toolToken` por turno), recibe respuestas por `t3_reply` y expone herramientas nativas MCP, sin navegador.
 - **Privado y discreto:** perfiles, logs (sin prompts por defecto) y tokens viven en `~/.config/dots-acp` (`0700`/`0600`, o `%LOCALAPPDATA%\dots-acp` con ACL en Windows), con Chromium compartido en modo headless por defecto (`DOTS_HEADLESS=1`).
 
@@ -109,7 +109,7 @@ Para usar tu Dot sin navegador (vía oficial de OpenAI MCP Events) y con herrami
 
 ## Trabajo en equipo (`delegate`)
 
-Friday y Jarvis pueden dividirse tareas o pedirse revisiones dentro del mismo chat con `delegate` y `delegate_status`:
+F.R.I.D.A.Y y J.A.R.V.I.S pueden dividirse tareas o pedirse revisiones dentro del mismo chat con `delegate` y `delegate_status`:
 
 - **`delegate {"assistant": "friday" | "jarvis", "task": "...", "wait"?: true}`**: lanza una subtarea en la misma carpeta del proyecto. Con `wait: false` devuelve un id (`d1`, `d2`…) para trabajar en paralelo y recoger el resultado después con **`delegate_status {"id", "wait": true}`**.
 - Las herramientas y permisos del encargado se muestran en tu chat con su nombre delante (`J.A.R.V.I.S › run: pnpm test`).

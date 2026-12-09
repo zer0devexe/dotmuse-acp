@@ -90,7 +90,7 @@ Las suscripciones a `t3.prompt` en ChatGPT tienen un TTL por defecto de **24 hor
   ```text
   no pude iniciar un chat nuevo … (no_button)
   ```
-- Si Jarvis intenta autodelegarse una subtarea, `dots-acp` la rechaza indicando que la conversación es compartida.
+- Si J.A.R.V.I.S intenta autodelegarse una subtarea, `dots-acp` la rechaza indicando que la conversación es compartida.
 
 ### Por qué ocurre
 
@@ -162,7 +162,7 @@ ChatGPT cachea la lista de herramientas (`tools/list`) y eventos (`events/list`)
 
 ## 7. Cómo recoger logs para depurar
 
-Por defecto, `dots-acp` registra eventos en `~/.config/dots-acp/dots-acp.log` (en Windows `%LOCALAPPDATA%\dots-acp\dots-acp.log`) **sin incluir el contenido de tus prompts**.
+Por defecto, `dots-acp` registra eventos en `~/.config/dots-acp/dots-acp.log` (en Windows `%LOCALAPPDATA%\dots-acp\dots-acp.log`) **sin incluir el contenido de tus prompts**. Al alcanzar 5 MiB, el registro rota y conserva una copia anterior con el sufijo `.1`. Las entradas individuales que exceden el límite se recortan en el archivo.
 
 Para obtener traza completa al investigar un fallo:
 

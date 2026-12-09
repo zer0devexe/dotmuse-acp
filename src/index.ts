@@ -1,8 +1,8 @@
 import { runAgent } from "./agent.js";
 import { runLogin } from "./login.js";
-import { runServe } from "./mcp/daemon.js";
+import { rotateToken, runServe } from "./mcp/daemon.js";
 import { closeContext } from "./browser.js";
-import { log } from "./log.js";
+import { flushLog, log } from "./log.js";
 
 const cmd = process.argv[2];
 if (cmd === "--help" || cmd === "-h" || cmd === "help") {
@@ -12,6 +12,7 @@ if (cmd === "--help" || cmd === "-h" || cmd === "help") {
     "  (sin comando)  Inicia el agente ACP por stdio (para T3 Code u otro cliente ACP)\n" +
     "  login          Abre Chromium para iniciar sesión en Dot (o Muse con DOTS_BACKEND=meta)\n" +
     "  serve          Arranca el daemon MCP + IPC local para herramientas nativas y MCP Events\n" +
+    "  rotate-token https://<tu-host>  Regenera el token MCP e imprime la URL para ChatGPT\n" +
     "  --help, -h     Muestra esta ayuda\n\n" +
     "Variables útiles:\n" +
     "  DOTS_BACKEND=chatgpt|meta      Asistente por defecto (muse-acp fija meta)\n" +
@@ -21,25 +22,40 @@ if (cmd === "--help" || cmd === "-h" || cmd === "help") {
   );
   process.exit(0);
 }
-const shutdown = new AbortController();
-const signals: NodeJS.Signals[] = ["SIGINT", "SIGTERM"];
-if (process.platform === "win32") signals.push("SIGBREAK");
-
-function stop(signal: NodeJS.Signals) {
-  if (shutdown.signal.aborted) return;
-  process.exitCode = signal === "SIGINT" ? 130 : signal === "SIGTERM" ? 143 : 149;
-  shutdown.abort();
-  if (cmd === "login") void closeContext().finally(() => process.exit());
+if (cmd === "rotate-token") {
+  try {
+    console.log(rotateToken(process.argv[3]));
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : "No se pudo rotar el token MCP.");
+    process.exitCode = 1;
+  }
+} else {
+  await run();
 }
 
-for (const signal of signals) process.on(signal, stop);
-try {
-  await (cmd === "login" ? runLogin() : cmd === "serve" ? runServe(shutdown.signal) : runAgent(shutdown.signal));
-  if (shutdown.signal.aborted && cmd !== "serve") process.exit();
-} catch (e: any) {
-  log("error fatal:", e?.stack ?? e);
-  await closeContext();
-  process.exit(1);
-} finally {
-  for (const signal of signals) process.off(signal, stop);
+async function run() {
+  const shutdown = new AbortController();
+  const signals: NodeJS.Signals[] = ["SIGINT", "SIGTERM"];
+  if (process.platform === "win32") signals.push("SIGBREAK");
+
+  function stop(signal: NodeJS.Signals) {
+    if (shutdown.signal.aborted) return;
+    process.exitCode = signal === "SIGINT" ? 130 : signal === "SIGTERM" ? 143 : 149;
+    shutdown.abort();
+    if (cmd === "login") void closeContext().finally(async () => { await flushLog(); process.exit(); });
+  }
+
+  for (const signal of signals) process.on(signal, stop);
+  try {
+    await (cmd === "login" ? runLogin() : cmd === "serve" ? runServe(shutdown.signal) : runAgent(shutdown.signal));
+    await flushLog();
+    if (shutdown.signal.aborted && cmd !== "serve") process.exit();
+  } catch (e: any) {
+    log("error fatal:", e?.stack ?? e);
+    await closeContext();
+    await flushLog();
+    process.exit(1);
+  } finally {
+    for (const signal of signals) process.off(signal, stop);
+  }
 }
