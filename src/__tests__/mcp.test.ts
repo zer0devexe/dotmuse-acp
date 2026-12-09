@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { createHmac, randomBytes } from "node:crypto";
 import { sign, verifySignature, secretKey, verifyCallback } from "../mcp/webhook.js";
-import { Daemon, loadOrCreateToken } from "../mcp/daemon.js";
+import { Daemon, loadOrCreateToken, loadOrCreateIpcToken, isBlockedAddress } from "../mcp/daemon.js";
 import { promptViaDaemon } from "../mcp/client.js";
 
 process.env.DOTS_ALLOW_HTTP_CALLBACK = "1";
@@ -50,8 +50,8 @@ test("Standard Webhooks signature", () => {
   const body = '{"a":1}';
   const expected = "v1," + createHmac("sha256", secretKey(SECRET)).update(`evt_1.1700000000.${body}`).digest("base64");
   assert.equal(sign(SECRET, "evt_1", 1700000000, body), expected);
-  assert.ok(verifySignature(SECRET, "evt_1", "1700000000", body, `v1,bogus ${expected}`));
-  assert.ok(!verifySignature(SECRET, "evt_1", "1700000000", body + " ", expected));
+  assert.ok(verifySignature(SECRET, "evt_1", "1700000000", body, `v1,bogus ${expected}`, { nowSec: 1700000000 }));
+  assert.ok(!verifySignature(SECRET, "evt_1", "1700000000", body + " ", expected, { nowSec: 1700000000 }));
 });
 
 type Got = { headers: http.IncomingHttpHeaders; body: string };
@@ -93,6 +93,7 @@ test("event/reply round trip", async () => {
   assert.deepEqual(init.result.capabilities.events, {});
   const list: any = await rpc("events/list", {});
   assert.equal(list.result.events[0].name, "t3.prompt");
+  assert.deepEqual(list.result.events[0].payloadSchema.properties.toolToken, { type: "string" });
 
   // No subscription -> clear error
   const ac = new AbortController();
@@ -116,13 +117,15 @@ test("event/reply round trip", async () => {
   assert.ok(sub.result.refreshBefore);
   assert.ok(JSON.parse(fs.readFileSync(path.join(stateDir, "subscriptions.json"), "utf8")).length === 1);
 
+  const tok = "T".repeat(32);
   let out = "";
-  for await (const m of promptViaDaemon("sess1", "turn1", "hola", new AbortController().signal, ipcPort, d.ipcToken)) out += m.text;
+  for await (const m of promptViaDaemon("sess1", "turn1", "hola", new AbortController().signal, ipcPort, d.ipcToken, tok)) out += m.text;
   assert.equal(out, "eco: hola");
   // IPC without the token is rejected
   await assert.rejects(async () => { for await (const _ of promptViaDaemon("s", "t9", "x", new AbortController().signal, ipcPort, "wrong")); }, /token IPC/);
   const ev = cb.got.find((g) => g.body.includes("t3.prompt"))!;
   assert.equal(ev.headers["webhook-id"], JSON.parse(ev.body).eventId);
+  assert.equal(JSON.parse(ev.body).data.toolToken, tok);
 
   // reply after the turn ended is rejected as a tool error
   const late: any = await rpc("tools/call", { name: "t3_reply", arguments: { sessionId: "sess1", turnId: "turn1", text: "x", done: true } });
@@ -136,35 +139,105 @@ test("event/reply round trip", async () => {
   await d.close();
 });
 
-test("expired subscription is revived on successful delivery, removed on 410", async () => {
-  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "dots-acp-"));
-  let gone = false;
-  const cb = await fakeCallback((j, res) => {
-    if (gone) return res.writeHead(410).end();
-    res.writeHead(202).end();
-    const { sessionId, turnId, text } = j.data;
-    setTimeout(() => fetch(`http://127.0.0.1:${ports.mcpPort}/mcp/tok`, { method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "t3_reply", arguments: { sessionId, turnId, text, done: true } } }) }), 10);
-  });
-  const old = Date.now() - 1000;
-  fs.writeFileSync(path.join(stateDir, "subscriptions.json"), JSON.stringify([
-    { id: "sub_old", name: "t3.prompt", arguments: {}, url: cb.url, secret: SECRET, expiresAt: old - 5000 },
-    { id: "sub_new", name: "t3.prompt", arguments: {}, url: cb.url, secret: SECRET, expiresAt: old },
-  ]));
-  const d = new Daemon({ token: "tok", stateDir, mcpPort: 0, ipcPort: 0, host: "127.0.0.1", retryBaseMs: 1 });
-  const ports = await d.start();
-  assert.equal(d.activeSubs().length, 0);
-  let out = "";
-  for await (const m of promptViaDaemon("s", "t1", "hola", new AbortController().signal, ports.ipcPort, d.ipcToken)) out += m.text;
-  assert.equal(out, "hola");
-  assert.deepEqual(d.activeSubs().map((s) => s.id), ["sub_new"]);
-  assert.ok(JSON.parse(fs.readFileSync(path.join(stateDir, "subscriptions.json"), "utf8")).find((s: any) => s.id === "sub_new").expiresAt > Date.now());
+test("verifySignature rejects expired and malformed timestamps", () => {
+  const body = "{}";
+  const now = Math.floor(Date.now() / 1000);
+  assert.ok(verifySignature(SECRET, "evt_2", now, body, sign(SECRET, "evt_2", now, body)));
+  const old = now - 301;
+  assert.ok(!verifySignature(SECRET, "evt_2", old, body, sign(SECRET, "evt_2", old, body)));
+  assert.ok(verifySignature(SECRET, "evt_2", old, body, sign(SECRET, "evt_2", old, body), { maxAgeSec: 600 }));
+  for (const bad of ["NaN", "abc", "1.5", "", "1e9"]) {
+    assert.ok(!verifySignature(SECRET, "evt_2", bad, body, sign(SECRET, "evt_2", Number(bad), body), { nowSec: Number(bad) || now }));
+  }
+  assert.ok(!verifySignature(SECRET, "evt_2", NaN, body, sign(SECRET, "evt_2", NaN, body)));
+});
 
-  // Expire it again; webhook now answers 410 -> deleted, clear error with remedy.
-  d.subs.get("sub_new")!.expiresAt = old;
-  gone = true;
-  await assert.rejects(async () => { for await (const _ of promptViaDaemon("s", "t2", "x", new AbortController().signal, ports.ipcPort, d.ipcToken)); }, /suscripción activa.*conector MCP/s);
-  assert.equal(d.subs.has("sub_new"), false);
-  cb.srv.closeAllConnections(); cb.srv.close();
-  await d.close();
+test("DOTS_IPC_TOKEN must be at least 24 characters", (t) => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "dots-ipc-token-"));
+  const original = process.env.DOTS_IPC_TOKEN;
+  t.after(() => {
+    if (original === undefined) delete process.env.DOTS_IPC_TOKEN;
+    else process.env.DOTS_IPC_TOKEN = original;
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  });
+  process.env.DOTS_IPC_TOKEN = "short";
+  assert.throws(() => loadOrCreateIpcToken(stateDir), /DOTS_IPC_TOKEN.*24 caracteres/);
+  process.env.DOTS_IPC_TOKEN = "y".repeat(24);
+  assert.equal(loadOrCreateIpcToken(stateDir), "y".repeat(24));
+});
+
+test("secret files are tightened to 0600", { skip: process.platform === "win32" }, (t) => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "dots-perm-"));
+  const original = process.env.DOTS_IPC_TOKEN;
+  t.after(() => {
+    if (original === undefined) delete process.env.DOTS_IPC_TOKEN;
+    else process.env.DOTS_IPC_TOKEN = original;
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  });
+  delete process.env.DOTS_IPC_TOKEN;
+  const file = path.join(stateDir, "ipc-token");
+  fs.writeFileSync(file, "z".repeat(32) + "\n", { mode: 0o644 });
+  fs.chmodSync(file, 0o644);
+  assert.equal(loadOrCreateIpcToken(stateDir), "z".repeat(32));
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  const fresh = path.join(stateDir, "sub");
+  const tok = loadOrCreateIpcToken(fresh);
+  assert.equal(fs.statSync(path.join(fresh, "ipc-token")).mode & 0o777, 0o600);
+  assert.equal(loadOrCreateIpcToken(fresh), tok);
+});
+
+test("expired subscriptions are pruned from disk", () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "dots-prune-"));
+  const file = path.join(stateDir, "subscriptions.json");
+  const base = { name: "t3.prompt", arguments: {}, url: "https://example.invalid/cb", secret: SECRET };
+  fs.writeFileSync(file, JSON.stringify([
+    { ...base, id: "sub_old", expiresAt: Date.now() - 1000 },
+    { ...base, id: "sub_live", expiresAt: null },
+  ]));
+  const d = new Daemon({ token: "tok", ipcToken: "i".repeat(24), stateDir, mcpPort: 0, ipcPort: 0 });
+  assert.deepEqual(d.activeSubs().map((s) => s.id), ["sub_live"]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")).map((s: any) => s.id), ["sub_live"]);
+  fs.rmSync(stateDir, { recursive: true, force: true });
+});
+
+test("subscribe rejects loopback/private callbacks (SSRF)", async (t) => {
+  assert.ok(isBlockedAddress("127.0.0.1") && isBlockedAddress("::1") && isBlockedAddress("localhost") && isBlockedAddress("0.0.0.0"));
+  assert.ok(isBlockedAddress("10.1.2.3") && isBlockedAddress("172.16.0.1") && isBlockedAddress("192.168.1.1") && isBlockedAddress("169.254.169.254"));
+  assert.ok(isBlockedAddress("fc00::1") && isBlockedAddress("fe80::1") && isBlockedAddress("::ffff:127.0.0.1"));
+  assert.ok(!isBlockedAddress("8.8.8.8") && !isBlockedAddress("172.32.0.1") && !isBlockedAddress("2001:4860::8888"));
+  const allow = process.env.DOTS_ALLOW_HTTP_CALLBACK;
+  delete process.env.DOTS_ALLOW_HTTP_CALLBACK;
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "dots-ssrf-"));
+  t.after(() => { process.env.DOTS_ALLOW_HTTP_CALLBACK = allow; fs.rmSync(stateDir, { recursive: true, force: true }); });
+  const d = new Daemon({ token: "tok", ipcToken: "i".repeat(24), stateDir, mcpPort: 0, ipcPort: 0 });
+  for (const url of ["https://127.0.0.1/x", "https://[::1]/x", "https://localhost/x", "https://10.0.0.1/x", "https://169.254.169.254/x", "not a url"]) {
+    await assert.rejects(d.rpc("events/subscribe", { name: "t3.prompt", delivery: { mode: "webhook", url, secret: SECRET } }), (e: any) => e.code === -32602, url);
+  }
+});
+
+test("/prompt validates body, rejects duplicate turns and times out", async (t) => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "dots-ipc-"));
+  const d = new Daemon({ token: "tok", ipcToken: "i".repeat(24), stateDir, mcpPort: 0, ipcPort: 0, host: "127.0.0.1", retryBaseMs: 10, turnTimeoutMs: 150 });
+  const { ipcPort } = await d.start();
+  const cb = await fakeCallback((j, res) => j.type === "verification" ? echo(j, res) : res.writeHead(202).end());
+  t.after(async () => {
+    cb.srv.closeAllConnections(); cb.srv.close();
+    await d.close();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  });
+  d.subs.set("sub_t", { id: "sub_t", name: "t3.prompt", arguments: {}, url: cb.url, secret: SECRET, expiresAt: null });
+  const post = (body: unknown) => fetch(`http://127.0.0.1:${ipcPort}/prompt`, {
+    method: "POST", headers: { authorization: `Bearer ${d.ipcToken}`, "content-type": "application/json" }, body: JSON.stringify(body),
+  });
+  for (const bad of [{}, { sessionId: "", turnId: "t", text: "x" }, { sessionId: "s", turnId: 1, text: "x" }, { sessionId: "s", turnId: "t" }, { sessionId: "s", turnId: "t", text: "x", toolToken: "short" }, { sessionId: "s", turnId: "t", text: "x", toolToken: 123 }]) {
+    assert.equal((await post(bad)).status, 400);
+  }
+  const first = await post({ sessionId: "s", turnId: "t", text: "hola" });
+  assert.equal(first.status, 200);
+  const dup = await post({ sessionId: "s", turnId: "t", text: "otra" });
+  assert.equal(dup.status, 409);
+  const started = Date.now();
+  const text = await first.text();
+  assert.match(text, /Tiempo de espera agotado/);
+  assert.ok(Date.now() - started < 5000);
 });

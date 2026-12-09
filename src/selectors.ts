@@ -11,13 +11,16 @@ export const CHATGPT_URL = urlFor(BACKEND);
 /** Quote text for Playwright's :has-text("...") (escapes backslashes, quotes and newlines). */
 export const quoteSelectorText = (s: string) => JSON.stringify(s);
 
+const STOP_BUTTON_EXCLUDE =
+  ':not([aria-label*="audio" i]):not([aria-label*="video" i]):not([aria-label*="recording" i]):not([aria-label*="grabación" i]):not([aria-label*="screen" i]):not([aria-label*="pantalla" i]):not([aria-label*="task" i]):not([aria-label*="tarea" i])';
+
 const chatgptSelectors = {
   /** Present only when logged in (the composer). */
-  composer: 'div[role="textbox"][aria-label="Message"]:visible, .ProseMirror[contenteditable="true"]:visible, #prompt-textarea, div[contenteditable="true"][id="prompt-textarea"], textarea[data-testid="prompt-textarea"]',
+  composer: 'div[role="textbox"][contenteditable="true"][aria-label="Message"]:visible, div[role="textbox"][contenteditable="true"][aria-label="Mensaje"]:visible, .ProseMirror[contenteditable="true"]:visible, #prompt-textarea, div[contenteditable="true"][id="prompt-textarea"], textarea[data-testid="prompt-textarea"]',
   /** Send button. */
-  sendButton: 'button[aria-label="Send"], button[data-testid="send-button"], button#composer-submit-button, button[aria-label*="Send" i]',
+  sendButton: 'button[aria-label="Send"], button[data-testid="send-button"], button#composer-submit-button, button[aria-label*="Send" i], button[aria-label*="Enviar" i]',
   /** Stop button visible while streaming. */
-  stopButton: 'button[data-testid="stop-button"], button[aria-label*="Stop" i]',
+  stopButton: `button[data-testid="stop-button"], button[aria-label*="Stop" i]${STOP_BUTTON_EXCLUDE}, button[aria-label*="Detener" i]${STOP_BUTTON_EXCLUDE}`,
   /** Assistant message containers (last one = latest reply). */
   // Dots page: .message-body containing assistant-styled markdown; regular chats: author role.
   // Dots page: rows from the Dot carry data-dot-message (the user's own rows have class "self").
@@ -40,7 +43,7 @@ const chatgptSelectors = {
   /** Optional menu entry to pick when `newChatButton` opens a "create" menu instead of a chat. */
   newChatMenuItem: "",
   /** Optional button to reveal the sidebar/menu if `newChatButton` lives inside it. */
-  sidebarToggle: 'button[aria-label*="Open sidebar" i]:visible, button[aria-label*="Toggle sidebar" i]:visible',
+  sidebarToggle: 'button[aria-label*="Open sidebar" i]:visible, button[aria-label*="Toggle sidebar" i]:visible, button[aria-label*="Abrir barra lateral" i]:visible, button[aria-label*="Alternar barra lateral" i]:visible',
   /** Sidebar entry for the Dot, found by visible name. */
   sidebarEntry: (name: string) => {
     const q = quoteSelectorText(name);
@@ -50,17 +53,17 @@ const chatgptSelectors = {
 
 /** muse.ai (Meta). Core selectors checked against the live page on 2026-12-04; new-chat selectors proposed (see newChatButton). */
 const metaSelectors: typeof chatgptSelectors = {
-  composer: 'textarea[aria-label="Message"]:visible, [contenteditable="true"][aria-label="Message"]:visible',
-  sendButton: 'button[aria-label="Send" i], button[aria-label*="Send message" i]',
-  stopButton: 'button[aria-label*="Stop" i]',
+  composer: 'textarea[aria-label="Message"]:visible, textarea[aria-label="Mensaje"]:visible, [contenteditable="true"][aria-label="Message"]:visible, [contenteditable="true"][aria-label="Mensaje"]:visible',
+  sendButton: 'button[aria-label="Send" i], button[aria-label*="Send message" i], button[aria-label="Enviar" i], button[aria-label*="Enviar mensaje" i]',
+  stopButton: `button[data-testid="hatch-composer-stop-button"], button[aria-label*="Stop" i]${STOP_BUTTON_EXCLUDE}, button[aria-label*="Detener" i]${STOP_BUTTON_EXCLUDE}`,
   assistantMessage: '[data-message-item="true"][data-message-role="assistant"]',
   userMessage: '[data-message-item="true"][data-message-role="user"]',
-  busyIndicator: '[role="log"][aria-label="Chat messages"] [aria-busy="true"]',
+  busyIndicator: '[role="log"][aria-label="Chat messages"] [aria-busy="true"], [role="log"][aria-label="Mensajes de chat"] [aria-busy="true"], [role="log"] [aria-busy="true"]',
   // Plain-text copy of each message (screen-reader surrogate), prefixed with "Assistant message: ".
   // When code blocks exist only in the visual sibling DOM, browser.ts skips this surrogate and serializes the rendered nodes.
   assistantMarkdown: '[data-message-accessibility-surrogate="true"]',
   assistantSurrogate: '[data-message-accessibility-surrogate="true"]',
-  loginButton: 'a[href*="login" i]:visible, button:has-text("Log in"):visible',
+  loginButton: 'a[href*="login" i]:visible, button:has-text("Log in"):visible, button:has-text("Iniciar sesión"):visible',
   // New chat. Not verified against the live page (the browser was busy): candidates for the "+" in a
   // square in the left icon rail (under chats / search / notes / ideas / tasks / apps), most specific
   // first. Playwright picks the first visible match in page order. If none matches, openSessionConversation
@@ -100,6 +103,7 @@ const metaSelectors: typeof chatgptSelectors = {
     'button[aria-label*="Sidebar" i]:visible',
     'button[aria-label*="Chats" i]:visible',
     // The "Chats" button at the top of the sidebar opens the chat list, which may hold "New chat".
+    'button[data-testid="hatch-chat-switcher-trigger"]:visible',
     'button:has-text("Chats"):visible',
   ].join(", "),
   sidebarEntry: chatgptSelectors.sidebarEntry,

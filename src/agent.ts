@@ -105,10 +105,10 @@ async function fakeTurn(
 }
 
 /** mcp-events transport: one turn through the local daemon. */
-async function mcpTurn(sessionId: string, text: string, onChunk: (t: string) => void, signal: AbortSignal): Promise<"end_turn" | "cancelled"> {
+async function mcpTurn(sessionId: string, text: string, onChunk: (t: string) => void, signal: AbortSignal, toolToken?: string): Promise<"end_turn" | "cancelled"> {
   const timeout = AbortSignal.timeout(RESPONSE_TIMEOUT_MS);
   const both = AbortSignal.any([signal, timeout]);
-  for await (const m of promptViaDaemon(sessionId, randomUUID(), text, both)) if (m.text) onChunk(m.text);
+  for await (const m of promptViaDaemon(sessionId, randomUUID(), text, both, undefined, undefined, toolToken)) if (m.text) onChunk(m.text);
   if (signal.aborted) return "cancelled";
   if (timeout.aborted) onChunk("\n\n[dots-acp] Tiempo de espera agotado esperando t3_reply.");
   return "end_turn";
@@ -181,9 +181,10 @@ function openSession(client: any, sessionId: string, cwd?: string): string {
   return sessionId;
 }
 
-export type Turn = (text: string, onChunk: (t: string) => void, opts?: SendOptions) => Promise<"end_turn" | "cancelled">;
+export type Turn = (text: string, onChunk: (t: string) => void, opts?: SendOptions & { toolToken?: string }) => Promise<"end_turn" | "cancelled">;
 
 export type AgentLoopOptions = {
+  turnCwd?: string;
   /** True when another session wrote to this shared web chat since our last turn. */
   contextSwitched?: boolean;
   /** Called once the first step of this turn actually reached the assistant. */
@@ -361,11 +362,12 @@ export async function agentLoop(
   opts?: AgentLoopOptions,
 ): Promise<"end_turn" | "cancelled"> {
   const update = (u: any) => void client.notify("session/update", { sessionId, update: u });
+  const turnCwd = opts?.turnCwd ?? s.cwd;
   let msg = text;
   if (!s.primed.has(assistantId)) {
-    msg = `${toolInstructions(s.cwd, opts?.team)}\n\n---\n\n${text}`;
+    msg = `${toolInstructions(turnCwd, opts?.team)}\n\n---\n\n${text}`;
   } else if (opts?.contextSwitched) {
-    msg = `${sessionSwitchNotice(sessionId, s.cwd)}\n\n---\n\n${text}`;
+    msg = `${sessionSwitchNotice(sessionId, turnCwd)}\n\n---\n\n${text}`;
   }
   let prevReply = "";
   for (let step = 0; ; step++) {
@@ -414,7 +416,7 @@ export async function agentLoop(
       update({ sessionUpdate: "tool_call_update", toolCallId, status: "in_progress" });
       const output = isDelegateTool(call)
         ? opts?.delegate ? await opts.delegate(call, signal) : `error: herramienta desconocida "${call.name}"`
-        : await runTool(call, s.cwd, signal);
+        : await runTool(call, turnCwd, signal);
       log(`herramienta ${call.name}: ${output.length} caracteres`);
       update({ sessionUpdate: "tool_call_update", toolCallId, status: output.startsWith("error:") ? "failed" : "completed",
         content: [{ type: "content", content: { type: "text", text: output.slice(0, 4000) } }] });
@@ -439,9 +441,9 @@ type TurnHooks = {
 
 /** Public name of each assistant for "assistant" in delegate, whatever ids the client uses. */
 const teamId = (a: (typeof ASSISTANTS)[number]) => (a.backend === "chatgpt" ? "friday" : "jarvis");
-function teamInfo(s: Session): TeamInfo | "delegated" {
+function teamInfo(s: Session, turnAssistant: string): TeamInfo | "delegated" {
   if ((s.depth ?? 0) >= MAX_DELEGATE_DEPTH) return "delegated";
-  const self = assistant(s.assistant);
+  const self = assistant(turnAssistant);
   return {
     self: self.name, maxActive: MAX_ACTIVE_DELEGATIONS,
     // The Dot is one continuous conversation: a task for itself would only start after this turn.
@@ -451,9 +453,44 @@ function teamInfo(s: Session): TeamInfo | "delegated" {
 }
 /** Whether every session of backend `b` writes to one web conversation (known for sure only once a turn holds it). */
 function sharesConversation(b: Backend): boolean {
+  if (MCP && b === "chatgpt") return true;
   if (FAKE) return FAKE_SHARED.has(b);
-  return b === "chatgpt";
+  return !backend(b).supportsNewChat;
 }
+const sharedWaits = new Map<Backend, Map<Backend, number>>();
+
+function enterSharedWait(s: Session, targetId: string) {
+  if (!s.holding?.shared) return;
+  const held = s.holding.backend;
+  const target = assistant(targetId).backend;
+  if (!sharesConversation(target)) return;
+
+  const pending = [target];
+  const visited = new Set<Backend>();
+  while (pending.length) {
+    const current = pending.pop()!;
+    if (current === held) {
+      return { error: "no puedes esperar este encargo: se formaría un ciclo de espera entre conversaciones compartidas." };
+    }
+    if (visited.has(current)) continue;
+    visited.add(current);
+    const outgoing = sharedWaits.get(current);
+    if (outgoing) pending.push(...outgoing.keys());
+  }
+
+  const outgoing = sharedWaits.get(held) ?? new Map<Backend, number>();
+  sharedWaits.set(held, outgoing);
+  outgoing.set(target, (outgoing.get(target) ?? 0) + 1);
+  return {
+    leave: () => {
+      const remaining = outgoing.get(target)! - 1;
+      if (remaining > 0) outgoing.set(target, remaining);
+      else outgoing.delete(target);
+      if (outgoing.size === 0) sharedWaits.delete(held);
+    },
+  };
+}
+
 const squash = (v: string) => v.toLowerCase().replace(/[^a-z0-9]/g, "");
 function resolveDelegateTarget(v: unknown) {
   if (typeof v !== "string" || !v.trim()) return;
@@ -508,12 +545,12 @@ async function parentTurn(s: Session, signal: AbortSignal): Promise<boolean> {
 }
 
 /** Starts the internal session of a delegated task and returns the assistant's final answer. */
-async function runDelegation(client: any, parentId: string, parent: Session, d: Delegation, signal: AbortSignal, hooks: DelegateRunHooks) {
+async function runDelegation(client: any, parentId: string, parent: Session, turnCwd: string, turnAssistant: string, d: Delegation, signal: AbortSignal, hooks: DelegateRunHooks) {
   const target = assistant(d.assistant);
   const childId = randomUUID();
   // Same folder; "allow always" answers given in the delegating chat apply to its tasks too.
-  const child: Session = { ...newSession(target.id, parent.cwd), alwaysAllow: parent.alwaysAllow, depth: (parent.depth ?? 0) + 1 };
-  const from = assistant(parent.assistant).name;
+  const child: Session = { ...newSession(target.id, turnCwd), alwaysAllow: parent.alwaysAllow, depth: (parent.depth ?? 0) + 1 };
+  const from = assistant(turnAssistant).name;
   const prompt = `[dots-acp] Encargo ${d.id} de ${from}, desde otra conversación de T3 Code en el mismo proyecto. Hazlo de forma autónoma; el usuario ve tus acciones y da los permisos en T3 Code. Termina con un resumen breve de lo que hiciste y lo que queda pendiente.\n\n${d.task}`;
   log(`encargo ${d.id}: ${from} -> ${target.name} (sesión ${childId.slice(0, 8)})`);
   let all = "", last = "";
@@ -532,9 +569,9 @@ async function runDelegation(client: any, parentId: string, parent: Session, d: 
  * Why session `s` cannot hand a task to `targetId`: it is the same assistant and its web conversation
  * is shared, so the task would only start once this turn ends (and could not run in parallel).
  */
-function selfDelegationRefusal(s: Session, targetId: string): string | undefined {
+function selfDelegationRefusal(s: Session, turnAssistant: string, targetId: string): string | undefined {
   const target = assistant(targetId);
-  if (target.backend !== assistant(s.assistant).backend) return;
+  if (target.backend !== assistant(turnAssistant).backend) return;
   // Dot: always one conversation. Muse: shared unless this turn got a new chat of its own.
   const shared = target.backend === "chatgpt" || (s.holding ? s.holding.shared : sharesConversation(target.backend));
   if (!shared) return;
@@ -543,13 +580,14 @@ function selfDelegationRefusal(s: Session, targetId: string): string | undefined
 }
 
 /** delegate / delegate_status for session `s`, or undefined when it cannot use them. */
-function delegateTools(client: any, sessionId: string, s: Session) {
+function delegateTools(client: any, sessionId: string, s: Session, turnCwd: string, turnAssistant: string) {
   if (!TOOLS_ENABLED) return;
   return (call: ToolCall, signal: AbortSignal) => runDelegateTool(delegationHost(s), call, signal, {
     resolve: resolveDelegateTarget,
     choices: ASSISTANTS.map(teamId),
-    blocksInline: (targetId) => selfDelegationRefusal(s, targetId),
-    run: (d, signal, hooks) => runDelegation(client, sessionId, s, d, signal, hooks),
+    blocksInline: (targetId) => selfDelegationRefusal(s, turnAssistant, targetId),
+    enterWait: (targetId) => enterSharedWait(s, targetId),
+    run: (d, signal, hooks) => runDelegation(client, sessionId, s, turnCwd, turnAssistant, d, signal, hooks),
   });
 }
 
@@ -572,8 +610,10 @@ async function runAssistantTurn(
   signal: AbortSignal,
   hooks?: TurnHooks,
 ): Promise<"end_turn" | "cancelled"> {
+  const turnCwd = s.cwd;
+  const turnAssistant = s.assistant;
   const since = Date.now();
-  let reason = await runAssistantTurnOnce(client, sessionId, s, text, onChunk, signal, hooks);
+  let reason = await runAssistantTurnOnce(client, sessionId, s, turnCwd, turnAssistant, text, onChunk, signal, hooks);
   if ((s.depth ?? 0) >= MAX_DELEGATE_DEPTH) return reason;
   const host = delegationHost(s);
   for (let round = 0; reason === "end_turn"; round++) {
@@ -588,7 +628,7 @@ async function runAssistantTurn(
     }
     log(`turno con ${pending.length} encargo(s) sin recoger: se los devuelvo al asistente`);
     onChunk("\n\n");
-    reason = await runAssistantTurnOnce(client, sessionId, s, msg, onChunk, signal, hooks);
+    reason = await runAssistantTurnOnce(client, sessionId, s, turnCwd, turnAssistant, msg, onChunk, signal, hooks);
   }
   return reason;
 }
@@ -614,22 +654,24 @@ async function runAssistantTurnOnce(
   client: any,
   sessionId: string,
   s: Session,
+  turnCwd: string,
+  turnAssistant: string,
   text: string,
   onChunk: (t: string) => void,
   signal: AbortSignal,
   hooks?: TurnHooks,
 ): Promise<"end_turn" | "cancelled"> {
-  const assistantId = s.assistant;
+  const assistantId = turnAssistant;
   const assistantBackend = assistant(assistantId).backend;
-  const team = teamInfo(s);
-  const delegate = delegateTools(client, sessionId, s);
+  const team = teamInfo(s, turnAssistant);
+  const delegate = delegateTools(client, sessionId, s, turnCwd, turnAssistant);
   const hold = (shared: boolean) => {
     s.holding = { backend: assistantBackend, shared };
     hooks?.onConversation?.(shared);
   };
   const assistantTurn = async (turn: Turn, opts?: AgentLoopOptions) => {
     if (TOOLS_ENABLED && assistantBackend === "chatgpt" && MCP_TOOLS !== "0" && (!FAKE || MCP_TOOLS === "1")) {
-      const pending = registerToolSession(sessionId, path.resolve(s.cwd), MCP_TOOLS === "1",
+      const pending = registerToolSession(sessionId, path.resolve(turnCwd), MCP_TOOLS === "1",
         (s.depth ?? 0) >= MAX_DELEGATE_DEPTH ? "nested" : true);
       registering.add(pending);
       let ipc: ToolSessionClient | undefined;
@@ -641,17 +683,21 @@ async function runAssistantTurnOnce(
         try {
           if (signal.aborted) return "cancelled";
           const names = PROJECT_TOOLS.map((tool) => tool.name).join(", ");
-          const notice = opts?.contextSwitched ? `${sessionSwitchNotice(sessionId, s.cwd)}\n\n` : "";
+          const notice = opts?.contextSwitched ? `${sessionSwitchNotice(sessionId, turnCwd)}\n\n` : "";
           // Explain delegation once per chat; later turns just remind which tools exist.
           const teamNote = typeof team === "object"
             ? s.primed.has("delegate-guide") ? " Para repartir trabajo con el otro asistente o pedirle una revisión tienes delegate y delegate_status; recoge sus resultados (wait: true) antes de tu respuesta final y no termines con encargos en cola." : `\n\n${delegateGuide(team)}`
             : " Estás haciendo un encargo de otro asistente: no uses delegate y termina con un resumen de lo que hiciste y lo que queda pendiente.";
           s.primed.delete(assistantId);
           hooks?.onStep?.();
+          const useEventToken = MCP && assistantBackend === "chatgpt";
+          const tokenHint = useEventToken
+            ? "el campo data.toolToken de este evento"
+            : `toolToken=${ipc.toolToken}`;
           const reason = await turn(
-            `${notice}[dots-acp] Usa las herramientas MCP de dots-acp (${names}) con toolToken=${ipc.toolToken} en cada llamada de este turno.${teamNote}\n\n${text}`,
+            `${notice}[dots-acp] Usa las herramientas MCP de dots-acp (${names}) con ${tokenHint} en cada llamada de este turno.${teamNote}\n\n${text}`,
             onChunk,
-            { toolActivity: bridge.activity },
+            useEventToken ? { toolActivity: bridge.activity, toolToken: ipc.toolToken } : { toolActivity: bridge.activity },
           );
           if (reason === "end_turn") {
             opts?.onFirstStepSent?.();
@@ -669,11 +715,11 @@ async function runAssistantTurnOnce(
       return turn(text, onChunk);
     }
     return agentLoop(client, sessionId, s, assistantId, text, turn, onChunk, signal, {
-      ...opts, team, delegate, onStep: hooks?.onStep,
+      ...opts, turnCwd, team, delegate, onStep: hooks?.onStep,
       delegateRefusal: (call) => {
         if (call.name !== "delegate") return;
         const target = resolveDelegateTarget(call.assistant);
-        return target && selfDelegationRefusal(s, target.id);
+        return target && selfDelegationRefusal(s, turnAssistant, target.id);
       },
     });
   };
@@ -682,7 +728,7 @@ async function runAssistantTurnOnce(
       // Signed MCP Events: the Dot answers through t3_reply and needs the session registered for tools too.
       return (await mcpEventsLock.withLock("chatgpt", signal, () => {
         hold(true);
-        return assistantTurn((t, cb) => mcpTurn(sessionId, t, cb, signal));
+        return assistantTurn((t, cb, sendOpts) => mcpTurn(sessionId, t, cb, signal, sendOpts?.toolToken));
       })) ?? "cancelled";
     }
     if (FAKE) {
@@ -696,11 +742,11 @@ async function runAssistantTurnOnce(
     return await b.runTurn(sessionId, signal, async (conv) => {
       hold(!conv.isolated);
       const turn: Turn = (t, cb, sendOpts) => conv.send(t, cb, signal, sendOpts);
-      const contextSwitched = !conv.isolated && b.didSessionSwitch(sessionId, s.cwd);
+      const contextSwitched = !conv.isolated && b.didSessionSwitch(sessionId, turnCwd);
       return assistantTurn(turn, {
         contextSwitched,
         onFirstStepSent: () => {
-          if (!conv.isolated) b.recordSharedSession(sessionId, s.cwd);
+          if (!conv.isolated) b.recordSharedSession(sessionId, turnCwd);
         },
       });
     });

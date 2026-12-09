@@ -26,7 +26,7 @@ export const CLIENTS_DIR = "dotmuse-clients";
 /** Written by Chromium itself inside --user-data-dir: "<port>\n/devtools/browser/<id>". */
 const DEVTOOLS_ACTIVE_PORT = "DevToolsActivePort";
 
-export type CdpInfo = { port?: number; ws?: string; pid?: number; detached?: boolean };
+export type CdpInfo = { port?: number; ws?: string; pid?: number; detached?: boolean; headless?: boolean; visible?: boolean };
 
 /**
  * WebSocket URL of the browser that owns `profileDir`, read from the file its launcher wrote inside
@@ -48,6 +48,12 @@ function readCdpInfo(profileDir: string): CdpInfo | null {
 }
 
 /** Chromium flags for the shared browser (Playwright's own defaults that matter, plus ours). */
+const HEADFUL_UA = process.platform === "linux"
+  ? "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
+  : process.platform === "darwin"
+    ? "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
+    : "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36";
+
 export function sharedBrowserArgs(o: {
   profileDir: string; port: number; windowClass: string; headless: boolean; visible: boolean; platform?: NodeJS.Platform;
 }): string[] {
@@ -83,7 +89,13 @@ export function sharedBrowserArgs(o: {
     // Playwright launches Chromium without its sandbox by default; keep that so it starts everywhere.
     "--no-sandbox",
     "--window-size=1280,1000",
-    ...(o.headless ? ["--headless=new", "--hide-scrollbars", "--mute-audio"] : []),
+    ...(o.headless ? [
+      "--headless=new", "--hide-scrollbars", "--mute-audio",
+      // Headless announces itself as "HeadlessChrome" and sets navigator.webdriver: Cloudflare blocks both.
+      `--user-agent=${process.env.DOTS_USER_AGENT?.trim() || HEADFUL_UA}`,
+      "--disable-blink-features=AutomationControlled",
+      "--lang=es-ES",
+    ] : []),
     // Own window class so window managers can hide it (e.g. Hyprland special workspace).
     ...(!o.visible && platform === "linux" ? [`--class=${o.windowClass}`] : []),
     "about:blank",
@@ -136,6 +148,7 @@ export type SharedBrowserOptions = {
   launchTimeoutMs?: number;
   lockTimeoutMs?: number;
   releaseLockTimeoutMs?: number;
+  closeWaitMs?: number;
   pollMs?: number;
   deps?: Partial<SharedBrowserDeps>;
 };
@@ -145,6 +158,8 @@ export type SharedBrowserHandle = {
   context: BrowserContext;
   /** True if this call launched the browser (it starts with only a blank tab). */
   launched: boolean;
+  /** True if attached to an existing shared browser that was launched headless or hidden. */
+  attachedHidden: boolean;
   /** Disconnects; also closes the browser if no other live process is attached to it. */
   release: () => Promise<void>;
 };
@@ -214,7 +229,7 @@ async function tryConnect(deps: SharedBrowserDeps, profileDir: string, port: num
 }
 
 async function launch(deps: SharedBrowserDeps, o: Required<Pick<SharedBrowserOptions,
-  "profileDir" | "port" | "windowClass" | "headless" | "visible" | "launchTimeoutMs" | "pollMs">>): Promise<string> {
+  "profileDir" | "port" | "windowClass" | "headless" | "visible" | "launchTimeoutMs" | "pollMs">>): Promise<{ ws: string; child: SpawnedBrowser }> {
   const holder = profileHolderPid(o.profileDir);
   if (holder !== null)
     throw new Error(
@@ -243,8 +258,11 @@ async function launch(deps: SharedBrowserDeps, o: Required<Pick<SharedBrowserOpt
     } catch {}
     if (!ws && !child.hasExited()) ws = await deps.probeCdp(o.port, 1_000);
     if (ws && wsRe.test(ws)) {
-      writePrivateFile(path.join(o.profileDir, CDP_FILE), JSON.stringify({ port: o.port, ws, pid: child.pid, detached: true }));
-      return ws;
+      writePrivateFile(
+        path.join(o.profileDir, CDP_FILE),
+        JSON.stringify({ port: o.port, ws, pid: child.pid, detached: true, headless: o.headless, visible: o.visible }),
+      );
+      return { ws, child };
     }
     if (child.hasExited())
       throw new Error(`Chromium terminó al arrancar (perfil ${o.profileDir}); ¿hay otro navegador usando ese perfil?`);
@@ -273,6 +291,7 @@ export async function attachSharedBrowser(opts: SharedBrowserOptions): Promise<S
   const connectTimeoutMs = opts.connectTimeoutMs ?? 10_000;
   const lockTimeoutMs = opts.lockTimeoutMs ?? o.launchTimeoutMs + 3 * connectTimeoutMs + 10_000;
   const releaseLockTimeoutMs = opts.releaseLockTimeoutMs ?? 10_000;
+  const closeWaitMs = opts.closeWaitMs ?? 3_000;
 
   // The profile holds the logged-in cookies: owner only.
   ensurePrivateDir(o.profileDir);
@@ -286,6 +305,7 @@ export async function attachSharedBrowser(opts: SharedBrowserOptions): Promise<S
   let browser: Browser;
   let ws: string;
   let launched = false;
+  let attachedHidden = false;
   try {
     // Register first: a process closing the browser right now (under the same lock) will see us.
     writePrivateFile(clientFile, JSON.stringify({ pid: process.pid, ts: Date.now() }));
@@ -294,9 +314,12 @@ export async function attachSharedBrowser(opts: SharedBrowserOptions): Promise<S
     const existing = await tryConnect(deps, o.profileDir, o.port, connectTimeoutMs);
     if (existing) {
       ({ browser, ws } = existing);
+      const existingInfo = readCdpInfo(o.profileDir);
+      attachedHidden = Boolean(existingInfo && (existingInfo.headless === true || existingInfo.visible === false));
       log(`conectado al navegador compartido (puerto ${o.port})`);
     } else {
-      ws = await launch(deps, o);
+      const launchedBrowser = await launch(deps, o);
+      ws = launchedBrowser.ws;
       launched = true;
       let lastErr: unknown;
       let connected: Browser | null = null;
@@ -304,7 +327,11 @@ export async function attachSharedBrowser(opts: SharedBrowserOptions): Promise<S
         try { connected = await deps.connect(ws, connectTimeoutMs); }
         catch (e) { lastErr = e; await sleep(o.pollMs); }
       }
-      if (!connected) throw lastErr;
+      if (!connected) {
+        launchedBrowser.child.kill();
+        try { fs.unlinkSync(path.join(o.profileDir, CDP_FILE)); } catch {}
+        throw lastErr;
+      }
       browser = connected;
     }
   } catch (e) {
@@ -334,6 +361,14 @@ export async function attachSharedBrowser(opts: SharedBrowserOptions): Promise<S
           const cdp = await browser.newBrowserCDPSession();
           await cdp.send("Browser.close");
         } catch {}
+        const closeDeadline = Date.now() + closeWaitMs;
+        const waitPollMs = Math.min(o.pollMs, 50);
+        while (Date.now() < closeDeadline) {
+          const listening = await deps.probeCdp(o.port, 300);
+          const pidGone = !info.pid || info.pid === process.pid || !isPidAlive(info.pid);
+          if (!listening && (!browser.isConnected() || pidGone)) break;
+          await sleep(waitPollMs);
+        }
         try { fs.unlinkSync(path.join(o.profileDir, CDP_FILE)); } catch {}
       }
       await browser.close().catch(() => {}); // over CDP this only disconnects
@@ -342,5 +377,5 @@ export async function attachSharedBrowser(opts: SharedBrowserOptions): Promise<S
     }
   };
 
-  return { browser, context, launched, release };
+  return { browser, context, launched, attachedHidden, release };
 }

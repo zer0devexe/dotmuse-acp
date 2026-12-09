@@ -257,15 +257,17 @@ for (const configuredBy of ["environment", "config.json"]) {
           return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
         case "/tools/unregister":
           return Response.json({ cursor: 0, events: [] });
-        case "/prompt":
-          return new Response(JSON.stringify({ text: JSON.parse(body).text, done: true }) + "\\n");
+        case "/prompt": {
+          const parsed = JSON.parse(body);
+          return new Response(JSON.stringify({ text: JSON.stringify({ text: parsed.text, toolToken: parsed.toolToken }), done: true }) + "\\n");
+        }
         default:
           throw new Error("Unexpected IPC URL");
       }
     };`;
     const client = spawnAcpAgent({ env: {
       DOTS_BACKEND: "chatgpt", DOTS_TRANSPORT: configuredBy === "environment" ? "mcp-events" : undefined,
-      DOTS_TOOLS: "1", DOTS_MCP_TOOLS: "1", DOTS_IPC_TOKEN: "local-test-token",
+      DOTS_TOOLS: "1", DOTS_MCP_TOOLS: "1", DOTS_IPC_TOKEN: "local-test-token-1234567890",
       DOTS_DATA_DIR: stateDir, DOTS_CONFIG_DIR: stateDir,
       NODE_OPTIONS: `--import=data:text/javascript;base64,${Buffer.from(mockIpc).toString("base64")}`,
     } });
@@ -278,9 +280,11 @@ for (const configuredBy of ["environment", "config.json"]) {
     const text = "Friday, lista el proyecto.";
     const result = await client.call("session/prompt", { sessionId, prompt: [{ type: "text", text }] });
     assert.equal(result.stopReason, "end_turn");
-    const output = client.notifications.find((note) => note.params?.update?.sessionUpdate === "agent_message_chunk").params.update.content.text;
-    assert.ok(output.includes(`toolToken=${toolToken}`));
-    assert.ok(output.endsWith(text));
-    assert.ok(!output.includes(sessionId));
+    const forwarded = JSON.parse(client.notifications.find((note) => note.params?.update?.sessionUpdate === "agent_message_chunk").params.update.content.text);
+    assert.equal(forwarded.toolToken, toolToken);
+    assert.ok(!forwarded.text.includes(toolToken));
+    assert.ok(forwarded.text.includes("data.toolToken"));
+    assert.ok(forwarded.text.endsWith(text));
+    assert.ok(!forwarded.text.includes(sessionId));
   });
 }

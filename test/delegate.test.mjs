@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { runDelegateTool } from "../dist/delegate.js";
 import { Daemon } from "../dist/mcp/daemon.js";
 import { spawnAcpAgent } from "./helpers/acp-stdio-client.mjs";
 
@@ -25,7 +26,7 @@ async function setup(t, env = {}) {
   const register = daemon.tools.register.bind(daemon.tools);
   t.mock.method(daemon.tools, "register", (sessionId, dir, delegate) => {
     const result = register(sessionId, dir, delegate);
-    if (result) registrations.push({ sessionId, delegate, toolToken: result.toolToken });
+    if (result) registrations.push({ sessionId, dir, delegate, toolToken: result.toolToken });
     return result;
   });
   const client = spawnAcpAgent({ env: {
@@ -404,4 +405,121 @@ test("Friday through MCP: delegating to itself is refused, and its turn waits fo
   assert.match(said, /\[dots-acp\] Encargos terminados:\n\n\[encargo d1 · J\.A\.R\.V\.I\.S · terminado en \d+ s\]\n\nJarvis: web lista\./);
   const wait = updates().find((u) => u.sessionUpdate === "tool_call" && u.title === "Esperando encargos: d1 → J.A.R.V.I.S");
   assert.ok(wait, "progress was shown in the chat");
+});
+
+for (const statusWait of [false, true]) {
+  test(`reciprocal shared waits are refused through ${statusWait ? "delegate_status" : "delegate"}`, async (t) => {
+    const { client, cwd, sessionId, prompt, nextPermission, answer, updates, toolOutputs, waitFor } = await setup(t, {
+      DOTS_MCP_TOOLS: "0", DOTS_ACP_FAKE_SHARED: "chatgpt,meta", DOTS_DELEGATE_TIMEOUT_MS: "5000",
+    });
+    const { sessionId: fridayId } = await client.call("session/new", { cwd, mcpServers: [] });
+    await client.call("session/set_config_option", { sessionId: fridayId, configId: "model", value: "friday" });
+    const jarvis = prompt(script(
+      tools({ name: "delegate", assistant: "friday", task: script("Friday completó el encargo.") }), "Jarvis terminó.",
+    ));
+    const jarvisPermission = await nextPermission();
+    assert.equal(jarvisPermission.params.sessionId, sessionId);
+
+    const fridayScript = script(
+      tools({ name: "delegate", assistant: "jarvis", task: script("Jarvis completó el encargo."), wait: !statusWait }),
+      ...(statusWait ? [tools({ name: "delegate_status", id: "d1", wait: true })] : []),
+      "Friday terminó.", "Friday integró el resultado.",
+    );
+    const friday = client.call("session/prompt", { sessionId: fridayId, prompt: [{ type: "text", text: fridayScript }] });
+    const fridayPermission = await nextPermission();
+    assert.equal(fridayPermission.params.sessionId, fridayId);
+    answer(jarvisPermission);
+    await waitFor(() => updates().some((u) => u.sessionId === sessionId && u.status === "in_progress"), "Jarvis to begin waiting");
+    answer(fridayPermission);
+    const results = await Promise.all([jarvis, friday]);
+    assert.ok(results.every((result) => result.stopReason === "end_turn"));
+    assert.match(toolOutputs(statusWait ? "delegate_status: d1" : "delegate → jarvis")[0], /^error: .*ciclo de espera entre conversaciones compartidas/);
+    assert.match(toolOutputs("delegate → friday")[0], /Friday completó el encargo/);
+  });
+}
+
+test("a turn keeps its original cwd and assistant through tool calls and delegation results", async (t) => {
+  const { client, cwd, sessionId, prompt, nextPermission, answer, registrations, toolOutputs, updates } = await setup(t);
+  const nextCwd = fs.mkdtempSync(join(tmpdir(), "dots-delegate-next-cwd-"));
+  t.after(() => fs.rmSync(nextCwd, { force: true, recursive: true }));
+
+  const turn = prompt(script(
+    tools({ name: "write_file", path: "parent.txt", content: "parent" }),
+    tools({ name: "delegate", assistant: "friday", task: "Comprueba el proyecto.", wait: false }),
+    "Esperando resultados.",
+    { reply: "Jarvis integra: ", echo: true },
+  ));
+  const write = await nextPermission();
+  await client.call("session/load", { sessionId, cwd: nextCwd, mcpServers: [] });
+  await client.call("session/set_config_option", { sessionId, configId: "model", value: "friday" });
+  answer(write);
+  answer(await nextPermission());
+  assert.equal((await turn).stopReason, "end_turn");
+  assert.equal(fs.readFileSync(join(cwd, "parent.txt"), "utf8"), "parent");
+  assert.equal(fs.existsSync(join(nextCwd, "parent.txt")), false);
+  assert.match(toolOutputs("delegate → friday")[0], /Encargo d1 enviado/);
+  assert.ok(registrations.length > 0);
+  assert.ok(registrations.every((r) => r.sessionId !== sessionId && r.dir === cwd));
+  const said = updates().filter((u) => u.sessionUpdate === "agent_message_chunk").map((u) => u.content.text).join("");
+  assert.match(said, /Jarvis integra: \[dots-acp\] Encargos terminados:/);
+  assert.match(said, /Encargo d1 de J\.A\.R\.V\.I\.S/);
+
+  assert.equal((await prompt("Turno siguiente.")).stopReason, "end_turn");
+  assert.ok(registrations.some((r) => r.sessionId === sessionId && r.dir === nextCwd));
+});
+
+function delegateHarness(run, timeoutMs) {
+  const host = { depth: 0, delegations: new Map(), delegateSeq: 0 };
+  const signal = new AbortController().signal;
+  const deps = {
+    choices: ["jarvis"], resolve: () => ({ id: "jarvis", name: JARVIS }),
+    blocksInline: () => undefined, run, timeoutMs,
+  };
+  return {
+    host,
+    start: (wait) => runDelegateTool(host, { name: "delegate", assistant: "jarvis", task: "trabajo", wait }, signal, deps),
+    collect: (id) => runDelegateTool(host, { name: "delegate_status", id, wait: true }, signal, deps),
+  };
+}
+
+test("the delegation deadline settles a runner that ignores abort and discards late output", async () => {
+  let finish;
+  let runnerSignal;
+  const { host, start, collect } = delegateHarness((_d, signal, hooks) => {
+    runnerSignal = signal;
+    hooks.started(false);
+    return new Promise((resolve) => { finish = resolve; });
+  }, 20);
+  const timer = new AbortController();
+  try {
+    const result = await Promise.race([
+      start(true),
+      delay(1000, undefined, { signal: timer.signal }).then(() => assert.fail("delegation stayed pending after its deadline")),
+    ]);
+    assert.match(result, /tiempo agotado/);
+    assert.equal(runnerSignal.aborted, true);
+    const endedAt = host.delegations.get("d1").endedAt;
+    assert.equal(typeof endedAt, "number");
+    finish({ reason: "end_turn", text: "late output" });
+    await delay(0);
+    assert.equal(await collect("d1"), result);
+    assert.equal(host.delegations.get("d1").endedAt, endedAt);
+  } finally {
+    timer.abort();
+  }
+});
+
+test("finished uncollected delegation results are retained at capacity", async () => {
+  const { host, start, collect } = delegateHarness(async (d) => ({ reason: "end_turn", text: `resultado ${d.id}` }));
+  for (let i = 1; i <= 20; i++) {
+    assert.match(await start(false), new RegExp(`Encargo d${i} enviado`));
+    await host.delegations.get(`d${i}`).done;
+  }
+  assert.match(await start(false), /^error: .*Recoge los encargos terminados con delegate_status/);
+  assert.equal(host.delegations.size, 20);
+  assert.match(await collect("d1"), /resultado d1/);
+  assert.match(await start(false), /Encargo d21 enviado/);
+  assert.equal(host.delegations.size, 20);
+  assert.equal(host.delegations.has("d1"), false);
+  assert.match(await collect("d2"), /resultado d2/);
 });

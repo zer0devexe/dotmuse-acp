@@ -24,7 +24,9 @@ export class KeyedLock {
       if (released) return;
       released = true;
       release();
-      if (this.tails.get(key) === next) this.tails.delete(key);
+      void next.finally(() => {
+        if (this.tails.get(key) === next) this.tails.delete(key);
+      });
     };
 
     if (!signal) {
@@ -206,7 +208,7 @@ export function isConversationUrl(url: string, baseUrl: string): boolean {
     if (/^\/(auth|login|signin|sign-in|oauth|signup|join)(\/|$)/i.test(p)) return false;
     const hasHashRoute = Boolean(u.hash && u.hash !== "#" && u.hash !== "#/");
     if (p === basePath && !u.search && !hasHashRoute) return false;
-    if (/^\/(home|new|dots\/home)$/i.test(p) && !u.search && !hasHashRoute) return false;
+    if (/^\/(home|new|dots\/home|(?:thread|threads|chat|chats)\/new)$/i.test(p) && !u.search && !hasHashRoute) return false;
     return true;
   } catch {
     return false;
