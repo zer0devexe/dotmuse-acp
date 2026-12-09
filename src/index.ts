@@ -2,7 +2,7 @@ import { runAgent } from "./agent.js";
 import { runLogin } from "./login.js";
 import { runServe } from "./mcp/daemon.js";
 import { closeContext } from "./browser.js";
-import { log } from "./log.js";
+import { flushLog, log } from "./log.js";
 
 const cmd = process.argv[2];
 if (cmd === "--help" || cmd === "-h" || cmd === "help") {
@@ -29,16 +29,18 @@ function stop(signal: NodeJS.Signals) {
   if (shutdown.signal.aborted) return;
   process.exitCode = signal === "SIGINT" ? 130 : signal === "SIGTERM" ? 143 : 149;
   shutdown.abort();
-  if (cmd === "login") void closeContext().finally(() => process.exit());
+  if (cmd === "login") void closeContext().finally(async () => { await flushLog(); process.exit(); });
 }
 
 for (const signal of signals) process.on(signal, stop);
 try {
   await (cmd === "login" ? runLogin() : cmd === "serve" ? runServe(shutdown.signal) : runAgent(shutdown.signal));
+  await flushLog();
   if (shutdown.signal.aborted && cmd !== "serve") process.exit();
 } catch (e: any) {
   log("error fatal:", e?.stack ?? e);
   await closeContext();
+  await flushLog();
   process.exit(1);
 } finally {
   for (const signal of signals) process.off(signal, stop);

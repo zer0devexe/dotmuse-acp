@@ -218,12 +218,14 @@ export function profileHolderPid(profileDir: string): number | null {
 }
 
 async function tryConnect(deps: SharedBrowserDeps, profileDir: string, port: number, timeoutMs: number) {
+  const info = readCdpInfo(profileDir);
+  if (info?.detached && info.pid && !isPidAlive(info.pid)) return null;
   let ws: string;
   try { ws = ownBrowserWsUrl(profileDir, port); } catch { return null; }
   try {
     return { browser: await deps.connect(ws, timeoutMs), ws };
-  } catch (e: any) {
-    log(`el navegador registrado en ${profileDir} no responde (${e?.message ?? e}); lo relanzo`);
+  } catch {
+    log(`el navegador registrado en ${profileDir} no responde por CDP; intento recuperarlo`);
     return null;
   }
 }
@@ -321,16 +323,15 @@ export async function attachSharedBrowser(opts: SharedBrowserOptions): Promise<S
       const launchedBrowser = await launch(deps, o);
       ws = launchedBrowser.ws;
       launched = true;
-      let lastErr: unknown;
       let connected: Browser | null = null;
       for (let i = 0; i < 3 && !connected; i++) {
         try { connected = await deps.connect(ws, connectTimeoutMs); }
-        catch (e) { lastErr = e; await sleep(o.pollMs); }
+        catch { if (i < 2) await sleep(o.pollMs); }
       }
       if (!connected) {
         launchedBrowser.child.kill();
         try { fs.unlinkSync(path.join(o.profileDir, CDP_FILE)); } catch {}
-        throw lastErr;
+        throw new Error(`Chromium arrancó, pero no pude conectar por CDP al puerto ${o.port}.`);
       }
       browser = connected;
     }

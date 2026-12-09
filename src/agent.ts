@@ -372,16 +372,23 @@ export async function agentLoop(
   let prevReply = "";
   for (let step = 0; ; step++) {
     if (signal.aborted) return "cancelled";
-    let reply = "";
+    let streamedReply = "";
+    let finalReply: string | undefined;
     opts?.onStep?.();
     const streamProse = toolProseStream(onChunk);
-    const reason = await turn(msg, (c) => { reply += c; streamProse(c); });
-    if (step === 0 && (reason === "end_turn" || reply.length > 0)) {
+    const reason = await turn(msg, (chunk) => {
+      streamedReply += chunk;
+      streamProse(chunk);
+    }, {
+      onFinalReply: (reply) => { finalReply = reply; },
+    });
+    if (step === 0 && (reason === "end_turn" || streamedReply.length > 0)) {
       s.primed.add(assistantId);
       opts?.onFirstStepSent?.();
     }
     if (reason === "cancelled" || signal.aborted) return "cancelled";
     streamProse("", true);
+    const reply = finalReply ?? streamedReply;
     if (step > 0 && reply.trim() && reply.trim() === prevReply) {
       // The page handed back the previous message again (no new reply): don't re-run its tools.
       onChunk("\n\n[dots-acp] Error: el asistente no respondió a los resultados de las herramientas (se recibió de nuevo el mensaje anterior). Vuelve a intentarlo.");
@@ -757,6 +764,17 @@ async function runAssistantTurnOnce(
   }
 }
 
+function selectModel(sessionId: string, value: unknown): Session | undefined {
+  const s = sessions.get(sessionId);
+  const model = ASSISTANTS.find((a) => a.id === resolveId(value));
+  if (s && model) {
+    s.assistant = model.id;
+    log(`sesión ${sessionId.slice(0, 8)} -> ${model.name}`);
+    if (!MCP && !FAKE) backend(model.backend).prewarm().catch((e) => log("precarga falló:", e?.message ?? e));
+  }
+  return s;
+}
+
 export async function runAgent(shutdown = new AbortController().signal) {
   const app = agent({ name: "dots-acp" })
     .onRequest("initialize", () => {
@@ -813,28 +831,19 @@ export async function runAgent(shutdown = new AbortController().signal) {
     })
     // Picking Dot or Muse in the client switches which web assistant this session talks to.
     .onRequest("session/set_config_option", async ({ params }: any) => {
-      const s = sessions.get(params.sessionId);
-      if (s && params.configId === "model" && ASSISTANTS.some((a) => a.id === resolveId(params.value))) {
-        s.assistant = resolveId(params.value);
-        log(`sesión ${params.sessionId.slice(0, 8)} -> ${assistant(s.assistant).name}`);
-        if (!MCP && !FAKE) backend(assistant(s.assistant).backend).prewarm().catch((e) => log("precarga falló:", e?.message ?? e));
-      }
+      const s = params.configId === "model" ? selectModel(params.sessionId, params.value) : sessions.get(params.sessionId);
       return { configOptions: modelConfig(s?.assistant ?? DEFAULT_ASSISTANT) };
     })
-    // Unstable `session/set_model` and anything else the SDK doesn't know.
-    .onRequest("*", async (ctx: any) => {
-      const method = ctx?.method ?? ctx?.request?.method; const params = ctx?.params ?? {};
-      if (method === "session/set_model") {
-        const s = sessions.get(params.sessionId);
-        if (s && ASSISTANTS.some((a) => a.id === resolveId(params.modelId))) {
-          s.assistant = resolveId(params.modelId);
-          log(`sesión ${String(params.sessionId).slice(0, 8)} -> ${assistant(s.assistant).name}`);
-          if (!MCP && !FAKE) backend(assistant(s.assistant).backend).prewarm().catch((e) => log("precarga falló:", e?.message ?? e));
-        }
-        return {};
+    // Older clients still use the unstable model picker method.
+    .onRequest("session/set_model", (params) => {
+      if (!params || typeof params !== "object" || !("sessionId" in params) || !("modelId" in params) ||
+        typeof params.sessionId !== "string" || typeof params.modelId !== "string") {
+        throw RequestError.invalidParams();
       }
-      log(`método no soportado: ${method}`);
-      throw RequestError.methodNotFound?.(method) ?? new Error(`method not found: ${method}`);
+      return { sessionId: params.sessionId, modelId: params.modelId };
+    }, ({ params }) => {
+      selectModel(params.sessionId, params.modelId);
+      return {};
     })
     .onNotification("session/cancel", async ({ params }) => {
       const s = sessions.get(params.sessionId);

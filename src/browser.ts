@@ -107,12 +107,11 @@ export function safeStreamingPrefix(text: string): string {
 /**
  * Computes what to stream next given what was already emitted. Never throws: if the reply was
  * rewritten after part of it was sent, streaming pauses and, on flush, the complete final text is
- * appended (separated by a blank line) so consumers that parse the final reply (e.g. tool blocks
- * in agentLoop) still see it in full.
+ * appended (separated by a blank line) so the user sees the complete correction.
  */
 export function nextStreamChunk(emitted: string, target: string, flush: boolean): { chunk: string; emitted: string } {
   if (target.startsWith(emitted)) return { chunk: target.slice(emitted.length), emitted: target };
-  if (!flush || !target.trim() || emitted.startsWith(target)) return { chunk: "", emitted };
+  if (!flush || !target.trim()) return { chunk: "", emitted };
   return { chunk: (emitted ? "\n\n" : "") + target, emitted: target };
 }
 
@@ -528,6 +527,8 @@ const TURN_LOCK_FILE_NAME = "dotmuse-turn.lock";
 export { ownBrowserWsUrl } from "./shared-browser.js";
 
 export type SendOptions = {
+  /** Final DOM text for consumers that need the settled reply independently of streamed deltas. */
+  onFinalReply?: (reply: string) => void;
   /** Optional MCP tool activity signal for this session (active call count + last call timestamp). */
   toolActivity?: (refresh?: boolean) => Promise<ToolActivity> | ToolActivity;
 };
@@ -1182,28 +1183,23 @@ async function sendAndStreamNow(
   let emitted = "";
   let stableSince = 0;
 
-  const emit = (flush: boolean) => {
-    const reply = [...latest.values()].join("\n\n");
-    const target = flush ? reply : safeStreamingPrefix(reply);
-    if (target.startsWith(emitted)) {
-      if (target.length > emitted.length) onDelta(target.slice(emitted.length));
-      emitted = target;
-    } else if (flush) {
-      log("la respuesta cambió después de empezar a enviarse; emito el resto pendiente");
-      let common = 0;
-      while (common < emitted.length && common < target.length && emitted[common] === target[common]) common++;
-      const tail = target.slice(common);
-      const needsBreak =
-        tail.length > 0 &&
-        emitted.length > 0 &&
-        !emitted.endsWith("\n") &&
-        (/^[ \t]*(?:`{3,}|~{3,})/.test(tail) || common < emitted.length);
-      if (tail) onDelta(needsBreak ? `\n\n${tail}` : tail);
-      emitted = target;
+  const emit = (target: string, flush: boolean) => {
+    const next = nextStreamChunk(emitted, target, flush);
+    if (flush && next.chunk && !target.startsWith(emitted)) {
+      log("la respuesta cambió después de empezar a enviarse; emito la versión final completa");
     }
+    if (next.chunk) onDelta(next.chunk);
+    emitted = next.emitted;
   };
 
   const newReplies = async () => (await repliesAfter(page, text)).filter((m) => !seen.has(m.id) && m.text.trim());
+  const finish = async () => {
+    const reply = (await newReplies()).map((message) => message.text).join("\n\n");
+    if (signal.aborted) return "cancelled";
+    emit(reply, true);
+    sendOpts?.onFinalReply?.(reply);
+    return "end_turn";
+  };
   const isStreaming = async () =>
     (await page.locator(selectors.stopButton).first().isVisible().catch(() => false)) || (await busyAfter(page, text));
   for (;;) {
@@ -1241,7 +1237,7 @@ async function sendAndStreamNow(
       }
       lastMessageText = m.text;
     }
-    emit(false);
+    emit(safeStreamingPrefix([...latest.values()].join("\n\n")), false);
     const streaming = await isStreaming();
     const now = Date.now();
     if (streaming) {
@@ -1278,7 +1274,8 @@ async function sendAndStreamNow(
         }
         if (signal.aborted) continue;
         if (!mcpBusy) {
-          emit(true);
+          const reason = await finish();
+          if (reason === "cancelled") return reason;
           log(
             `fin de turno: ${latest.size} mensaje(s) del Dot ` +
             `(indicador ${sawBusy ? "visto" : "no visto"}` +
@@ -1298,8 +1295,7 @@ async function sendAndStreamNow(
     if (streaming || (activityAtDeadline && isMcpBusy(activityAtDeadline, Date.now()))) throw new Error(timeoutError);
     if (latest.size > 0) {
       log("timeout esperando respuesta (devuelvo lo recibido)");
-      emit(true);
-      return "end_turn";
+      return finish();
     }
     if (retryChecked) throw new Error(timeoutError);
     retryChecked = true;
