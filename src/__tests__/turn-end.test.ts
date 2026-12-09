@@ -679,6 +679,22 @@ test("Muse does not resend when the tab cannot be read back after the timeout re
   assert.equal(sends, 1, "no resend");
 });
 
+test("Muse does not resend at the timeout when the early stall reload could not read the tab", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-early-unread-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const fake = createStreamableFakeBrowser("meta");
+  const dot = quickBackend(fake, root, 400, 50, "meta");
+  fake.reloadLosesMine();
+  let sends = 0;
+  fake.onSent(() => { sends++; });
+  await assert.rejects(
+    dot.runTurn("sess-early-unread", new AbortController().signal, (conv) => conv.send("Hola", () => {}, new AbortController().signal)),
+    /no se pudo releer/,
+  );
+  assert.equal(fake.reloads(), 1, "only the early reload ran");
+  assert.equal(sends, 1, "no resend");
+});
+
 test("Muse re-checks tool activity after the timeout reload before resending", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-tools-reload-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));

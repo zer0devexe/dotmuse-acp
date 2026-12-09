@@ -1239,6 +1239,8 @@ async function sendAndStreamNow(
   const sentAt = Date.now();
   const stallReloadMs = opts?.stallReloadMs ?? parseMs(process.env.DOTS_STALL_RELOAD_MS, DEFAULT_STALL_RELOAD_MS);
   let reloaded = false;
+  // An early (stall) reload that could not read the tab back blocks any later resend.
+  let earlyUnread = false;
   // Only Muse (meta) stops painting a new chat's first reply; ChatGPT/Dot never reload.
   const canReload = IS_META;
   // Re-read the thread from the server once. Returns "ok" if our message is visible afterwards (the
@@ -1372,7 +1374,7 @@ async function sendAndStreamNow(
 
     if (canReload && !reloaded && latest.size === 0 && !sawBusy && !streaming && !mcpBusy && now - sentAt >= stallReloadMs && now < deadline) {
       if (signal.aborted) continue;
-      await reloadView("sin respuesta ni indicador");
+      if ((await reloadView("sin respuesta ni indicador")) === "unread") earlyUnread = true;
       continue;
     }
 
@@ -1415,6 +1417,8 @@ async function sendAndStreamNow(
       return finish();
     }
     if (retryChecked) throw new Error(timeoutError);
+    // The stall reload already failed to read the thread back: no proof the reply is missing.
+    if (earlyUnread) throw new Error(`${timeoutError}; no se pudo releer la pestaña tras recargar`);
     if (canReload && !reloaded) {
       // The reply may already exist server-side; re-check the whole turn state before resending.
       const state = await reloadView("timeout sin respuesta visible");
