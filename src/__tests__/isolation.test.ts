@@ -26,6 +26,8 @@ type FakePageOpts = {
   noExactButton?: boolean;
   /** The new-chat button only renders this many ms after the page loads (hydration). */
   buttonDelayMs?: number;
+  /** Awaited inside the sidebar toggle's isVisible() read (lets a test cancel mid-read). */
+  onToggleVisible?: () => Promise<void> | void;
 };
 
 type FakePageState = {
@@ -37,6 +39,8 @@ type FakePageState = {
   /** When true, message-count reads throw (simulates a broken selector / detached frame). */
   countFails?: boolean;
   newChatClicks: number;
+  /** Clicks on the sidebar toggle. */
+  toggleClicks: number;
   /** Selector of each new-chat click, in order. */
   clickedSelectors: string[];
   menuOpen: boolean;
@@ -60,6 +64,7 @@ function createFakeBrowser(opts: FakePageOpts) {
       messages: opts.initialMessages ?? 0,
       sidebarOpen: !opts.newChatInSidebar,
       newChatClicks: 0,
+      toggleClicks: 0,
       clickedSelectors: [],
       menuOpen: false,
       gotoHistory: [],
@@ -115,6 +120,7 @@ function createFakeBrowser(opts: FakePageOpts) {
               return Boolean(opts.hasNewChatButton && state.sidebarOpen);
             }
             if (selector === sel.sidebarToggle && sel.sidebarToggle) {
+              await opts.onToggleVisible?.();
               return Boolean(opts.newChatInSidebar && !state.sidebarOpen);
             }
             if (selector === sel.newChatMenuItem && sel.newChatMenuItem) return state.menuOpen;
@@ -125,6 +131,7 @@ function createFakeBrowser(opts: FakePageOpts) {
           },
           click: async () => {
             if (selector === sel.sidebarToggle) {
+              state.toggleClicks++;
               state.sidebarOpen = true;
               return;
             }
@@ -583,6 +590,37 @@ test("Muse cancellation while waiting for the new-chat button stops polling with
   assert.equal(fnCalled, false);
   assert.equal(sends, 0, "no message may be sent");
   assert.equal(keys, 0, "no shortcut fallback");
+  assert.deepEqual(browser.states.map((s) => s.newChatClicks), browser.states.map(() => 0), "no new-chat click");
+});
+
+test("Muse cancellation during the sidebar toggle visibility read does not click the toggle", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-cancel-toggle-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const ac = new AbortController();
+  // The button lives in a closed sidebar: polling times out and the toggle path runs.
+  // The cancel lands while isVisible() on the toggle is pending (and it resolves true).
+  const browser = createFakeBrowser({
+    backend: "meta", hasNewChatButton: true, newChatInSidebar: true, initialMessages: 2,
+    onNewChat: (s) => { s.messages = 0; },
+    onToggleVisible: async () => { ac.abort(); await sleep(5); },
+  });
+  let sends = 0;
+  const muse = createBackend("meta", {
+    dataDir: root,
+    profileDir: path.join(root, "meta-profile"),
+    newChatSettleMs: 30, newChatButtonWaitMs: 20,
+    lockPollMs: 5,
+    getContext: async () => browser.ctx,
+    sendRaw: async () => { sends++; return "end_turn"; },
+  });
+  let fnCalled = false;
+  const res = await muse.runTurn("sess-cancel-toggle", ac.signal, async () => { fnCalled = true; return "end_turn"; });
+
+  assert.equal(res, "cancelled");
+  await sleep(50);
+  assert.equal(fnCalled, false);
+  assert.equal(sends, 0, "no message may be sent");
+  assert.deepEqual(browser.states.map((s) => s.toggleClicks), browser.states.map(() => 0), "no sidebar toggle click");
   assert.deepEqual(browser.states.map((s) => s.newChatClicks), browser.states.map(() => 0), "no new-chat click");
 });
 

@@ -709,6 +709,15 @@ async function describeNewChatState(page: Page, exact: string): Promise<string> 
     `exacto_en_dom=${await count(exact)} toggle_visible=${selectors.sidebarToggle ? await page.locator(selectors.sidebarToggle).first().isVisible().catch(() => false) : "n/a"}`;
 }
 
+/** Resolves with `p`, or with false as soon as `signal` aborts (the underlying wait is abandoned). */
+function untilAborted(p: Promise<boolean>, signal?: AbortSignal): Promise<boolean> {
+  if (!signal) return p;
+  if (signal.aborted) return Promise.resolve(false);
+  let onAbort!: () => void;
+  const aborted = new Promise<boolean>((r) => { onAbort = () => r(false); signal.addEventListener("abort", onAbort, { once: true }); });
+  return Promise.race([p, aborted]).finally(() => signal.removeEventListener("abort", onAbort));
+}
+
 /** Waits `ms` but resolves at once when `signal` aborts. */
 function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
   if (signal?.aborted) return Promise.resolve();
@@ -751,7 +760,8 @@ async function tryStartNewChat(page: Page, signal?: AbortSignal): Promise<{ ok: 
   if (signal?.aborted) return CANCELLED;
   if (!newChatBtn && selectors.newChatButton && selectors.sidebarToggle) {
     const toggle = page.locator(selectors.sidebarToggle).first();
-    if (await toggle.isVisible().catch(() => false)) {
+    // Re-check after the visibility read: a cancel during that await must not still click.
+    if (await toggle.isVisible().catch(() => false) && !signal?.aborted) {
       await toggle.click({ timeout: 2_000 }).catch(() => {});
       const deadline = Date.now() + 2_000;
       while (!signal?.aborted && !(newChatBtn = await pick()) && Date.now() < deadline) await abortableDelay(100, signal);
@@ -828,7 +838,7 @@ async function confirmIsolatedChat(page: Page, beforeUrl: string, signal?: Abort
   if (!moved || signal?.aborted) return false;
   // Fail closed: the new chat must show its composer and stay empty for the whole settle time
   // (a transient zero count while the old history loads is not a new chat).
-  const composer = await page.waitForSelector(selectors.composer, { timeout: 15_000 }).then(() => true, () => false);
+  const composer = await untilAborted(page.waitForSelector(selectors.composer, { timeout: 15_000 }).then(() => true, () => false), signal);
   if (!composer || signal?.aborted) return false;
   deadline = Date.now() + newChatSettleMs;
   do {
