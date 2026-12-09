@@ -221,7 +221,10 @@ export class Daemon {
   }
 
   /** Deliver a t3.prompt to every active subscription. Returns number of successful deliveries. */
-  async emitPrompt(payload: { sessionId: string; turnId: string; text: string }): Promise<number> {
+  async emitPrompt(payload: { sessionId: string; turnId: string; text: string; toolToken?: string }): Promise<number> {
+    // Keep the per-turn credential out of the prompt text: send it as data.toolToken.
+    const m = /toolToken=([A-Za-z0-9_-]{24,})/.exec(payload.text);
+    if (m && !payload.toolToken) payload = { ...payload, toolToken: m[1], text: payload.text.replace(m[0], "el toolToken del campo data.toolToken de este evento") };
     let ok = 0;
     for (const s of this.activeSubs()) {
       const eventId = "evt_" + randomUUID();
