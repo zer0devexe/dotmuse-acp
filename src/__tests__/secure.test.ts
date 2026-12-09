@@ -3,15 +3,30 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { safeEqual, escapeRegExp, ensurePrivateDir, writePrivateFile } from "../secure.js";
+import { safeEqual, escapeRegExp, ensurePrivateDir, writePrivateFile, chmodQuiet, preview } from "../secure.js";
 import { selectorsFor } from "../selectors.js";
 import { ownBrowserWsUrl } from "../browser.js";
 
 test("safeEqual", () => {
   assert.equal(safeEqual("abc", "abc"), true);
+  assert.equal(safeEqual("", ""), true);
   assert.equal(safeEqual("abc", "abd"), false);
   assert.equal(safeEqual("abc", "abcd"), false);
   assert.equal(safeEqual(undefined, "x"), false);
+  assert.equal(safeEqual("x", null), false);
+  assert.equal(safeEqual(123, 123), false);
+});
+
+test("preview truncates sensitive text at boundary unless DOTS_DEBUG=1", () => {
+  assert.equal(preview("short", 10), '"short"');
+  assert.equal(preview("exact10chr", 10), '"exact10chr"');
+  assert.equal(preview("0123456789abcdef", 10), '"0123456789"… (+6)');
+  assert.equal(preview("a".repeat(40)), JSON.stringify("a".repeat(40)));
+  assert.equal(preview("a".repeat(45)), `${JSON.stringify("a".repeat(40))}… (+5)`);
+});
+
+test("chmodQuiet ignores nonexistent paths without throwing", () => {
+  assert.doesNotThrow(() => chmodQuiet(path.join(os.tmpdir(), "dots-nonexistent-" + Date.now()), 0o600));
 });
 
 test("escapeRegExp and selector quoting", () => {

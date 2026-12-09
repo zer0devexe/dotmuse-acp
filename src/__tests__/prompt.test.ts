@@ -32,3 +32,19 @@ test("keeps literal harness XML and blank lines inside Markdown fences", () => {
   assert.equal(cleanPrompt(`<runtime_info>remove</runtime_info>\n${backticks}\n\n${tildes}`), `${backticks}\n\n${tildes}`);
   assert.equal(cleanPrompt(`<user_request>\n${backticks}\n${tildes}\n</user_request>\n<context>remove</context>`), `${backticks}\n${tildes}`);
 });
+
+test("protectFences handles unclosed fences, placeholder collisions, inline user_request and bare handoff", () => {
+  // Unclosed fence at EOF keeps literal harness tag intact.
+  const unclosed = "```xml\n<context>literal</context>";
+  assert.equal(cleanPrompt(unclosed), unclosed);
+
+  // Input already containing the internal placeholder prefix does not collide.
+  const collision = "prefix \u0000fence0\u0000\n```\n<runtime_info>keep</runtime_info>\n```";
+  assert.equal(cleanPrompt(collision), collision);
+
+  // <user_request> immediately followed by a fence on the same line.
+  assert.equal(cleanPrompt("<user_request>```js\nconst x = 1;\n```\n</user_request>"), "```js\nconst x = 1;\n```");
+
+  // Context handoff without a "User message:" marker keeps its text instead of slicing from -1.
+  assert.equal(cleanPrompt("Context handoff without marker"), "Context handoff without marker");
+});
