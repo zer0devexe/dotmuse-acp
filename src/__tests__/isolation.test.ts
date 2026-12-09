@@ -30,6 +30,8 @@ type FakePageState = {
   closed: boolean;
   messages: number;
   sidebarOpen: boolean;
+  /** When true, message-count reads throw (simulates a broken selector / detached frame). */
+  countFails?: boolean;
   newChatClicks: number;
   menuOpen: boolean;
   gotoHistory: string[];
@@ -90,7 +92,10 @@ function createFakeBrowser(opts: FakePageOpts) {
         const loc: any = {
           first: () => loc,
           count: async () => {
-            if (selector === sel.userMessage || selector === sel.assistantMessage) return state.messages;
+            if (selector === sel.userMessage || selector === sel.assistantMessage) {
+              if (state.countFails) throw new Error("count failed");
+              return state.messages;
+            }
             return 0;
           },
           isVisible: async () => {
@@ -737,4 +742,25 @@ test("Muse rejects the keyboard shortcut when the old history reappears after lo
     return "end_turn";
   });
   assert.equal(isolated, false, "a transient empty count must not be taken as a new chat");
+});
+
+test("Muse rejects the keyboard shortcut when the message count cannot be read", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-key-counterr-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const browser = createFakeBrowser({
+    backend: "meta", hasNewChatButton: false, initialMessages: 3,
+    // The old history is still there, but every count read now fails.
+    onKey: (state) => { state.countFails = true; },
+  });
+  const muse = createBackend("meta", {
+    dataDir: root, profileDir: path.join(root, "meta-profile"), newChatSettleMs: 30, lockPollMs: 5,
+    getContext: async () => browser.ctx,
+    sendRaw: async (_page, _text, onDelta) => { onDelta("ok"); return "end_turn"; },
+  });
+  let isolated: boolean | undefined;
+  await muse.runTurn("sess-key-counterr", new AbortController().signal, async (conv) => {
+    isolated = conv.isolated;
+    return "end_turn";
+  });
+  assert.equal(isolated, false, "a failed count read must not be taken as an empty new chat");
 });

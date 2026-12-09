@@ -666,6 +666,17 @@ async function countConversationMessages(page: Page): Promise<number> {
   return u + a;
 }
 
+/** Like countConversationMessages but returns null when any selector read fails (never a fake zero). */
+async function countConversationMessagesStrict(page: Page): Promise<number | null> {
+  try {
+    const u = await page.locator(selectors.userMessage).count();
+    const a = await page.locator(selectors.assistantMessage).count();
+    return u + a;
+  } catch {
+    return null;
+  }
+}
+
 /** Tries to start a brand-new isolated chat in `page` (e.g. Muse side chat). */
 async function tryStartNewChat(page: Page): Promise<{ ok: boolean; reason?: string }> {
   if (!selectors.newChatButton && !newChatUrl) return { ok: false, reason: "unsupported" };
@@ -732,7 +743,13 @@ async function tryNewChatShortcut(page: Page, beforeUrl: string, beforeMsgs: num
   let moved = false;
   while (Date.now() < deadline) {
     const url = page.url();
-    if ((url !== beforeUrl && isConversationUrl(url, CHATGPT_URL)) || (await countConversationMessages(page)) === 0) {
+    if (url !== beforeUrl && isConversationUrl(url, CHATGPT_URL)) {
+      moved = true;
+      break;
+    }
+    const n = await countConversationMessagesStrict(page);
+    if (n === null) return false; // a failed read is not an empty chat
+    if (n === 0) {
       moved = true;
       break;
     }
@@ -745,10 +762,11 @@ async function tryNewChatShortcut(page: Page, beforeUrl: string, beforeMsgs: num
   if (!composer) return false;
   deadline = Date.now() + newChatSettleMs;
   do {
-    if ((await countConversationMessages(page)) > 0) return false;
+    if ((await countConversationMessagesStrict(page)) !== 0) return false;
     await page.waitForTimeout(100);
   } while (Date.now() < deadline);
-  return true;
+  // Last check when the wait closes: still readable and still empty.
+  return (await countConversationMessagesStrict(page)) === 0;
 }
 
 /**
