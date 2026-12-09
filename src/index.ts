@@ -1,3 +1,4 @@
+import { runDoctor } from "./doctor.js";
 import { runAgent } from "./agent.js";
 import { runLogin } from "./login.js";
 import { rotateToken, runServe } from "./mcp/daemon.js";
@@ -11,6 +12,7 @@ if (cmd === "--help" || cmd === "-h" || cmd === "help") {
     "Comandos:\n" +
     "  (sin comando)  Inicia el agente ACP por stdio (para T3 Code u otro cliente ACP)\n" +
     "  login          Abre Chromium para iniciar sesión en Dot (o Muse con DOTS_BACKEND=meta)\n" +
+    "  doctor [--json]  Diagnostica la instalación y el estado local\n" +
     "  serve          Arranca el daemon MCP + IPC local para herramientas nativas y MCP Events\n" +
     "  rotate-token https://<tu-host>  Regenera el token MCP e imprime la URL para ChatGPT\n" +
     "  --help, -h     Muestra esta ayuda\n\n" +
@@ -29,6 +31,8 @@ if (cmd === "rotate-token") {
     console.error(error instanceof Error ? error.message : "No se pudo rotar el token MCP.");
     process.exitCode = 1;
   }
+} else if (cmd === "doctor") {
+  process.exitCode = await runDoctor(process.argv.slice(3));
 } else {
   await run();
 }

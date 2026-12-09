@@ -1,5 +1,5 @@
 import type { BrowserContext, Page } from "playwright";
-import { DATA_DIR } from "./paths.js";
+import { DATA_DIR, browserProfileDir, browserCdpPort } from "./paths.js";
 import path from "node:path";
 import { BACKEND, urlFor, selectorsFor, type Backend } from "./selectors.js";
 import { log } from "./log.js";
@@ -22,7 +22,20 @@ export const DOTS_HOME_URL = "https://chatgpt.com/dots/home";
 export const DEFAULT_QUIET_MS = 20_000;
 export const DEFAULT_SETTLE_MS = 4_000;
 export const DEFAULT_CONTINUATION_MS = 20_000;
+/** Reload a silent tab once after this long without a reply or indicator (see stallReloadMs). */
+export const DEFAULT_STALL_RELOAD_MS = 45_000;
 export const DEFAULT_MCP_TOOL_QUIET_MS = 20_000;
+
+/** Host plus a truncated thread id, never the full conversation URL (for logs). */
+export function redactUrl(raw: string): string {
+  try {
+    const u = new URL(raw);
+    const last = u.pathname.split("/").filter(Boolean).pop() ?? "";
+    return last ? `${u.host} …${last.slice(0, 8)}` : u.host;
+  } catch {
+    return "url?";
+  }
+}
 
 export function parseMs(value: string | undefined, fallback: number): number {
   if (value === undefined || value.trim() === "") return fallback;
@@ -572,6 +585,12 @@ export type BackendOptions = {
   continuationMs?: number;
   mcpToolQuietMs?: number;
   pollIntervalMs?: number;
+  /**
+   * With no reply and no working indicator this long after sending, reload the tab once to re-read the
+   * thread from the server. Muse can stop painting a new chat's first reply after it swaps the URL from
+   * /thread/new to /thread/<uuid>, although the server already answered (DOTS_STALL_RELOAD_MS).
+   */
+  stallReloadMs?: number;
 };
 
 type SessionEntry = {
@@ -608,7 +627,7 @@ const CHATGPT_URL = urlFor(kind);
 const selectors = selectorsFor(kind);
 const dataDir = opts?.dataDir ?? DATA_DIR;
 const PROFILE_DIR = opts?.profileDir
-  ?? ((kind === BACKEND && process.env.DOTS_PROFILE_DIR) || path.join(dataDir, IS_META ? "meta-profile" : "profile"));
+  ?? browserProfileDir(dataDir, kind, kind === BACKEND ? process.env.DOTS_PROFILE_DIR : undefined);
 const PINNED_URL = opts?.pinnedUrl !== undefined
   ? opts.pinnedUrl
   : (kind === BACKEND ? process.env.DOTS_CONVERSATION_URL : undefined);
@@ -619,7 +638,7 @@ const newChatSettleMs = opts?.newChatSettleMs ?? 4_000;
 const newChatButtonWaitMs = opts?.newChatButtonWaitMs ?? parseMs(process.env.DOTS_NEW_CHAT_WAIT_MS, 8_000);
 const newChatUrl = opts?.newChatUrl !== undefined ? opts.newChatUrl : (IS_META ? process.env.DOTS_MUSE_NEW_CHAT_URL?.trim() || "" : "");
 
-const CDP_PORT = (kind === BACKEND && Number(process.env.DOTS_CDP_PORT)) || (IS_META ? 9334 : 9333);
+const CDP_PORT = browserCdpPort(kind, kind === BACKEND ? process.env.DOTS_CDP_PORT : undefined);
 const WINDOW_CLASS = IS_META ? "muse-acp" : "dots-acp";
 const conversations = new ConversationStore(dataDir);
 const sharedTracker = new SharedSessionTracker(PROFILE_DIR);
@@ -1249,6 +1268,35 @@ async function sendAndStreamNow(
   }
   // A new chat only gets its conversation URL once the message lands: record the thread it went to.
   if (!alreadySent && resume) resume.threadId = threadIdOf(page.url());
+  const sentAt = Date.now();
+  const stallReloadMs = opts?.stallReloadMs ?? parseMs(process.env.DOTS_STALL_RELOAD_MS, DEFAULT_STALL_RELOAD_MS);
+  let reloaded = false;
+  // An early (stall) reload that could not read the tab back blocks any later resend.
+  let earlyUnread = false;
+  // Only Muse (meta) stops painting a new chat's first reply; ChatGPT/Dot never reload.
+  const canReload = IS_META;
+  // Re-read the thread from the server once. Returns "ok" if our message is visible afterwards (the
+  // anchor for replies), "unread" if the tab could not be read back, or "aborted" on cancellation.
+  const reloadView = async (why: string): Promise<"ok" | "unread" | "aborted"> => {
+    reloaded = true;
+    if (signal.aborted) return "aborted";
+    log(`${why}: recargo la pestaña para releer el hilo (${redactUrl(page.url())})`);
+    const aborted = new Promise<"aborted">((resolve) => {
+      if (signal.aborted) resolve("aborted");
+      else signal.addEventListener("abort", () => resolve("aborted"), { once: true });
+    });
+    const reload = (async () => {
+      await page.reload({ waitUntil: "domcontentloaded" }).catch(() => {});
+      if (signal.aborted) return "aborted" as const;
+      await page.waitForSelector(selectors.composer, { timeout: 15_000 }).catch(() => {});
+      for (let i = 0; i < 20 && !signal.aborted; i++) {
+        if ((await countMine(page, text).catch(() => 0)) > 0) return "ok" as const;
+        await page.waitForTimeout(Math.min(250, pollIntervalMs));
+      }
+      return signal.aborted ? "aborted" as const : "unread" as const;
+    })();
+    return Promise.race([reload, aborted]);
+  };
 
   const responseTimeoutMs = opts?.responseTimeoutMs ?? parseMs(process.env.DOTS_TIMEOUT_MS, RESPONSE_TIMEOUT_MS);
   let deadline = Date.now() + responseTimeoutMs;
@@ -1356,6 +1404,12 @@ async function sendAndStreamNow(
       mcpBusy = isMcpBusy(activity, now);
     }
 
+    if (canReload && !reloaded && latest.size === 0 && !sawBusy && !streaming && !mcpBusy && now - sentAt >= stallReloadMs && now < deadline) {
+      if (signal.aborted) continue;
+      if ((await reloadView("sin respuesta ni indicador")) === "unread") earlyUnread = true;
+      continue;
+    }
+
     if (latest.size > 0 && !streaming && !mcpBusy) {
       const looksPending = looksLikePendingReply(lastMessageText);
       const baseWaitMs = sawBusy ? settleMs : quietMs;
@@ -1395,6 +1449,21 @@ async function sendAndStreamNow(
       return finish();
     }
     if (retryChecked) throw new Error(timeoutError);
+    // The stall reload already failed to read the thread back: no proof the reply is missing.
+    if (earlyUnread) throw new Error(`${timeoutError}; no se pudo releer la pestaña tras recargar`);
+    if (canReload && !reloaded) {
+      // The reply may already exist server-side; re-check the whole turn state before resending.
+      const state = await reloadView("timeout sin respuesta visible");
+      if (state === "aborted" || signal.aborted) continue;
+      // A tab we could not read back is not proof of a missing reply: never resend on that basis.
+      if (state === "unread") throw new Error(`${timeoutError}; no se pudo releer la pestaña tras recargar`);
+      const activityAfter = await sendOpts?.toolActivity?.(true);
+      if (signal.aborted) continue;
+      if ((await newReplies()).length || (await isStreaming()) || (activityAfter && isMcpBusy(activityAfter, Date.now()))) {
+        deadline = Date.now() + responseTimeoutMs;
+        continue;
+      }
+    }
     retryChecked = true;
 
     const mineBeforeResend = await countMine(page, text);
