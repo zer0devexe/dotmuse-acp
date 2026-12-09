@@ -24,6 +24,17 @@ export const DEFAULT_CONTINUATION_MS = 20_000;
 export const DEFAULT_STALL_RELOAD_MS = 45_000;
 export const DEFAULT_MCP_TOOL_QUIET_MS = 20_000;
 
+/** Host plus a truncated thread id, never the full conversation URL (for logs). */
+export function redactUrl(raw: string): string {
+  try {
+    const u = new URL(raw);
+    const last = u.pathname.split("/").filter(Boolean).pop() ?? "";
+    return last ? `${u.host} …${last.slice(0, 8)}` : u.host;
+  } catch {
+    return "url?";
+  }
+}
+
 export function parseMs(value: string | undefined, fallback: number): number {
   if (value === undefined || value.trim() === "") return fallback;
   const n = Number(value);
@@ -1228,18 +1239,29 @@ async function sendAndStreamNow(
   const sentAt = Date.now();
   const stallReloadMs = opts?.stallReloadMs ?? parseMs(process.env.DOTS_STALL_RELOAD_MS, DEFAULT_STALL_RELOAD_MS);
   let reloaded = false;
-  // Re-read the thread from the server once. Returns true if our message is still there afterwards
-  // (the anchor for replies); the caller keeps polling either way.
-  const reloadView = async (why: string): Promise<boolean> => {
+  // Only Muse (meta) stops painting a new chat's first reply; ChatGPT/Dot never reload.
+  const canReload = IS_META;
+  // Re-read the thread from the server once. Returns "ok" if our message is visible afterwards (the
+  // anchor for replies), "unread" if the tab could not be read back, or "aborted" on cancellation.
+  const reloadView = async (why: string): Promise<"ok" | "unread" | "aborted"> => {
     reloaded = true;
-    log(`${why}: recargo la pestaña para releer el hilo (${page.url()})`);
-    await page.reload({ waitUntil: "domcontentloaded" }).catch(() => {});
-    await page.waitForSelector(selectors.composer, { timeout: 15_000 }).catch(() => {});
-    for (let i = 0; i < 20 && !signal.aborted; i++) {
-      if ((await countMine(page, text).catch(() => 0)) > 0) return true;
-      await page.waitForTimeout(Math.min(250, pollIntervalMs));
-    }
-    return false;
+    if (signal.aborted) return "aborted";
+    log(`${why}: recargo la pestaña para releer el hilo (${redactUrl(page.url())})`);
+    const aborted = new Promise<"aborted">((resolve) => {
+      if (signal.aborted) resolve("aborted");
+      else signal.addEventListener("abort", () => resolve("aborted"), { once: true });
+    });
+    const reload = (async () => {
+      await page.reload({ waitUntil: "domcontentloaded" }).catch(() => {});
+      if (signal.aborted) return "aborted" as const;
+      await page.waitForSelector(selectors.composer, { timeout: 15_000 }).catch(() => {});
+      for (let i = 0; i < 20 && !signal.aborted; i++) {
+        if ((await countMine(page, text).catch(() => 0)) > 0) return "ok" as const;
+        await page.waitForTimeout(Math.min(250, pollIntervalMs));
+      }
+      return signal.aborted ? "aborted" as const : "unread" as const;
+    })();
+    return Promise.race([reload, aborted]);
   };
 
   const responseTimeoutMs = opts?.responseTimeoutMs ?? parseMs(process.env.DOTS_TIMEOUT_MS, RESPONSE_TIMEOUT_MS);
@@ -1348,9 +1370,9 @@ async function sendAndStreamNow(
       mcpBusy = isMcpBusy(activity, now);
     }
 
-    if (!reloaded && latest.size === 0 && !sawBusy && !streaming && !mcpBusy && now - sentAt >= stallReloadMs && now < deadline) {
-      await reloadView("sin respuesta ni indicador");
+    if (canReload && !reloaded && latest.size === 0 && !sawBusy && !streaming && !mcpBusy && now - sentAt >= stallReloadMs && now < deadline) {
       if (signal.aborted) continue;
+      await reloadView("sin respuesta ni indicador");
       continue;
     }
 
@@ -1393,11 +1415,15 @@ async function sendAndStreamNow(
       return finish();
     }
     if (retryChecked) throw new Error(timeoutError);
-    if (!reloaded) {
-      // The reply may already exist server-side; check before sending a duplicate.
-      await reloadView("timeout sin respuesta visible");
+    if (canReload && !reloaded) {
+      // The reply may already exist server-side; re-check the whole turn state before resending.
+      const state = await reloadView("timeout sin respuesta visible");
+      if (state === "aborted" || signal.aborted) continue;
+      // A tab we could not read back is not proof of a missing reply: never resend on that basis.
+      if (state === "unread") throw new Error(`${timeoutError}; no se pudo releer la pestaña tras recargar`);
+      const activityAfter = await sendOpts?.toolActivity?.(true);
       if (signal.aborted) continue;
-      if ((await newReplies()).length || (await isStreaming())) {
+      if ((await newReplies()).length || (await isStreaming()) || (activityAfter && isMcpBusy(activityAfter, Date.now()))) {
         deadline = Date.now() + responseTimeoutMs;
         continue;
       }

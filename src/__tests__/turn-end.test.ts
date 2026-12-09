@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import type { BrowserContext, Page } from "playwright";
 import { agentLoop, type Session } from "../agent.js";
-import { createBackend, looksLikePendingReply, parseMs } from "../browser.js";
+import { createBackend, looksLikePendingReply, parseMs, redactUrl } from "../browser.js";
 import { selectorsFor } from "../selectors.js";
 import { Daemon } from "../mcp/daemon.js";
 import { ToolSessionClient } from "../mcp/client.js";
@@ -23,8 +23,8 @@ type MockDomMessage = {
  * Lightweight mocked Playwright Page that supports the DOM queries used by `sendAndStreamNow`
  * (history settle, composer typing/sending, countMine, repliesAfter, busyAfter, stopButton).
  */
-function createStreamableFakeBrowser() {
-  const sel = selectorsFor("chatgpt");
+function createStreamableFakeBrowser(kind: "chatgpt" | "meta" = "chatgpt") {
+  const sel = selectorsFor(kind);
   const messages: MockDomMessage[] = [
     { role: "assistant", id: "old-0", text: "Historial previo" },
   ];
@@ -41,6 +41,8 @@ function createStreamableFakeBrowser() {
   // Replies the server has but the live view never painted (shown only after a reload).
   const hidden: MockDomMessage[] = [];
   let reloads = 0;
+  let reloadHook: (() => Promise<void> | void) | undefined;
+  let reloadLosesMine = false;
 
   const norm = (t: string) => t.replace(/\s+/g, " ").trim();
 
@@ -50,7 +52,12 @@ function createStreamableFakeBrowser() {
     on: () => {},
     close: async () => { closed = true; },
     goto: async (target: string) => { url = target; },
-    reload: async () => { reloads++; messages.push(...hidden.splice(0)); },
+    reload: async () => {
+      reloads++;
+      if (reloadHook) await reloadHook();
+      if (reloadLosesMine) { messages.splice(0); return; }
+      messages.push(...hidden.splice(0));
+    },
     waitForTimeout: (ms: number) => sleep(ms),
     waitForSelector: async (selector: string) => {
       if (selector === sel.loginButton) return new Promise(() => {});
@@ -169,6 +176,8 @@ function createStreamableFakeBrowser() {
     onSent: (fn: (text: string) => void) => { onUserSent = fn; },
     pushHiddenAssistant: (id: string, text: string) => { hidden.push({ role: "assistant", id, text }); },
     reloads: () => reloads,
+    onReload: (fn: () => Promise<void> | void) => { reloadHook = fn; },
+    reloadLosesMine: () => { reloadLosesMine = true; },
     failComposerClicks: (n: number) => { composerClickFails = n; },
     composerClicks: () => composerClicks,
     onComposerClick: (fn: () => void) => { onComposerClick = fn; },
@@ -575,8 +584,8 @@ test("live /tools/status confirmation prevents closing when an MCP call starts b
   assert.equal(received, "Ok.\n\nCambio aplicado en race.txt.");
 });
 
-function quickBackend(fake: ReturnType<typeof createStreamableFakeBrowser>, root: string, responseTimeoutMs = 5_000, stallReloadMs = 60_000) {
-  return createBackend("chatgpt", {
+function quickBackend(fake: ReturnType<typeof createStreamableFakeBrowser>, root: string, responseTimeoutMs = 5_000, stallReloadMs = 60_000, kind: "chatgpt" | "meta" = "chatgpt") {
+  return createBackend(kind, {
     dataDir: root,
     profileDir: path.join(root, "profile"),
     getContext: async () => fake.ctx,
@@ -586,6 +595,7 @@ function quickBackend(fake: ReturnType<typeof createStreamableFakeBrowser>, root
     quietMs: 60,
     pollIntervalMs: 10,
     stallReloadMs,
+    ...(kind === "meta" ? { newChatButtonWaitMs: 20, newChatSettleMs: 10 } : {}),
   });
 }
 
@@ -593,8 +603,8 @@ test("a reply the live view never painted is found by reloading once, without re
   // Live bug: Muse answered the first message of a /thread/new chat, but the tab did not show it.
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-stall-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const fake = createStreamableFakeBrowser();
-  const dot = quickBackend(fake, root, 5_000, 100);
+  const fake = createStreamableFakeBrowser("meta");
+  const dot = quickBackend(fake, root, 5_000, 100, "meta");
   fake.onSent(() => fake.pushHiddenAssistant("h1", "OK"));
   let received = "";
   const started = Date.now();
@@ -611,8 +621,8 @@ test("a reply the live view never painted is found by reloading once, without re
 test("at the response timeout a reload that reveals the reply prevents the resend", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-timeout-reload-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const fake = createStreamableFakeBrowser();
-  const dot = quickBackend(fake, root, 200);
+  const fake = createStreamableFakeBrowser("meta");
+  const dot = quickBackend(fake, root, 200, 60_000, "meta");
   fake.onSent(() => fake.pushHiddenAssistant("h2", "Respuesta oculta."));
   let received = "";
   const reason = await dot.runTurn("sess-timeout-reload", new AbortController().signal, (conv) =>
@@ -621,6 +631,77 @@ test("at the response timeout a reload that reveals the reply prevents the resen
   assert.equal(reason, "end_turn");
   assert.equal(received, "Respuesta oculta.");
   assert.equal(fake.userCount(), 1);
+});
+
+test("ChatGPT/Dot never reloads on a stall: it resends after the timeout instead", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-noreload-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const fake = createStreamableFakeBrowser();
+  const dot = quickBackend(fake, root, 300, 50, "chatgpt");
+  let sends = 0;
+  fake.onSent(() => { if (++sends === 2) fake.pushAssistant("r1", "Tras reenvío."); else fake.pushHiddenAssistant("h3", "x"); });
+  let received = "";
+  const reason = await dot.runTurn("sess-noreload", new AbortController().signal, (conv) =>
+    conv.send("Hola", (c) => { received += c; }, new AbortController().signal),
+  );
+  assert.equal(reason, "end_turn");
+  assert.equal(fake.reloads(), 0, "ChatGPT must not reload");
+  assert.equal(received, "Tras reenvío.");
+});
+
+test("aborting during the Muse stall reload cancels the turn promptly", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-abort-reload-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const fake = createStreamableFakeBrowser("meta");
+  const dot = quickBackend(fake, root, 5_000, 50, "meta");
+  const ac = new AbortController();
+  fake.onReload(() => { ac.abort(); return new Promise(() => {}); });
+  const started = Date.now();
+  const reason = await dot.runTurn("sess-abort-reload", ac.signal, (conv) => conv.send("Hola", () => {}, ac.signal));
+  assert.equal(reason, "cancelled");
+  assert.equal(fake.reloads(), 1);
+  assert.equal(fake.userCount(), 1, "nothing resent after abort");
+  assert.ok(Date.now() - started < 3_000);
+});
+
+test("Muse does not resend when the tab cannot be read back after the timeout reload", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-unread-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const fake = createStreamableFakeBrowser("meta");
+  const dot = quickBackend(fake, root, 200, 60_000, "meta");
+  fake.reloadLosesMine();
+  let sends = 0;
+  fake.onSent(() => { sends++; });
+  await assert.rejects(
+    dot.runTurn("sess-unread", new AbortController().signal, (conv) => conv.send("Hola", () => {}, new AbortController().signal)),
+    /no se pudo releer/,
+  );
+  assert.equal(sends, 1, "no resend");
+});
+
+test("Muse re-checks tool activity after the timeout reload before resending", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-tools-reload-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const fake = createStreamableFakeBrowser("meta");
+  const dot = quickBackend(fake, root, 200, 60_000, "meta");
+  let sends = 0;
+  fake.onSent(() => { sends++; });
+  let busy = false;
+  fake.onReload(() => { busy = true; setTimeout(() => { busy = false; fake.pushAssistant("t1", "Hecho."); }, 100); });
+  let received = "";
+  const reason = await dot.runTurn("sess-tools-reload", new AbortController().signal, (conv) =>
+    conv.send("Hola", (c) => { received += c; }, new AbortController().signal, {
+      toolActivity: async (): Promise<ToolActivity> => ({ activeCalls: busy ? 1 : 0, lastCallAt: null }),
+    }),
+  );
+  assert.equal(reason, "end_turn");
+  assert.equal(received, "Hecho.");
+  assert.equal(sends, 1, "no resend while a tool was running");
+});
+
+test("redactUrl keeps only host and a truncated thread id", () => {
+  assert.equal(redactUrl("https://www.meta.ai/thread/0123456789abcdef-secret?x=1"), "www.meta.ai …01234567");
+  assert.equal(redactUrl("nope"), "url?");
 });
 
 test("composer click blocked by an overlay focuses the editor directly and still sends", async (t) => {
