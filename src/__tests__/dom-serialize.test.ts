@@ -868,6 +868,41 @@ test("Muse link cards keep their URL instead of only the card text", async (t) =
   assert.equal(received, "Mira https://github.com/x/y y [la doc](https://docs.example.com/a) y https://example.org/ya");
 });
 
+test("Muse unwraps Meta redirector links (l.meta.ai/?u=...) to the real target", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-dom-redirect-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const fake = createDomFakeBrowser("meta");
+  const muse = makeBackend("meta", root, fake);
+  const wrap = (host: string, target: string) =>
+    `https://${host}/?u=${encodeURIComponent(target)}&h=AT0abc`;
+  fake.onSent(() => {
+    setTimeout(() => {
+      fake.setAssistant("m-redir", [
+        el("p", {
+          children: [
+            "PR ",
+            el("a", { attrs: { href: wrap("l.meta.ai", "https://github.com/zer0devexe/dotmuse-acp/pull/4") }, children: ["aquí"] }),
+            " y ",
+            el("a", { attrs: { href: wrap("l.facebook.com", "https://example.org/x?a=1&b=2") }, children: ["fb"] }),
+            " y ",
+            el("a", { attrs: { href: wrap("l.meta.ai", "javascript:alert(1)") }, children: ["malo"] }),
+          ],
+        }),
+      ]);
+    }, 15);
+  });
+  let received = "";
+  const reason = await muse.runTurn("sess-redir", new AbortController().signal, (conv) =>
+    conv.send("Dame el PR", (chunk) => { received += chunk; }, new AbortController().signal),
+  );
+  assert.equal(reason, "end_turn");
+  assert.equal(
+    received,
+    "PR [aquí](https://github.com/zer0devexe/dotmuse-acp/pull/4) y [fb](https://example.org/x?a=1&b=2) y " +
+      `[malo](${wrap("l.meta.ai", "javascript:alert(1)")})`,
+  );
+});
+
 test("Muse links leave a matching label in tool JSON intact and preserve nested Markdown fences", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-dom-link-tool-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));

@@ -456,7 +456,17 @@ export function extractRepliesInPage({
     const extra: string[] = [];
     for (const a of Array.from(el.querySelectorAll("a[href]"))) {
       if (a.closest?.("pre, code, button, [role='toolbar'], [role='menu']")) continue;
-      const href = (a as HTMLAnchorElement).href || a.getAttribute("href") || "";
+      let href = (a as HTMLAnchorElement).href || a.getAttribute("href") || "";
+      // Muse wraps outbound links in Meta's redirector (l.meta.ai/?u=<url>&h=...): keep the target.
+      try {
+        const u = new URL(href);
+        const target = u.searchParams.get("u");
+        if (
+          target &&
+          /^(l\.meta\.ai|l\.facebook\.com|lm\.facebook\.com|l\.instagram\.com)$/i.test(u.hostname) &&
+          /^https?:\/\//i.test(target)
+        ) href = target;
+      } catch {}
       if (!/^https?:\/\//i.test(href) || seenHref.has(href)) continue;
       seenHref.add(href);
       if (prose.some((part) => part.includes(href))) continue;
