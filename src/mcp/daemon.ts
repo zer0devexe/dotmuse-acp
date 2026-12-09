@@ -169,14 +169,6 @@ export class Daemon {
     return [...this.subs.values()].filter((s) => s.name === "t3.prompt");
   }
 
-  /** Most recently expired t3.prompt subscription, used as a fallback when none is active. */
-  latestExpiredSub(): Subscription | undefined {
-    const now = Date.now();
-    return [...this.subs.values()]
-      .filter((s) => s.name === "t3.prompt" && s.expiresAt !== null && s.expiresAt <= now)
-      .sort((a, b) => (b.expiresAt ?? 0) - (a.expiresAt ?? 0))[0];
-  }
-
   async start(): Promise<{ mcpPort: number; ipcPort: number }> {
     const host = this.o.host ?? process.env.DOTS_MCP_HOST ?? "127.0.0.1";
     if (!/^(127\.|::1$|localhost$)/.test(host)) log(`AVISO: MCP expuesto en ${host} (fuera de loopback); protégelo con TLS/proxy.`);
@@ -310,21 +302,12 @@ export class Daemon {
       ? { sessionId: payload.sessionId, turnId: payload.turnId, text: payload.text, toolToken: payload.toolToken }
       : { sessionId: payload.sessionId, turnId: payload.turnId, text: payload.text };
     let ok = 0;
-    const active = this.activeSubs();
-    const revived = active.length ? undefined : this.latestExpiredSub();
-    if (revived) log(`sin suscripciones activas; reintentando con la caducada ${revived.id}`);
-    for (const s of revived ? [revived] : active) {
+    for (const s of this.activeSubs()) {
       const eventId = "evt_" + randomUUID();
       const body = JSON.stringify({ eventId, name: "t3.prompt", timestamp: new Date().toISOString(), data, cursor: null });
       const r = await deliver(s.url, s.secret, s.id, body, eventId, 5, this.o.retryBaseMs ?? 500);
-      if (r.ok) {
-        ok++;
-        if (s === revived) {
-          s.expiresAt = Date.now() + DEFAULT_TTL_MS;
-          this.persist();
-          log(`suscripción ${s.id} reactivada hasta ${new Date(s.expiresAt).toISOString()}`);
-        }
-      } else {
+      if (r.ok) ok++;
+      else {
         log(`entrega a ${s.id} falló: ${r.status} ${r.error ?? ""}`);
         if (r.status === 410) { this.subs.delete(s.id); this.persist(); }
       }
@@ -361,7 +344,7 @@ export class Daemon {
       return;
     }
     res.writeHead(200, { "content-type": "application/x-ndjson" });
-    if (!this.activeSubs().length && !this.latestExpiredSub()) {
+    if (!this.activeSubs().length) {
       res.end(JSON.stringify({ error: NO_SUB_ERROR }) + "\n");
       return;
     }
