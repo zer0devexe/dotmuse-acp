@@ -666,6 +666,17 @@ async function countConversationMessages(page: Page): Promise<number> {
   return u + a;
 }
 
+/** Like countConversationMessages but returns null when any selector read fails (never a fake zero). */
+async function countConversationMessagesStrict(page: Page): Promise<number | null> {
+  try {
+    const u = await page.locator(selectors.userMessage).count();
+    const a = await page.locator(selectors.assistantMessage).count();
+    return u + a;
+  } catch {
+    return null;
+  }
+}
+
 /** Tries to start a brand-new isolated chat in `page` (e.g. Muse side chat). */
 async function tryStartNewChat(page: Page): Promise<{ ok: boolean; reason?: string }> {
   if (!selectors.newChatButton && !newChatUrl) return { ok: false, reason: "unsupported" };
@@ -682,7 +693,10 @@ async function tryStartNewChat(page: Page): Promise<{ ok: boolean; reason?: stri
       visible = await newChatBtn.isVisible().catch(() => false);
     }
   }
-  if (!visible) return newChatUrl ? openNewChatUrl(page) : { ok: false, reason: "no_button" };
+  if (!visible) {
+    if (await tryNewChatShortcut(page, beforeUrl, beforeMsgs)) return { ok: true };
+    return newChatUrl ? openNewChatUrl(page) : { ok: false, reason: "no_button" };
+  }
 
   try {
     await newChatBtn.click({ timeout: 5_000 });
@@ -710,6 +724,49 @@ async function tryStartNewChat(page: Page): Promise<{ ok: boolean; reason?: stri
   if (afterUrl !== beforeUrl && isConversationUrl(afterUrl, CHATGPT_URL)) return { ok: true };
   if (afterMsgs === 0) return { ok: true };
   return { ok: false, reason: "unchanged" };
+}
+
+/**
+ * Fallback when no button is visible: press `selectors.newChatShortcut` and accept it only if the
+ * page visibly moved to a new chat (new conversation URL, or a non-empty chat emptied).
+ */
+async function tryNewChatShortcut(page: Page, beforeUrl: string, beforeMsgs: number): Promise<boolean> {
+  const key = (selectors as { newChatShortcut?: string }).newChatShortcut;
+  if (!key || beforeMsgs === 0) return false; // an empty page gives nothing to verify against
+  try {
+    await page.locator(selectors.composer).first().click({ timeout: 2_000 }).catch(() => {});
+    await page.keyboard.press(key);
+  } catch {
+    return false;
+  }
+  let deadline = Date.now() + newChatSettleMs;
+  let moved = false;
+  while (Date.now() < deadline) {
+    const url = page.url();
+    if (url !== beforeUrl && isConversationUrl(url, CHATGPT_URL)) {
+      moved = true;
+      break;
+    }
+    const n = await countConversationMessagesStrict(page);
+    if (n === null) return false; // a failed read is not an empty chat
+    if (n === 0) {
+      moved = true;
+      break;
+    }
+    await page.waitForTimeout(100);
+  }
+  if (!moved) return false;
+  // Fail closed: the new chat must show its composer and stay empty for the whole settle time
+  // (a transient zero count while the old history loads is not a new chat).
+  const composer = await page.waitForSelector(selectors.composer, { timeout: 15_000 }).then(() => true, () => false);
+  if (!composer) return false;
+  deadline = Date.now() + newChatSettleMs;
+  do {
+    if ((await countConversationMessagesStrict(page)) !== 0) return false;
+    await page.waitForTimeout(100);
+  } while (Date.now() < deadline);
+  // Last check when the wait closes: still readable and still empty.
+  return (await countConversationMessagesStrict(page)) === 0;
 }
 
 /**

@@ -42,6 +42,8 @@ const chatgptSelectors = {
   newChatButton: "",
   /** Optional menu entry to pick when `newChatButton` opens a "create" menu instead of a chat. */
   newChatMenuItem: "",
+  /** Optional keyboard shortcut that opens a new chat, tried when no `newChatButton` is visible. */
+  newChatShortcut: "",
   /** Optional button to reveal the sidebar/menu if `newChatButton` lives inside it. */
   sidebarToggle: 'button[aria-label*="Open sidebar" i]:visible, button[aria-label*="Toggle sidebar" i]:visible, button[aria-label*="Abrir barra lateral" i]:visible, button[aria-label*="Alternar barra lateral" i]:visible',
   /** Sidebar entry for the Dot, found by visible name. */
@@ -96,6 +98,8 @@ const metaSelectors: typeof chatgptSelectors = {
       `[role="dialog"] :is(button, a, [role="menuitem"]):has-text("${n}"):visible`,
     ]),
   ].join(", "),
+  // Common "new chat" shortcut in Meta/ChatGPT-style UIs; only accepted if the page visibly changes.
+  newChatShortcut: "ControlOrMeta+Shift+O",
   sidebarToggle: [
     'button[aria-label*="Menu" i]:visible',
     'button[aria-label*="Open sidebar" i]:visible',

@@ -20,6 +20,8 @@ type FakePageOpts = {
   invalidSavedUrls?: Set<string>;
   /** The new-chat button opens a create menu; the chat starts from its menu entry. */
   newChatMenu?: boolean;
+  /** Called on page.keyboard.press(key). */
+  onKey?: (page: FakePageState, key: string) => void;
 };
 
 type FakePageState = {
@@ -28,6 +30,8 @@ type FakePageState = {
   closed: boolean;
   messages: number;
   sidebarOpen: boolean;
+  /** When true, message-count reads throw (simulates a broken selector / detached frame). */
+  countFails?: boolean;
   newChatClicks: number;
   menuOpen: boolean;
   gotoHistory: string[];
@@ -55,6 +59,7 @@ function createFakeBrowser(opts: FakePageOpts) {
     };
 
     const pageMock: any = {
+      keyboard: { press: async (key: string) => opts.onKey?.(state, key) },
       url: () => state.url,
       isClosed: () => state.closed,
       on: (ev: string, fn: () => void) => {
@@ -87,7 +92,10 @@ function createFakeBrowser(opts: FakePageOpts) {
         const loc: any = {
           first: () => loc,
           count: async () => {
-            if (selector === sel.userMessage || selector === sel.assistantMessage) return state.messages;
+            if (selector === sel.userMessage || selector === sel.assistantMessage) {
+              if (state.countFails) throw new Error("count failed");
+              return state.messages;
+            }
             return 0;
           },
           isVisible: async () => {
@@ -690,4 +698,69 @@ test("Muse can open a new chat by URL (opt-in) and refuses one that shows old me
   assert.ok(empty.gotos.includes("https://muse.ai/new"));
   const shared = await run(4, "sess-shared");
   assert.equal(shared.isolated, false, "a page with old messages is the shared conversation");
+});
+
+test("Muse falls back to the new-chat keyboard shortcut when no button is visible", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-key-muse-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const keys: string[] = [];
+  const browser = createFakeBrowser({
+    backend: "meta", hasNewChatButton: false, initialMessages: 3,
+    onKey: (state, key) => { keys.push(key); state.messages = 0; state.url = "https://muse.ai/c/from-key"; },
+  });
+  const muse = createBackend("meta", {
+    dataDir: root, profileDir: path.join(root, "meta-profile"), newChatSettleMs: 30, lockPollMs: 5,
+    getContext: async () => browser.ctx,
+    sendRaw: async (_page, _text, onDelta) => { onDelta("ok"); return "end_turn"; },
+  });
+  let url = "";
+  await muse.runTurn("sess-key", new AbortController().signal, async (conv) => {
+    assert.equal(conv.isolated, true);
+    url = conv.url;
+    return "end_turn";
+  });
+  assert.equal(url, "https://muse.ai/c/from-key");
+  assert.deepEqual(keys, [selectorsFor("meta").newChatShortcut]);
+});
+
+test("Muse rejects the keyboard shortcut when the old history reappears after loading", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-key-reload-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const browser = createFakeBrowser({
+    backend: "meta", hasNewChatButton: false, initialMessages: 3,
+    // The count drops to zero while the page re-renders, then the same old history comes back.
+    onKey: (state) => { state.messages = 0; setTimeout(() => { state.messages = 3; }, 10); },
+  });
+  const muse = createBackend("meta", {
+    dataDir: root, profileDir: path.join(root, "meta-profile"), newChatSettleMs: 60, lockPollMs: 5,
+    getContext: async () => browser.ctx,
+    sendRaw: async (_page, _text, onDelta) => { onDelta("ok"); return "end_turn"; },
+  });
+  let isolated: boolean | undefined;
+  await muse.runTurn("sess-key-reload", new AbortController().signal, async (conv) => {
+    isolated = conv.isolated;
+    return "end_turn";
+  });
+  assert.equal(isolated, false, "a transient empty count must not be taken as a new chat");
+});
+
+test("Muse rejects the keyboard shortcut when the message count cannot be read", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-key-counterr-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const browser = createFakeBrowser({
+    backend: "meta", hasNewChatButton: false, initialMessages: 3,
+    // The old history is still there, but every count read now fails.
+    onKey: (state) => { state.countFails = true; },
+  });
+  const muse = createBackend("meta", {
+    dataDir: root, profileDir: path.join(root, "meta-profile"), newChatSettleMs: 30, lockPollMs: 5,
+    getContext: async () => browser.ctx,
+    sendRaw: async (_page, _text, onDelta) => { onDelta("ok"); return "end_turn"; },
+  });
+  let isolated: boolean | undefined;
+  await muse.runTurn("sess-key-counterr", new AbortController().signal, async (conv) => {
+    isolated = conv.isolated;
+    return "end_turn";
+  });
+  assert.equal(isolated, false, "a failed count read must not be taken as an empty new chat");
 });
