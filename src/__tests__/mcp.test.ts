@@ -378,7 +378,7 @@ test("Daemon MCP HTTP handles Bearer auth, 405, 400 parse errors, oversized payl
   assert.equal((await badJson.json()).error.code, -32700);
   // Body > 1 MiB rejected without crashing daemon
   const hugeRes = await fetch(mcpUrl, { method: "POST", headers: authHeaders, body: "x".repeat((1 << 20) + 10) }).catch(() => null);
-  if (hugeRes) assert.equal(hugeRes.status, 400);
+  if (hugeRes) assert.equal(hugeRes.status, 413);
 
   // Batch > 16 rejected with 413
   const bigBatch = Array.from({ length: 17 }, (_, i) => ({ jsonrpc: "2.0", id: i, method: "ping" }));
@@ -477,11 +477,11 @@ test("Daemon subscribe validation, re-subscribe without re-verify, 410 auto-remo
     process.env.DOTS_ALLOW_HTTP_CALLBACK = prevAllow;
   }
 
-  // Verification failure -> -32015 with reason
+  // Verification failure -> -32015 without exposing the internal reason
   challengeOk = false;
   await assert.rejects(
     d.rpc("events/subscribe", { name: "t3.prompt", delivery: { mode: "webhook", url: cb.url, secret: SECRET } }),
-    (e: any) => e.code === -32015 && e.data?.reason === "challenge_failed",
+    (e: any) => e.code === -32015 && e.data?.reason === undefined,
   );
 
   // Successful subscribe with null TTL, then re-subscribe with same secret skips verifyCallback
