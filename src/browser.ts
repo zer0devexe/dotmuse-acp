@@ -548,6 +548,8 @@ export type BackendOptions = {
   getContext?: () => Promise<BrowserContext>;
   sendRaw?: (page: Page, text: string, onDelta: (chunk: string) => void, signal: AbortSignal, opts?: SendOptions) => Promise<"end_turn" | "cancelled">;
   newChatSettleMs?: number;
+  /** How long to wait for the new-chat button to render after the composer is ready (UI hydration). */
+  newChatButtonWaitMs?: number;
   /**
    * Opt-in: a URL that opens a blank new chat, tried when no new-chat button is found
    * (DOTS_MUSE_NEW_CHAT_URL for Muse, e.g. "https://muse.ai/" if its home page is always a fresh chat).
@@ -603,6 +605,8 @@ const PINNED_URL = opts?.pinnedUrl !== undefined
 const TURN_LOCK_FILE = path.join(PROFILE_DIR, TURN_LOCK_FILE_NAME);
 const supportsNewChat = Boolean(selectors.newChatButton) && !PINNED_URL;
 const newChatSettleMs = opts?.newChatSettleMs ?? 4_000;
+// Muse renders the side panel (and its "+") ~1 s after the composer: checking once right away misses it.
+const newChatButtonWaitMs = opts?.newChatButtonWaitMs ?? parseMs(process.env.DOTS_NEW_CHAT_WAIT_MS, 8_000);
 const newChatUrl = opts?.newChatUrl !== undefined ? opts.newChatUrl : (IS_META ? process.env.DOTS_MUSE_NEW_CHAT_URL?.trim() || "" : "");
 
 const CDP_PORT = (kind === BACKEND && Number(process.env.DOTS_CDP_PORT)) || (IS_META ? 9334 : 9333);
@@ -691,6 +695,15 @@ async function countConversationMessagesStrict(page: Page): Promise<number | nul
   }
 }
 
+/** One-line diagnostic of what the page shows when the new-chat button cannot be found. */
+async function describeNewChatState(page: Page, exact: string): Promise<string> {
+  const vp = page.viewportSize?.();
+  const count = async (sel: string) => sel ? await page.locator(sel.replace(/:visible$/, "")).count().catch(() => -1) : -1;
+  const inner = await page.evaluate?.(() => `${innerWidth}x${innerHeight}`).catch(() => "?") ?? "?";
+  return `url=${page.url()} viewport=${vp ? `${vp.width}x${vp.height}` : inner} ` +
+    `exacto_en_dom=${await count(exact)} toggle_visible=${selectors.sidebarToggle ? await page.locator(selectors.sidebarToggle).first().isVisible().catch(() => false) : "n/a"}`;
+}
+
 /** Tries to start a brand-new isolated chat in `page` (e.g. Muse side chat). */
 async function tryStartNewChat(page: Page): Promise<{ ok: boolean; reason?: string }> {
   if (!selectors.newChatButton && !newChatUrl) return { ok: false, reason: "unsupported" };
@@ -708,6 +721,11 @@ async function tryStartNewChat(page: Page): Promise<{ ok: boolean; reason?: stri
     return selectors.newChatButton && await btn.isVisible().catch(() => false) ? btn : null;
   };
   let newChatBtn = await pick();
+  // The button appears after hydration, not with the composer: poll for it before giving up.
+  if (!newChatBtn && selectors.newChatButton) {
+    const deadline = Date.now() + newChatButtonWaitMs;
+    while (!(newChatBtn = await pick()) && Date.now() < deadline) await page.waitForTimeout(150);
+  }
   if (!newChatBtn && selectors.newChatButton && selectors.sidebarToggle) {
     const toggle = page.locator(selectors.sidebarToggle).first();
     if (await toggle.isVisible().catch(() => false)) {
@@ -718,6 +736,7 @@ async function tryStartNewChat(page: Page): Promise<{ ok: boolean; reason?: stri
   }
   const visible = Boolean(newChatBtn);
   if (!visible) {
+    log(`botón de chat nuevo no visible tras ${newChatButtonWaitMs} ms: ${await describeNewChatState(page, exact)}`);
     if (await tryNewChatShortcut(page, beforeUrl, beforeMsgs)) return { ok: true };
     return newChatUrl ? openNewChatUrl(page) : { ok: false, reason: "no_button" };
   }

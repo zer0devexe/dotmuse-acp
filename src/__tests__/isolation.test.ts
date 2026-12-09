@@ -24,6 +24,8 @@ type FakePageOpts = {
   onKey?: (page: FakePageState, key: string) => void;
   /** Only the generic fallback list is visible (the exact button is not on the page). */
   noExactButton?: boolean;
+  /** The new-chat button only renders this many ms after the page loads (hydration). */
+  buttonDelayMs?: number;
 };
 
 type FakePageState = {
@@ -65,6 +67,7 @@ function createFakeBrowser(opts: FakePageOpts) {
       page: null as unknown as Page,
     };
 
+    const created = Date.now();
     const pageMock: any = {
       keyboard: { press: async (key: string) => opts.onKey?.(state, key) },
       url: () => state.url,
@@ -108,6 +111,7 @@ function createFakeBrowser(opts: FakePageOpts) {
           isVisible: async () => {
             if (selector === sel.composer) return state.url !== "about:blank";
             if (isNewChatBtn(selector)) {
+              if (opts.buttonDelayMs && Date.now() - created < opts.buttonDelayMs) return false;
               return Boolean(opts.hasNewChatButton && state.sidebarOpen);
             }
             if (selector === sel.sidebarToggle && sel.sidebarToggle) {
@@ -359,7 +363,7 @@ test("Muse opens an isolated tab+chat per session, persists URL, runs concurrent
     createBackend("meta", {
       dataDir: root,
       profileDir: path.join(root, "meta-profile"),
-      newChatSettleMs: 50,
+      newChatSettleMs: 50, newChatButtonWaitMs: 40,
       lockPollMs: 5,
       getContext: async () => browser.ctx,
       sendRaw: async (page, text, onDelta) => {
@@ -413,7 +417,7 @@ test("Muse opens an isolated tab+chat per session, persists URL, runs concurrent
   const muse2 = createBackend("meta", {
     dataDir: root,
     profileDir: path.join(root, "meta-profile"),
-    newChatSettleMs: 50,
+    newChatSettleMs: 50, newChatButtonWaitMs: 40,
     getContext: async () => browser2.ctx,
     sendRaw: async (page, _text, onDelta) => {
       restoredUrl = page.url();
@@ -448,7 +452,7 @@ test("Muse captures lazy conversation URL assigned after the first message and r
   const muse = createBackend("meta", {
     dataDir: root,
     profileDir: path.join(root, "meta-profile"),
-    newChatSettleMs: 50,
+    newChatSettleMs: 50, newChatButtonWaitMs: 40,
     getContext: async () => browser.ctx,
     sendRaw: async (page, _text, onDelta) => {
       const st = browser.findState(page)!;
@@ -481,7 +485,7 @@ test("Muse captures lazy conversation URL assigned after the first message and r
   const muse2 = createBackend("meta", {
     dataDir: root,
     profileDir: path.join(root, "meta-profile"),
-    newChatSettleMs: 50,
+    newChatSettleMs: 50, newChatButtonWaitMs: 40,
     getContext: async () => browser2.ctx,
     sendRaw: async (_page, _text, onDelta) => {
       onDelta("fresh");
@@ -513,7 +517,7 @@ test("Muse falls back cleanly to shared chat with full-turn serialization when n
   const muse = createBackend("meta", {
     dataDir: root,
     profileDir: path.join(root, "meta-profile"),
-    newChatSettleMs: 30,
+    newChatSettleMs: 30, newChatButtonWaitMs: 40,
     lockPollMs: 5,
     getContext: async () => browser.ctx,
     sendRaw: async (_page, text, onDelta) => {
@@ -700,7 +704,7 @@ test("Muse picks the chat entry when the new-chat button opens a create menu", a
     onNewChat: (state) => { state.messages = 0; state.url = "https://muse.ai/c/from-menu"; },
   });
   const muse = createBackend("meta", {
-    dataDir: root, profileDir: path.join(root, "meta-profile"), newChatSettleMs: 30, lockPollMs: 5,
+    dataDir: root, profileDir: path.join(root, "meta-profile"), newChatSettleMs: 30, newChatButtonWaitMs: 40, lockPollMs: 5,
     getContext: async () => browser.ctx,
     sendRaw: async (_page, _text, onDelta) => { onDelta("ok"); return "end_turn"; },
   });
@@ -719,7 +723,7 @@ test("Muse can open a new chat by URL (opt-in) and refuses one that shows old me
   const run = async (initialMessages: number, sessionId: string) => {
     const browser = createFakeBrowser({ backend: "meta", hasNewChatButton: false, initialMessages });
     const muse = createBackend("meta", {
-      dataDir: root, profileDir: path.join(root, `meta-profile-${sessionId}`), newChatSettleMs: 30, lockPollMs: 5,
+      dataDir: root, profileDir: path.join(root, `meta-profile-${sessionId}`), newChatSettleMs: 30, newChatButtonWaitMs: 40, lockPollMs: 5,
       newChatUrl: "https://muse.ai/new",
       getContext: async () => browser.ctx,
       sendRaw: async (_page, _text, onDelta) => { onDelta("ok"); return "end_turn"; },
@@ -744,7 +748,7 @@ test("Muse falls back to the new-chat keyboard shortcut when no button is visibl
     onKey: (state, key) => { keys.push(key); state.messages = 0; state.url = "https://muse.ai/c/from-key"; },
   });
   const muse = createBackend("meta", {
-    dataDir: root, profileDir: path.join(root, "meta-profile"), newChatSettleMs: 30, lockPollMs: 5,
+    dataDir: root, profileDir: path.join(root, "meta-profile"), newChatSettleMs: 30, newChatButtonWaitMs: 40, lockPollMs: 5,
     getContext: async () => browser.ctx,
     sendRaw: async (_page, _text, onDelta) => { onDelta("ok"); return "end_turn"; },
   });
@@ -767,7 +771,7 @@ test("Muse rejects the keyboard shortcut when the old history reappears after lo
     onKey: (state) => { state.messages = 0; setTimeout(() => { state.messages = 3; }, 10); },
   });
   const muse = createBackend("meta", {
-    dataDir: root, profileDir: path.join(root, "meta-profile"), newChatSettleMs: 60, lockPollMs: 5,
+    dataDir: root, profileDir: path.join(root, "meta-profile"), newChatSettleMs: 60, newChatButtonWaitMs: 40, lockPollMs: 5,
     getContext: async () => browser.ctx,
     sendRaw: async (_page, _text, onDelta) => { onDelta("ok"); return "end_turn"; },
   });
@@ -788,7 +792,7 @@ test("Muse rejects the keyboard shortcut when the message count cannot be read",
     onKey: (state) => { state.countFails = true; },
   });
   const muse = createBackend("meta", {
-    dataDir: root, profileDir: path.join(root, "meta-profile"), newChatSettleMs: 30, lockPollMs: 5,
+    dataDir: root, profileDir: path.join(root, "meta-profile"), newChatSettleMs: 30, newChatButtonWaitMs: 40, lockPollMs: 5,
     getContext: async () => browser.ctx,
     sendRaw: async (_page, _text, onDelta) => { onDelta("ok"); return "end_turn"; },
   });
@@ -811,7 +815,7 @@ test("Muse clicks the exact hatch-chat-compose button before the fallback list",
       onNewChat: (state) => { state.messages = 0; state.url = `https://muse.ai/c/${id}`; },
     });
     const muse = createBackend("meta", {
-      dataDir: root, profileDir: path.join(root, `meta-profile-${id}`), newChatSettleMs: 30, lockPollMs: 5,
+      dataDir: root, profileDir: path.join(root, `meta-profile-${id}`), newChatSettleMs: 30, newChatButtonWaitMs: 40, lockPollMs: 5,
       getContext: async () => browser.ctx,
       sendRaw: async (_page, _text, onDelta) => { onDelta("ok"); return "end_turn"; },
     });
@@ -836,7 +840,7 @@ test("Muse rejects the new-chat button when the old history comes back late", as
     onNewChat: (state) => { state.messages = 0; setTimeout(() => { state.messages = 3; }, 10); },
   });
   const muse = createBackend("meta", {
-    dataDir: root, profileDir: path.join(root, "meta-profile"), newChatSettleMs: 60, lockPollMs: 5,
+    dataDir: root, profileDir: path.join(root, "meta-profile"), newChatSettleMs: 60, newChatButtonWaitMs: 40, lockPollMs: 5,
     getContext: async () => browser.ctx,
     sendRaw: async (_page, _text, onDelta) => { onDelta("ok"); return "end_turn"; },
   });
@@ -853,11 +857,30 @@ test("Muse rejects the new-chat button when the message count cannot be read", a
     onNewChat: (state) => { state.url = "https://muse.ai/c/unreadable"; state.countFails = true; },
   });
   const muse = createBackend("meta", {
-    dataDir: root, profileDir: path.join(root, "meta-profile"), newChatSettleMs: 30, lockPollMs: 5,
+    dataDir: root, profileDir: path.join(root, "meta-profile"), newChatSettleMs: 30, newChatButtonWaitMs: 40, lockPollMs: 5,
     getContext: async () => browser.ctx,
     sendRaw: async (_page, _text, onDelta) => { onDelta("ok"); return "end_turn"; },
   });
   let isolated: boolean | undefined;
   await muse.runTurn("sess-btn-counterr", new AbortController().signal, async (conv) => { isolated = conv.isolated; return "end_turn"; });
   assert.equal(isolated, false);
+});
+
+test("Muse waits for the new-chat button to hydrate instead of falling back to the shared chat", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-late-btn-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const sel = selectorsFor("meta");
+  const browser = createFakeBrowser({
+    backend: "meta", hasNewChatButton: true, initialMessages: 2, buttonDelayMs: 300,
+    onNewChat: (state) => { state.messages = 0; state.url = "https://muse.ai/c/late"; },
+  });
+  const muse = createBackend("meta", {
+    dataDir: root, profileDir: path.join(root, "meta-profile"), newChatSettleMs: 30, newChatButtonWaitMs: 2_000, lockPollMs: 5,
+    getContext: async () => browser.ctx,
+    sendRaw: async (_page, _text, onDelta) => { onDelta("ok"); return "end_turn"; },
+  });
+  let isolated: boolean | undefined;
+  await muse.runTurn("sess-late-btn", new AbortController().signal, async (conv) => { isolated = conv.isolated; return "end_turn"; });
+  assert.equal(isolated, true, "a button that renders ~1 s after the composer must still be used");
+  assert.deepEqual(browser.states.flatMap((st) => st.clickedSelectors), [sel.newChatButtonExact]);
 });
