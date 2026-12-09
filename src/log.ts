@@ -3,7 +3,7 @@ import { LOG_FILE } from "./paths.js";
 import { chmodQuiet } from "./secure.js";
 import { acquireFileLock } from "./sessions.js";
 
-const MAX_LOG_BYTES = 5 * 1024 * 1024;
+export const MAX_LOG_BYTES = 5 * 1024 * 1024;
 
 export function createFileLogger(file: string, maxBytes = MAX_LOG_BYTES) {
   let pending = Promise.resolve();

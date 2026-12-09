@@ -8,3 +8,11 @@ export const DATA_DIR = process.env.DOTS_DATA_DIR ? process.env.DOTS_DATA_DIR : 
 
 export const CONFIG_DIR = process.env.DOTS_CONFIG_DIR ?? DATA_DIR;
 export const LOG_FILE = process.env.DOTS_LOG_FILE ?? join(DATA_DIR, "dots-acp.log");
+
+export function browserProfileDir(dataDir: string, backend: "chatgpt" | "meta", override?: string) {
+  return override || join(dataDir, backend === "meta" ? "meta-profile" : "profile");
+}
+
+export function browserCdpPort(backend: "chatgpt" | "meta", override?: string) {
+  return Number(override) || (backend === "meta" ? 9334 : 9333);
+}
