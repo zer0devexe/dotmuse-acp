@@ -2,7 +2,7 @@ import fs from "node:fs";
 import { execFileSync } from "node:child_process";
 import { createHash, timingSafeEqual } from "node:crypto";
 
-/** DOTS_DEBUG=1 enables full (sensitive) logging and the last-prompt.txt dump. */
+/** DOTS_DEBUG=1 enables detailed logging and the last-prompt.txt dump. */
 export const DEBUG = process.env.DOTS_DEBUG === "1";
 
 /** chmod that never throws (Windows ignores most modes; some filesystems reject chmod). */

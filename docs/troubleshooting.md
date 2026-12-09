@@ -175,4 +175,4 @@ Con `DOTS_DEBUG=1`:
 - El último prompt recibido del cliente se guarda en `~/.config/dots-acp/last-prompt.txt` (permisos `0600`).
 
 > [!WARNING]
-> Desactiva `DOTS_DEBUG=1` cuando termines de depurar y revisa el log antes de compartirlo, ya que puede contener texto de tus conversaciones o tokens.
+> Desactiva `DOTS_DEBUG=1` cuando termines de depurar y revisa el log antes de compartirlo, ya que en este modo puede contener el texto completo de tus conversaciones. El archivo `last-prompt.txt` contiene el prompt original.

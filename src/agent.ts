@@ -113,8 +113,8 @@ async function mcpTurn(sessionId: string, text: string, onChunk: (t: string) => 
   if (timeout.aborted) onChunk("\n\n[dots-acp] Tiempo de espera agotado esperando t3_reply.");
   return "end_turn";
 }
-import { log } from "./log.js";
-import { DEBUG, ensurePrivateDir, preview, writePrivateFile } from "./secure.js";
+import { log, logPrompt, redactLog } from "./log.js";
+import { DEBUG, ensurePrivateDir, writePrivateFile } from "./secure.js";
 import nodePath from "node:path";
 import { DATA_DIR } from "./paths.js";
 import { StringDecoder } from "node:string_decoder";
@@ -153,11 +153,11 @@ function tapStdin() {
       const line = buf.slice(0, i).replace(/\r$/, "");
       buf = buf.slice(i + 1);
       // Params (initialize, session/new with MCP server env, prompts...) may hold secrets:
-      // only method names by default, full detail with DOTS_DEBUG=1.
+      // only method names by default, additional detail with DOTS_DEBUG=1.
       try {
         const m = JSON.parse(line);
-        const detail = DEBUG && m.method !== "session/prompt" ? JSON.stringify(m.params ?? m.result ?? m.error ?? {}).slice(0, 300)
-          : m.error ? JSON.stringify({ code: m.error.code, message: String(m.error.message ?? "").slice(0, 120) }) : "";
+        const detail = DEBUG && m.method !== "session/prompt" ? redactLog(JSON.stringify(m.params ?? m.result ?? m.error ?? {})).slice(0, 300)
+          : m.error ? JSON.stringify({ code: m.error.code, message: redactLog(String(m.error.message ?? "")).slice(0, 120) }) : "";
         log(`<- ${m.method ?? "respuesta"} ${detail}`);
       } catch {}
     }
@@ -805,7 +805,7 @@ export async function runAgent(shutdown = new AbortController().signal) {
         ensurePrivateDir(DATA_DIR);
         writePrivateFile(nodePath.join(DATA_DIR, "last-prompt.txt"), JSON.stringify(params.prompt, null, 1));
       } catch {}
-      log(`prompt: ${rawText.length} caracteres recibidos -> ${text.length} enviados${DEBUG ? `: ${preview(text)}` : ""}`);
+      logPrompt(`prompt: ${rawText.length} caracteres recibidos -> ${text.length} enviados`, text);
       const run = s.busy.then(async () => { try {
         if (requestSignal.aborted || shutdown.aborted) return { stopReason: "cancelled" as const };
         s.abort = new AbortController();

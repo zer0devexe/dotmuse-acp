@@ -18,6 +18,7 @@ if (cmd === "--help" || cmd === "-h" || cmd === "help") {
     "  DOTS_BACKEND=chatgpt|meta      Asistente por defecto (muse-acp fija meta)\n" +
     "  DOTS_TRANSPORT=mcp-events      Usa MCP Events en Dot (prioridad sobre config.json)\n" +
     "  DOTS_HEADLESS=0                Muestra la ventana de Chromium (1 por defecto)\n" +
+    "  DOTS_LOG_FORMAT=json           Escribe un objeto JSON por línea en los logs\n" +
     "  DOTS_DEBUG=1                   Activa logs detallados en ~/.config/dots-acp/dots-acp.log\n",
   );
   process.exit(0);
