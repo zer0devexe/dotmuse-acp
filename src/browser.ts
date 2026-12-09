@@ -1,5 +1,5 @@
 import type { BrowserContext, Page } from "playwright";
-import { DATA_DIR } from "./paths.js";
+import { DATA_DIR, browserProfileDir, browserCdpPort } from "./paths.js";
 import path from "node:path";
 import { BACKEND, urlFor, selectorsFor, type Backend } from "./selectors.js";
 import { log } from "./log.js";
@@ -599,7 +599,7 @@ const CHATGPT_URL = urlFor(kind);
 const selectors = selectorsFor(kind);
 const dataDir = opts?.dataDir ?? DATA_DIR;
 const PROFILE_DIR = opts?.profileDir
-  ?? ((kind === BACKEND && process.env.DOTS_PROFILE_DIR) || path.join(dataDir, IS_META ? "meta-profile" : "profile"));
+  ?? browserProfileDir(dataDir, kind, kind === BACKEND ? process.env.DOTS_PROFILE_DIR : undefined);
 const PINNED_URL = opts?.pinnedUrl !== undefined
   ? opts.pinnedUrl
   : (kind === BACKEND ? process.env.DOTS_CONVERSATION_URL : undefined);
@@ -610,7 +610,7 @@ const newChatSettleMs = opts?.newChatSettleMs ?? 4_000;
 const newChatButtonWaitMs = opts?.newChatButtonWaitMs ?? parseMs(process.env.DOTS_NEW_CHAT_WAIT_MS, 8_000);
 const newChatUrl = opts?.newChatUrl !== undefined ? opts.newChatUrl : (IS_META ? process.env.DOTS_MUSE_NEW_CHAT_URL?.trim() || "" : "");
 
-const CDP_PORT = (kind === BACKEND && Number(process.env.DOTS_CDP_PORT)) || (IS_META ? 9334 : 9333);
+const CDP_PORT = browserCdpPort(kind, kind === BACKEND ? process.env.DOTS_CDP_PORT : undefined);
 const WINDOW_CLASS = IS_META ? "muse-acp" : "dots-acp";
 const conversations = new ConversationStore(dataDir);
 const sharedTracker = new SharedSessionTracker(PROFILE_DIR);

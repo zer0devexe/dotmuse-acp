@@ -8,6 +8,8 @@ El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y e
 
 ### Añadido
 
+- **`dots-acp doctor [--json]`:** comprueba Node.js, Chromium y CDP, perfiles de Dot y Muse, IPC del daemon, permisos del token MCP, suscripciones caducadas y tamaño del log sin modificar el estado local.
+
 - **`data.toolToken` en eventos `t3.prompt`:** el token de herramientas por turno se envía en el campo `data.toolToken` del payload del evento MCP en lugar de incrustarlo en el texto del prompt.
 - **Mensaje de diagnóstico claro ante suscripción `t3.prompt` caducada:** el daemon descarta suscripciones caducadas (sin reactivarlas a ciegas) e indica cómo comprobar daemon/túnel y reconectar o resuscribir el conector MCP en ChatGPT.
 - **Ayuda CLI (`--help` / `-h` / `help`):** `dots-acp --help` muestra los subcomandos (`login`, `serve`) y las variables de entorno principales sin quedarse bloqueado esperando JSON-RPC por `stdin`.
