@@ -72,7 +72,7 @@ export function cleanPrompt(raw: string): string {
 export const AVAILABLE_COMMANDS = [
   {
     name: "goal",
-    description: "Da al Dot un objetivo para que trabaje en él hasta terminarlo",
+    description: "Da al asistente un objetivo para que trabaje en él hasta terminarlo",
     input: { hint: "objetivo (o: clear)" },
   },
 ];

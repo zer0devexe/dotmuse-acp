@@ -239,7 +239,7 @@ async function launch(deps: SharedBrowserDeps, o: Required<Pick<SharedBrowserOpt
   // If something already answers on the port it is not the browser we are about to launch:
   // refuse rather than trust whatever WebSocket URL it hands out.
   if (await deps.probeCdp(o.port, 1_000))
-    throw new Error(`El puerto ${o.port} ya está en uso por otro proceso; no puedo lanzar el navegador de ${o.profileDir}.`);
+    throw new Error(`El puerto ${o.port} ya está en uso por otro proceso; no puedo lanzar el navegador de ${o.profileDir} (ciérralo o cambia el puerto con DOTS_CDP_PORT).`);
   const portFile = path.join(o.profileDir, DEVTOOLS_ACTIVE_PORT);
   try { fs.unlinkSync(portFile); } catch {}
   try { fs.unlinkSync(path.join(o.profileDir, CDP_FILE)); } catch {}
@@ -269,7 +269,7 @@ async function launch(deps: SharedBrowserDeps, o: Required<Pick<SharedBrowserOpt
     await sleep(o.pollMs);
   }
   child.kill(); // our own just-spawned process, useless without CDP
-  throw new Error(`Chromium no abrió el puerto de depuración ${o.port} en ${o.launchTimeoutMs} ms; ¿está ocupado el puerto?`);
+  throw new Error(`Chromium no abrió el puerto de depuración ${o.port} en ${o.launchTimeoutMs} ms; ¿está ocupado el puerto? Puedes cambiarlo con DOTS_CDP_PORT.`);
 }
 
 /**

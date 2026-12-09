@@ -10,24 +10,28 @@ Usa tus asistentes de **ChatGPT Dot** (`chatgpt.com/dots`) y **Muse** (`muse.ai`
 
 ## Qué ofrece
 
-- **Dos asistentes en un proveedor:** cambia entre **Dot** y **Muse** en el mismo chat y ponles el nombre que quieras.
-- **Modo agente con permisos:** lectura (`list_dir`, `read_file`, `search`, `gh` solo lectura) y escritura/comandos (`write_file`, `edit_file`, `run`, `gh`) acotados al proyecto y aprobados desde T3 Code.
-- **Trabajo en equipo (`delegate`):** un asistente puede encargar subtareas al otro y recoger resultados en el mismo turno.
-- **MCP Events oficial (Dot):** `dots-acp serve` envía eventos firmados `t3.prompt` (con `data.toolToken` separado) y recibe respuestas por `t3_reply`, sin navegador.
-- **Privado y discreto:** perfiles, logs (sin prompts por defecto) y tokens viven en `~/.config/dots-acp` (`0700`/`0600`) con navegador headless por defecto (`DOTS_HEADLESS=1`).
+- **Dos asistentes en un proveedor:** cambia entre **Dot** (`friday`) y **Muse** (`jarvis`) en el mismo chat y personaliza sus nombres e IDs desde `config.json`.
+- **Modo agente con permisos:** lectura (`list_dir`, `read_file`, `search`, `gh` solo lectura) y escritura/comandos (`write_file`, `edit_file`, `run`, `gh`) acotados al proyecto, con protección de archivos sensibles y aprobación interactiva en T3 Code.
+- **Trabajo en equipo (`delegate`):** Friday y Jarvis pueden encargarse subtareas entre sí (`delegate` / `delegate_status`), con sus acciones y permisos visibles en tu chat y el turno abierto hasta recoger resultados.
+- **MCP Events oficial (Dot):** `dots-acp serve` envía eventos firmados `t3.prompt` (con `data.toolToken` por turno), recibe respuestas por `t3_reply` y expone herramientas nativas MCP, sin navegador.
+- **Privado y discreto:** perfiles, logs (sin prompts por defecto) y tokens viven en `~/.config/dots-acp` (`0700`/`0600`, o `%LOCALAPPDATA%\dots-acp` con ACL en Windows), con Chromium compartido en modo headless por defecto (`DOTS_HEADLESS=1`).
 
-## Inicio rápido
+---
 
-Requiere **Node.js 20+** y **[pnpm](https://pnpm.io)**.
+## Instalación e inicio rápido
 
-### 1. Instalar
+Requiere **Node.js 20+** y **[pnpm](https://pnpm.io)** (`corepack enable`). En Windows, consulta además [`docs/windows.md`](docs/windows.md).
+
+### 1. Clonar, instalar y compilar
 
 ```bash
 git clone https://github.com/zer0devexe/dotmuse-acp.git
 cd dotmuse-acp
-pnpm install
+pnpm install     # dependencias + Chromium de Playwright
 pnpm build
 ```
+
+*(Ejecuta `node bin/dots-acp.js --help` para ver los subcomandos y variables principales.)*
 
 ### 2. Iniciar sesión (una vez por asistente)
 
@@ -36,49 +40,107 @@ node bin/dots-acp.js login                     # Dot (chatgpt.com)
 DOTS_BACKEND=meta node bin/dots-acp.js login   # Muse (muse.ai)
 ```
 
-Inicia sesión en el Chromium que se abre y cierra la ventana al ver tus chats.
+Inicia sesión en el Chromium que se abre y cierra la pestaña o la ventana al ver tus chats. Las sesiones se guardan en `~/.config/dots-acp/profile` (Dot) y `~/.config/dots-acp/meta-profile` (Muse). *(Si ya había un chat de T3 Code usando el navegador oculto, ciérralo antes de ejecutar `login`.)*
 
-### 3. Añadir a T3 Code
+### 3. Añadir a T3 Code (u otro cliente ACP)
 
-En **Settings → Providers → ACP Registry**:
+En **Settings → Providers → añadir ACP Registry**:
 
 - **ACP source:** `Local command`
-- **Executable override:** ruta absoluta a `bin/dots-acp.js` (o `bin/dots-acp.cmd` en Windows)
+- **Executable override:** ruta absoluta a `bin/dots-acp.js` (o `bin\dots-acp.cmd` en Windows)
 - **Authentication method:** vacío
 
-*(Usa `bin/muse-acp.js` si prefieres Muse como asistente predeterminado o en un proveedor aparte.)*
+*(Usa `bin/muse-acp.js` / `bin\muse-acp.cmd` si quieres que Muse sea el asistente predeterminado o tenerlo como proveedor aparte. En otros clientes ACP como Zed, usa `node /ruta/a/dotmuse-acp/bin/dots-acp.js`.)*
 
-## Configuración básica
+---
 
-En `~/.config/dots-acp/config.json` (o `%LOCALAPPDATA%\dots-acp\config.json` en Windows):
+## Configuración (`config.json`) y modelos `friday` / `jarvis`
+
+El archivo de configuración se guarda en `~/.config/dots-acp/config.json` (o `%LOCALAPPDATA%\dots-acp\config.json` en Windows):
 
 ```json
 {
   "names": { "dot": "F.R.I.D.A.Y", "muse": "J.A.R.V.I.S" },
+  "ids": { "dot": "friday", "muse": "jarvis" },
   "transport": "mcp-events"
 }
 ```
 
-Añade `"transport": "mcp-events"` solo tras conectar `dots-acp serve` y confirmar `subscriptions >= 1` (ver guía MCP). **Muse** usa siempre navegador local.
+- **`names`**: nombres visibles en el selector de modelos (por defecto `"Dot"` y `"Muse"`). También configurables con `DOTS_DOT_NAME` y `DOTS_MUSE_NAME`.
+- **`ids`**: identificadores de modelo expuestos al cliente ACP (por defecto `"dot"` y `"muse"`). Útil si prefieres exponer `"friday"` y `"jarvis"` o mantener compatibilidad con hilos anteriores. En cualquier caso, los cuatro alias (`dot`, `muse`, `friday`, `jarvis`) se aceptan siempre al cambiar de modelo y en la herramienta `delegate`.
+- **`transport`**: fija `"mcp-events"` para usar el transporte oficial en **Dot** (añádelo **solo tras** conectar `dots-acp serve` y confirmar `subscriptions >= 1`). `DOTS_TRANSPORT` tiene prioridad sobre `config.json`. **Muse** usa siempre navegador local.
+
+### Variables de entorno principales
 
 | Variable | Por defecto | Uso |
 |---|---|---|
-| `DOTS_BACKEND` | `chatgpt` | Asistente por defecto (`chatgpt` o `meta`) |
-| `DOTS_TRANSPORT` | navegador | `mcp-events` para usar MCP Events en Dot (tiene prioridad sobre `config.json`) |
-| `DOTS_HEADLESS` | `1` | `0` para mostrar ventana visible de Chromium |
-| `DOTS_TOOLS` | `1` | `0` para desactivar herramientas del proyecto |
-| `DOTS_MCP_TOOLS` | auto | `1` exige daemon MCP para herramientas en Dot; `0` usa bloques de texto |
-| `DOTS_DEBUG` | `0` | `1` habilita logs detallados para depuración |
+| `DOTS_BACKEND` | `chatgpt` | Asistente por defecto (`chatgpt` para Dot o `meta` para Muse) |
+| `DOTS_TRANSPORT` | navegador | `mcp-events` para usar MCP Events en Dot (prioridad sobre `config.json`) |
+| `DOTS_HEADLESS` | `1` | Navegador oculto con UA normal; `0` para mostrar ventana visible |
+| `DOTS_TOOLS` | `1` | `0` para desactivar herramientas del proyecto y `delegate` |
+| `DOTS_MCP_TOOLS` | auto | `1` exige daemon MCP para herramientas en Dot; `0` fuerza bloques ```` ```tool ```` |
+| `DOTS_DOT_NAME` / `DOTS_MUSE_NAME` | `Dot` / `Muse` | Sobrescriben los nombres de `config.json` |
+| `DOTS_NAME` | — | Nombre de tu Dot en la barra lateral si tienes varios |
+| `DOTS_MUSE_NEW_CHAT_URL` | — | URL opcional que abre un chat vacío en Muse si falla el selector del botón `+` |
+| `DOTS_DELEGATE_MAX_ACTIVE` | `2` | Máximo de encargos `delegate` simultáneos por chat (hasta `8`) |
+| `DOTS_DELEGATE_TIMEOUT_MS` | `1200000` | Tiempo máximo por encargo `delegate` (20 min) |
+| `DOTS_TIMEOUT_MS` | `300000` | Tiempo máximo de espera por respuesta (5 min) |
+| `DOTS_CDP_PORT` | `9333` / `9334` | Puerto CDP local del navegador compartido (Dot / Muse) |
+| `DOTS_DEBUG` | `0` | `1` habilita logs detallados y `last-prompt.txt` en `~/.config/dots-acp` |
 
-Comandos útiles en el chat: `/goal <objetivo>`, `/goal`, `/goal clear`.
+Comandos de barra en el chat: `/goal <objetivo>`, `/goal` (estado) y `/goal clear` (cancelar).
+
+---
+
+## Transporte MCP Events, Cloudflare y `systemd`
+
+Para usar tu Dot sin navegador (vía oficial de OpenAI MCP Events) y con herramientas nativas MCP:
+
+1. Arranca el daemon local: `node bin/dots-acp.js serve` (escucha MCP en `127.0.0.1:8787` e IPC local en `127.0.0.1:8788`).
+2. Expón **solo** el puerto `8787` por HTTPS con **Cloudflare Tunnel** (`cloudflared`, preferiblemente un Named Tunnel con subdominio fijo).
+3. En Linux, déjalos corriendo en segundo plano con los servicios `systemd --user` (`dotmuse-mcp-daemon.service` y `dotmuse-cloudflared.service`).
+4. Conecta `https://<tu-host>/mcp/<token>` en ChatGPT (**Ajustes → Apps y conectores**), suscribe tu Dot a `t3.prompt`, comprueba `subscriptions >= 1` en `http://127.0.0.1:8788/status` y activa `"transport": "mcp-events"` en `config.json`.
+
+> Guía completa con ficheros `systemd`, Quick/Named Tunnel de Cloudflare, verificación y uso multi-dispositivo: **[`docs/mcp-tunnel.md`](docs/mcp-tunnel.md)**.
+
+---
+
+## Trabajo en equipo (`delegate`)
+
+Friday y Jarvis pueden dividirse tareas o pedirse revisiones dentro del mismo chat con `delegate` y `delegate_status`:
+
+- **`delegate {"assistant": "friday" | "jarvis", "task": "...", "wait"?: true}`**: lanza una subtarea en la misma carpeta del proyecto. Con `wait: false` devuelve un id (`d1`, `d2`…) para trabajar en paralelo y recoger el resultado después con **`delegate_status {"id", "wait": true}`**.
+- Las herramientas y permisos del encargado se muestran en tu chat con su nombre delante (`J.A.R.V.I.S › run: pnpm test`).
+- El turno del asistente que delega **no se cierra** mientras haya encargos pendientes: `dots-acp` espera, entrega los resultados al asistente y permite integrarlos y verificarlos en el mismo turno.
+- Profundidad máxima `1`, hasta `2` encargos activos por chat, cancelación en cascada con **Stop**, y rechazo automático de autodelegación cuando la conversación es compartida (siempre en Dot; en Muse si no abrió chat nuevo).
+
+> Documentación detallada de `delegate` (flujo, límites, permisos y uso por MCP): **[`docs/delegate.md`](docs/delegate.md)**.
+
+---
+
+## Solución de problemas frecuentes
+
+| Problema | Acción rápida |
+|---|---|
+| **Suscripción `t3.prompt` caducada** | Las suscripciones caducan a las 24h si el daemon o el túnel estuvieron caídos (`subscriptions: 0`). Comprueba ambos servicios, desconecta/vuelve a conectar el conector en ChatGPT (o pide al Dot que se resuscriba a `t3.prompt`) y confirma `subscriptions >= 1`. |
+| **Túnel Cloudflare caído** | Revisa `systemctl --user status dotmuse-cloudflared.service` y `journalctl --user -u dotmuse-cloudflared.service`. Si usas Quick Tunnel (`trycloudflare.com`), la URL cambia al reiniciar y debes actualizarla en ChatGPT; usa un Named Tunnel para evitarlo. |
+| **Muse sin chat nuevo (`no_button`)** | Si el log indica `no_button`, Muse cae a conversación compartida en serie. Define `DOTS_MUSE_NEW_CHAT_URL` o actualiza `metaSelectors.newChatButton` en [`src/selectors.ts`](src/selectors.ts). |
+| **«Refresh tools» en ChatGPT** | Tras actualizar `dotmuse-acp` (p. ej. nuevas herramientas como `delegate`), compila, reinicia `dotmuse-mcp-daemon.service` y pulsa **Refresh tools** en **Ajustes → Apps y conectores → tu conector** en ChatGPT. |
+
+> Guía completa de diagnósticos y comandos de verificación: **[`docs/troubleshooting.md`](docs/troubleshooting.md)**.
+
+---
 
 ## Guías y documentación
 
-- **MCP Events, túnel HTTPS (`cloudflared`), `systemd` y varios dispositivos:** [`docs/mcp-tunnel.md`](docs/mcp-tunnel.md)
+- **MCP Events, túnel Cloudflare (`cloudflared`), `systemd` y varios dispositivos:** [`docs/mcp-tunnel.md`](docs/mcp-tunnel.md)
+- **Trabajo en equipo (`delegate` y `delegate_status`):** [`docs/delegate.md`](docs/delegate.md)
+- **Solución de problemas frecuentes:** [`docs/troubleshooting.md`](docs/troubleshooting.md)
 - **Windows:** [`docs/windows.md`](docs/windows.md)
 - **Hyprland / Omarchy** (ocultar ventanas si usas `DOTS_HEADLESS=0`): [`integrations/omarchy/README.md`](integrations/omarchy/README.md)
 - **Selectores web** (si cambia ChatGPT o Muse): [`src/selectors.ts`](src/selectors.ts) · [`notes/selectors.md`](notes/selectors.md)
 - **Tests:** ejecuta `pnpm test` (detalles en [`test/README.md`](test/README.md))
+- **Historial de cambios:** [`CHANGELOG.md`](CHANGELOG.md)
 
 ## Licencia
 
