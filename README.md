@@ -96,7 +96,10 @@ El archivo de configuración se guarda en `~/.config/dots-acp/config.json` (o `%
 | `DOTS_DELEGATE_TIMEOUT_MS` | `1200000` | Tiempo máximo por encargo `delegate` (20 min) |
 | `DOTS_TIMEOUT_MS` | `300000` | Tiempo máximo de espera por respuesta (5 min) |
 | `DOTS_CDP_PORT` | `9333` / `9334` | Puerto CDP local del navegador compartido (Dot / Muse) |
-| `DOTS_DEBUG` | `0` | `1` habilita logs detallados y `last-prompt.txt` en `~/.config/dots-acp` |
+| `DOTS_LOG_FORMAT` | texto | `json` escribe un objeto por línea con `timestamp`, `pid` y `message` en stderr y en el archivo de log |
+| `DOTS_DEBUG` | `0` | `1` habilita logs detallados en `~/.config/dots-acp` |
+
+El log oculta los tokens MCP, IPC y de herramientas, las cabeceras `Authorization` y `Cookie`, y abrevia las rutas del usuario con `~`. Las URLs de conversaciones se reducen al host y a un prefijo del identificador. Por defecto solo se registra la longitud del prompt. Con `DOTS_DEBUG=1` el log muestra el prompt completo con la misma redacción.
 
 Comandos de barra en el chat: `/goal <objetivo>`, `/goal` (estado) y `/goal clear` (cancelar).
 

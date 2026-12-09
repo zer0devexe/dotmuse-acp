@@ -172,7 +172,6 @@ DOTS_DEBUG=1 node bin/dots-acp.js
 
 Con `DOTS_DEBUG=1`:
 - El log incluye detalles de mensajes y parámetros JSON-RPC (útil para depurar handshakes y herramientas).
-- El último prompt recibido del cliente se guarda en `~/.config/dots-acp/last-prompt.txt` (permisos `0600`).
 
 > [!WARNING]
-> Desactiva `DOTS_DEBUG=1` cuando termines de depurar y revisa el log antes de compartirlo, ya que puede contener texto de tus conversaciones o tokens.
+> Desactiva `DOTS_DEBUG=1` cuando termines de depurar y revisa el log antes de compartirlo, ya que en este modo puede contener el texto completo de tus conversaciones.
