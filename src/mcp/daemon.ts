@@ -132,7 +132,7 @@ type Waiter = (msg: { text: string; done: boolean }) => void;
 
 export class Daemon {
   subs = new Map<string, Subscription>();
-  private waiters = new Map<string, Waiter>(); // key sessionId/turnId
+  private waiters = new Map<string, Waiter>(); // key: serialized [sessionId, turnId]
   private mcp?: http.Server;
   private ipc?: http.Server;
   private subsFile: string;
@@ -177,8 +177,20 @@ export class Daemon {
       void h(q, r).catch((e) => { log("petición falló:", e?.message ?? e); if (!r.headersSent) r.writeHead(500); if (!r.writableEnded) r.end(); });
     this.mcp = http.createServer(guard((q, r) => this.handleMcp(q, r)));
     this.ipc = http.createServer(guard((q, r) => this.handleIpc(q, r)));
-    await new Promise<void>((r) => this.mcp!.listen(this.o.mcpPort, host, r));
-    await new Promise<void>((r) => this.ipc!.listen(this.o.ipcPort, "127.0.0.1", r));
+    const listen = (server: http.Server, port: number, address: string) => new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(port, address, () => {
+        server.removeListener("error", reject);
+        resolve();
+      });
+    });
+    try {
+      await listen(this.mcp, this.o.mcpPort, host);
+      await listen(this.ipc, this.o.ipcPort, "127.0.0.1");
+    } catch (error) {
+      await this.close();
+      throw error;
+    }
     return { mcpPort: (this.mcp.address() as any).port, ipcPort: (this.ipc.address() as any).port };
   }
 
@@ -248,7 +260,7 @@ export class Daemon {
         const a = p.arguments ?? {};
         if (typeof a.sessionId !== "string" || typeof a.turnId !== "string" || typeof a.text !== "string")
           return { isError: true, content: [{ type: "text", text: "sessionId, turnId and text are required strings" }] };
-        const w = this.waiters.get(`${a.sessionId}/${a.turnId}`);
+        const w = this.waiters.get(JSON.stringify([a.sessionId, a.turnId]));
         if (!w) return { isError: true, content: [{ type: "text", text: "No pending T3 turn with that sessionId/turnId (it may have finished, timed out or been cancelled)." }] };
         w({ text: a.text, done: a.done === true });
         return { content: [{ type: "text", text: a.done ? "Delivered; turn ended." : "Delivered." }] };
@@ -297,15 +309,17 @@ export class Daemon {
   }
 
   /** Deliver a t3.prompt to every active subscription. Returns number of successful deliveries. */
-  async emitPrompt(payload: { sessionId: string; turnId: string; text: string; toolToken?: string }): Promise<number> {
+  async emitPrompt(payload: { sessionId: string; turnId: string; text: string; toolToken?: string }, signal?: AbortSignal): Promise<number> {
     const data = payload.toolToken
       ? { sessionId: payload.sessionId, turnId: payload.turnId, text: payload.text, toolToken: payload.toolToken }
       : { sessionId: payload.sessionId, turnId: payload.turnId, text: payload.text };
     let ok = 0;
     for (const s of this.activeSubs()) {
+      if (signal?.aborted) break;
       const eventId = "evt_" + randomUUID();
       const body = JSON.stringify({ eventId, name: "t3.prompt", timestamp: new Date().toISOString(), data, cursor: null });
-      const r = await deliver(s.url, s.secret, s.id, body, eventId, 5, this.o.retryBaseMs ?? 500);
+      const r = await deliver(s.url, s.secret, s.id, body, eventId, 5, this.o.retryBaseMs ?? 500, signal);
+      if (signal?.aborted) break;
       if (r.ok) ok++;
       else {
         log(`entrega a ${s.id} falló: ${r.status} ${r.error ?? ""}`);
@@ -338,7 +352,7 @@ export class Daemon {
       res.writeHead(400, { "content-type": "application/json" }).end(JSON.stringify({ error: "toolToken no válido." }));
       return;
     }
-    const key = `${p.sessionId}/${p.turnId}`;
+    const key = JSON.stringify([p.sessionId, p.turnId]);
     if (this.waiters.has(key)) {
       res.writeHead(409, { "content-type": "application/json" }).end(JSON.stringify({ error: "Ya hay un turno pendiente con ese sessionId/turnId." }));
       return;
@@ -370,7 +384,18 @@ export class Daemon {
     this.waiters.set(key, waiter);
     arm();
     res.on("close", cleanup);
-    const n = await this.emitPrompt({ sessionId: p.sessionId, turnId: p.turnId, text: p.text, ...(p.toolToken ? { toolToken: p.toolToken } : {}) });
+    const delivery = new AbortController();
+    res.once("close", () => delivery.abort());
+    let n: number;
+    try {
+      n = await this.emitPrompt({ sessionId: p.sessionId, turnId: p.turnId, text: p.text, ...(p.toolToken ? { toolToken: p.toolToken } : {}) }, delivery.signal);
+    } catch (error) {
+      if (this.waiters.get(key) === waiter) {
+        cleanup();
+        res.end(JSON.stringify({ error: "No se pudo entregar el evento t3.prompt a ChatGPT (ver logs del daemon)." }) + "\n");
+      }
+      throw error;
+    }
     if (!n && this.waiters.get(key) === waiter) { cleanup(); res.end(JSON.stringify({ error: this.activeSubs().length ? "No se pudo entregar el evento t3.prompt a ChatGPT (ver logs del daemon)." : NO_SUB_ERROR }) + "\n"); }
   }
 

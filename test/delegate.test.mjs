@@ -523,3 +523,28 @@ test("finished uncollected delegation results are retained at capacity", async (
   assert.equal(host.delegations.has("d1"), false);
   assert.match(await collect("d2"), /resultado d2/);
 });
+
+test("a cancelled delegation still counts against the limit while its runner exits", async () => {
+  const host = { depth: 0, delegations: new Map(), delegateSeq: 0 };
+  const turn = new AbortController();
+  let finish;
+  const deps = {
+    resolve: () => ({ id: "target", name: "Target" }),
+    choices: ["target"],
+    blocksInline: () => undefined,
+    maxActive: 1,
+    run: () => new Promise((resolve) => { finish = resolve; }),
+  };
+  const call = { name: "delegate", task: "task", wait: false };
+  await runDelegateTool(host, call, turn.signal, deps);
+  const first = host.delegations.get("d1");
+  first.abort.abort();
+  await first.done;
+  assert.equal(first.state, "cancelled");
+  assert.match(await runDelegateTool(host, call, turn.signal, deps), /el máximo es 1/);
+  finish({ reason: "cancelled", text: "" });
+  await Promise.resolve();
+  turn.abort();
+  assert.match(await runDelegateTool(host, call, turn.signal, deps), /turno cancelado/);
+  assert.equal(host.delegateSeq, 1);
+});

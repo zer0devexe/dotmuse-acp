@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createHmac, randomBytes } from "node:crypto";
-import { sign, verifySignature, secretKey, verifyCallback } from "../mcp/webhook.js";
+import { sign, verifySignature, secretKey, verifyCallback, deliver } from "../mcp/webhook.js";
 import { Daemon, loadOrCreateToken, loadOrCreateIpcToken, isBlockedAddress } from "../mcp/daemon.js";
 import { promptViaDaemon } from "../mcp/client.js";
 
@@ -240,4 +240,33 @@ test("/prompt validates body, rejects duplicate turns and times out", async (t) 
   const text = await first.text();
   assert.match(text, /Tiempo de espera agotado/);
   assert.ok(Date.now() - started < 5000);
+});
+
+test("daemon startup reports an occupied IPC port and releases the MCP port", async (t) => {
+  const occupied = await fakeCallback(echo);
+  t.after(() => { occupied.srv.close(); });
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "dots-mcp-start-"));
+  t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
+  const probe = await fakeCallback(echo);
+  const mcpPort = (probe.srv.address() as { port: number }).port;
+  await new Promise<void>((resolve) => probe.srv.close(() => resolve()));
+  const options = { token: "public-token", ipcToken: "local-token", stateDir, mcpPort };
+  const failed = new Daemon({ ...options, ipcPort: (occupied.srv.address() as { port: number }).port });
+  await assert.rejects(failed.start(), { code: "EADDRINUSE" });
+  const retry = new Daemon({ ...options, ipcPort: 0 });
+  t.after(() => retry.close());
+  assert.equal((await retry.start()).mcpPort, mcpPort);
+});
+
+test("cancelling webhook delivery stops its retry backoff", async (t) => {
+  const abort = new AbortController();
+  const callback = await fakeCallback((_body, res) => {
+    res.writeHead(503).end();
+    setTimeout(() => abort.abort(), 50);
+  });
+  t.after(() => { callback.srv.closeAllConnections(); callback.srv.close(); });
+  const result = await deliver(callback.url, SECRET, "sub_x", "{}", "evt_x", 3, 5000, abort.signal);
+  assert.equal(result.ok, false);
+  assert.equal(abort.signal.aborted, true);
+  assert.equal(callback.got.length, 1);
 });
