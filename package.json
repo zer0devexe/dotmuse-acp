@@ -20,7 +20,7 @@
     "postinstall": "playwright install chromium"
   },
   "engines": {
-    "node": ">=20"
+    "node": "^20.19.0 || ^22.13.0 || >=24"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "^2.12.1",

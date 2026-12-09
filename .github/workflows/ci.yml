@@ -17,6 +17,14 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - name: Verify TypeScript 7 compiler
+        run: |
+          TSC_VERSION="$(pnpm exec tsc --version)"
+          echo "$TSC_VERSION"
+          echo "$TSC_VERSION" | grep -qE '^Version 7\.'
       - run: pnpm run typecheck
       - run: pnpm run lint
       - run: pnpm test
+      - name: Coverage (informational)
+        run: pnpm run coverage
+        continue-on-error: true

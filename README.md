@@ -22,7 +22,7 @@ Usa tus asistentes de **ChatGPT Dot** (`chatgpt.com/dots`) y **Muse** (`muse.ai`
 
 ## Instalación e inicio rápido
 
-Requiere **Node.js 20+** y **[pnpm](https://pnpm.io)** (`corepack enable`). En Windows, consulta además [`docs/windows.md`](docs/windows.md).
+Requiere **Node.js 20.19+, 22.13+ o 24+** (el runtime funciona en Node 20+, pero desarrollo y `pnpm run lint` con ESLint 10 exigen `^20.19.0 || ^22.13.0 || >=24`) y **[pnpm](https://pnpm.io)** (`corepack enable`). En Windows, consulta además [`docs/windows.md`](docs/windows.md).
 
 ### 1. Clonar, instalar y compilar
 
@@ -143,6 +143,21 @@ Friday y Jarvis pueden dividirse tareas o pedirse revisiones dentro del mismo ch
 - **Selectores web** (si cambia ChatGPT o Muse): [`src/selectors.ts`](src/selectors.ts) · [`notes/selectors.md`](notes/selectors.md)
 - **Tests:** ejecuta `pnpm test` (detalles en [`test/README.md`](test/README.md))
 - **Historial de cambios:** [`CHANGELOG.md`](CHANGELOG.md)
+
+## Desarrollo
+
+Para desarrollar y ejecutar el linter (`pnpm run lint`), **ESLint 10** exige **Node.js `^20.19.0 || ^22.13.0 || >=24`** (declarado en `engines.node` de `package.json`; el runtime funciona a partir de Node 20+).
+
+```bash
+pnpm run build      # compila src/ con TypeScript 7 (tsc)
+pnpm run typecheck  # comprobación estricta de tipos sin emitir (tsc --noEmit)
+pnpm run lint       # ESLint 10 + typescript-eslint
+pnpm test           # compila y ejecuta la suite completa (node --test)
+pnpm run coverage   # compila y genera el informe de cobertura nativo de Node
+```
+
+- **TypeScript 7 + ESLint:** `package.json` usa el patrón *side-by-side* (`typescript` → `@typescript/typescript6` para la API JS que requiere `typescript-eslint`, y `typescript7` → `typescript@^7.0.2` para el binario `tsc`). CI verifica explícitamente que `pnpm exec tsc --version` siga siendo `7.x`.
+- **Cobertura en CI:** [`.github/workflows/ci.yml`](.github/workflows/ci.yml) exige en verde `typecheck`, `lint` y `test`, y ejecuta `pnpm run coverage` como paso informativo (`continue-on-error: true`, sin umbrales de fallo) para mostrar el informe de cobertura en los logs de CI.
 
 ## Publicar una versión
 
