@@ -35,6 +35,7 @@ Variables opcionales del daemon:
 | `DOTS_MCP_HOST` | `127.0.0.1` | Dirección de escucha del servidor MCP |
 | `DOTS_MCP_PORT` | `8787` | Puerto del servidor MCP |
 | `DOTS_IPC_PORT` | `8788` | Puerto del IPC local (solo `127.0.0.1`) |
+| `DOTS_MCP_TRUST_LOCAL_TUNNEL` | desactivado | Con `1`, usa `CF-Connecting-IP` de conexiones desde loopback |
 | `DOTS_MCP_TOKEN` | archivo `mcp-token` | Sobrescribe el token público MCP (≥ 24 caracteres) |
 | `DOTS_IPC_TOKEN` | archivo `ipc-token` | Sobrescribe el token IPC local (≥ 24 caracteres) |
 | `DOTS_CONFIG_DIR` | `~/.config/dots-acp` | Carpeta donde se guardan `mcp-token`, `ipc-token` y `subscriptions.json` |
@@ -47,6 +48,10 @@ Variables opcionales del daemon:
 ---
 
 ## 2. Túnel HTTPS con Cloudflare (`cloudflared`)
+
+El daemon MCP admite hasta 16 KiB y 100 campos de cabecera, y hasta 1 MiB de cuerpo por petición. Aplica un plazo de lectura de 10 segundos a las cabeceras y otro de 10 segundos al cuerpo. El daemon admite 30 peticiones por minuto y por IP sin token o con un token inválido. Al superar esa cuota, devuelve `429` con `Retry-After`. Las peticiones con token válido quedan exentas de la cuota por IP y siguen sujetas a los límites de cabeceras y cuerpo.
+
+Si `cloudflared` se ejecuta en el mismo equipo, mantén el origen MCP en loopback y configura `DOTS_MCP_TRUST_LOCAL_TUNNEL=1` en el entorno de `dots-acp serve` para aplicar la cuota a cada IP pública. Habilítalo cuando solo proxies de confianza puedan reenviar tráfico a ese puerto desde loopback. El daemon usa la IP de la conexión para peticiones de otros orígenes y para cabeceras `CF-Connecting-IP` ausentes o inválidas. Con la opción desactivada, todo el tráfico sin autenticar de un túnel local comparte la cuota de su IP de loopback.
 
 ### Opción A — Quick Tunnel (rápido o pruebas)
 
@@ -149,6 +154,18 @@ echo "$(journalctl --user -u dotmuse-tunnel.service -n 200 --no-pager | grep -oE
 |---|---|---|
 | **Navegador + herramientas MCP** (por defecto) | Envía prompts por Playwright y, si detecta `dots-acp serve` en IPC, ejecuta las herramientas del proyecto y `delegate` por MCP (con fallback automático a bloques ```` ```tool ````). | No requiere suscripción a eventos `t3.prompt`. |
 | **MCP Events (`t3.prompt`)** | Vía oficial sin navegador para el Dot: webhooks firmados `t3.prompt` (con `data.toolToken` separado por turno) + respuestas por `t3_reply` + herramientas nativas MCP. | Cuando quieras usar Dot completamente sin automatización de navegador. |
+
+### Rotar el token del conector
+
+Ejecuta el comando con el origen HTTPS actual del túnel, sea fijo o temporal:
+
+```bash
+dots-acp rotate-token https://dotmuse-pc.tudominio.com
+```
+
+Si ejecutas la CLI desde el repositorio, usa `node bin/dots-acp.js rotate-token` con el mismo origen. Usa el mismo `DOTS_CONFIG_DIR` que el daemon. Si el servicio usa `DOTS_MCP_TOKEN`, quita esa variable de su configuración y del entorno de la CLI para pasar a usar el archivo.
+
+El comando reemplaza `mcp-token` de forma atómica con permisos `0600` e imprime la URL nueva. Guárdala como credencial privada. Reinicia el daemon MCP cuando quieras activar el token nuevo e invalidar el anterior. A continuación, actualiza la URL en **Ajustes → Apps y conectores** de ChatGPT y reconecta el conector.
 
 ### Activar MCP Events (`t3.prompt`) en orden
 

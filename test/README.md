@@ -61,7 +61,7 @@ Cuando `DOTS_ACP_FAKE=1` y se define `DOTS_ACP_FAKE_DELAY_MS` (entero en miliseg
 
 Para probar `delegate` y el bucle de herramientas por texto sin navegador, `test/delegate.test.mjs` activa además:
 
-- **`DOTS_ACP_FAKE_AGENT=1`**: Jarvis usa el `agentLoop` real. El primer mensaje de una sesión puede llevar una línea `SCRIPT:[paso, …]` (JSON en una línea), y cada envío posterior de esa sesión responde con el siguiente paso: un texto (puede contener bloques ```` ```tool ````), `"$ECHO"` (devuelve el mensaje recibido) o `{"reply", "delay"?, "echo"?}`. Sin `SCRIPT:`, hace eco como siempre. Un encargo recibe su guion en el texto de `task`.
+- **`DOTS_ACP_FAKE_AGENT=1`**: J.A.R.V.I.S usa el `agentLoop` real. El primer mensaje de una sesión puede llevar una línea `SCRIPT:[paso, …]` (JSON en una línea), y cada envío posterior de esa sesión responde con el siguiente paso: un texto (puede contener bloques ```` ```tool ````), `"$ECHO"` (devuelve el mensaje recibido) o `{"reply", "delay"?, "echo"?}`. Sin `SCRIPT:`, hace eco como siempre. Un encargo recibe su guion en el texto de `task`.
 - **`DOTS_ACP_FAKE_SHARED`** (por defecto `chatgpt,meta`): backends cuya conversación falsa comparten todas las sesiones, como el Dot real, y cuyos turnos se serializan. Con `chatgpt`, Muse tiene una conversación por sesión, como en el navegador.
 
 ## Prueba de humo end-to-end de `delegate` (`test/live/delegate-smoke.mjs`)

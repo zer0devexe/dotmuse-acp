@@ -246,7 +246,7 @@ test("the ACP agent waits for active MCP tool calls and post-tool cooldown befor
 });
 
 for (const configuredBy of ["environment", "config.json"]) {
-  test(`Friday forwards the turn token in MCP Events text (${configuredBy})`, async (t) => {
+  test(`F.R.I.D.A.Y forwards the turn token in MCP Events text (${configuredBy})`, async (t) => {
     const stateDir = fs.mkdtempSync(join(tmpdir(), "dots-mcp-events-"));
     const toolToken = "A".repeat(32);
     if (configuredBy === "config.json") {
