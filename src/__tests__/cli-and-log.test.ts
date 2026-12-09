@@ -149,10 +149,10 @@ test("log writes owner-only log file and swallows filesystem write errors", (t) 
     `import { log } from ${JSON.stringify(logPath)};
      log("hola", 42, { k: 1 });
      log("segunda línea");`,
-    { DOTS_LOG_FILE: file },
+    { DOTS_LOG_FILE: file, DOTS_LOG_FORMAT: undefined },
   );
   assert.equal(ok.status, 0, ok.stderr);
-  assert.match(ok.stderr, /\[dots-acp\] hola 42/);
+  assert.equal(ok.stderr, "[dots-acp] hola 42 { k: 1 }\n[dots-acp] segunda línea\n");
   const content = fs.readFileSync(file, "utf8");
   const lines = content.trim().split("\n");
   assert.equal(lines.length, 2);
@@ -209,4 +209,80 @@ test("secure preview returns full text when DOTS_DEBUG=1", () => {
   const parsed = JSON.parse(res.stdout.trim());
   assert.equal(parsed.DEBUG, true);
   assert.equal(parsed.out, JSON.stringify(long));
+});
+
+test("log redacts credentials, conversations and home paths in both sinks and formats", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dots-redaction-test-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "log");
+  const home = path.join(dir, "private-home");
+  const input = [
+    "env mcp-secret-xxx ipc-secret-xxx",
+    "https://mcp.example/mcp/private-url-token",
+    "/mcp/private-local-token-with-more-characters",
+    "source src/mcp/daemon.ts:559",
+    'data {"toolToken":"private-tool-token","ipcToken":"private-ipc-token","mcpToken":"private-mcp-token"}',
+    "Bearer private-bearer",
+    "Authorization: Basic private-auth",
+    "Cookie: a=private-cookie; b=another-cookie",
+    'headers {"Authorization":"Basic json-auth","Cookie":"a=json-cookie; b=another"}',
+    "https://chatgpt.com/g/workspace/c/conversation-secret?foo=private-query,still-private#private-hash",
+    "https://muse.ai/?chat=thread-1234&foo=query-private",
+    "https://muse.ai/#/thread/abcdefghijk?foo=hash-private",
+    "https://custom.example/custom-route-id",
+    `perfil ${home}/profile`,
+  ].join("\n");
+  for (const logFormat of [undefined, "json"]) {
+    const result = runNode(
+      `import { log, flushLog } from ${JSON.stringify(logPath)};
+       log(${JSON.stringify(input)});
+       await flushLog();`,
+      {
+        HOME: home, USERPROFILE: home, DOTS_LOG_FILE: file, DOTS_LOG_FORMAT: logFormat, DOTS_DEBUG: "1",
+        DOTS_MCP_TOKEN: "mcp-secret-xxx", DOTS_IPC_TOKEN: "ipc-secret-xxx", DOTS_URL: "https://custom.example/",
+      },
+    );
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, "");
+    const saved = fs.readFileSync(file, "utf8");
+    for (const output of [result.stderr, saved]) {
+      const message = logFormat === "json" ? JSON.parse(output).message : output;
+      assert.doesNotMatch(message, /private|secret-xxx|json-auth|json-cookie|another|workspac/);
+      assert.match(message, /chatgpt\.com\/conversa…/);
+      assert.match(message, /muse\.ai\/thread-1…/);
+      assert.match(message, /muse\.ai\/abcdefgh…/);
+      assert.match(message, /custom\.example\/custom-r…/);
+      assert.match(message, /perfil ~\/profile/);
+      assert.match(message, /src\/mcp\/daemon\.ts:559/);
+    }
+    if (logFormat === "json") {
+      assert.equal(saved, result.stderr);
+      assert.equal(saved.trimEnd().split("\n").length, 1);
+      const { timestamp, pid } = JSON.parse(saved);
+      assert.equal(new Date(timestamp).toISOString(), timestamp);
+      assert.ok(Number.isInteger(pid) && pid > 0);
+    }
+    fs.unlinkSync(file);
+  }
+});
+
+test("prompt contents appear only in debug logs after redaction", () => {
+  const prompt = "Bearer hidden-credential " + "a".repeat(90) + " prompt-end";
+  for (const debug of ["0", "1"]) {
+    const result = runNode(
+      `import { logPrompt } from ${JSON.stringify(logPath)};
+       logPrompt("prompt", ${JSON.stringify(prompt)});`,
+      { DOTS_LOG_FILE: "0", DOTS_LOG_FORMAT: undefined, DOTS_DEBUG: debug },
+    );
+    assert.equal(result.status, 0, result.stderr);
+    assert.doesNotMatch(result.stderr, /hidden-credential/);
+    if (debug === "1") {
+      assert.match(result.stderr, /prompt-end/);
+      assert.match(result.stderr, /Bearer <redacted>/);
+    }
+    else {
+      assert.doesNotMatch(result.stderr, /prompt-end/);
+      assert.doesNotMatch(result.stderr, /Bearer/);
+    }
+  }
 });

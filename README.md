@@ -99,7 +99,8 @@ El archivo de configuración se guarda en `~/.config/dots-acp/config.json` (o `%
 | `DOTS_CONTINUATION_MS` | `20000` | Tiempo en ms que se sigue esperando una continuación de la respuesta tras una pausa. |
 | `DOTS_CONVERSATION_URL` | — | URL de una conversación concreta que se abre en lugar de buscar el Dot en la barra lateral. |
 | `DOTS_DATA_DIR` | `~/.config/dots-acp` | Carpeta base de datos, perfiles y log (`%LOCALAPPDATA%\dots-acp` en Windows). |
-| `DOTS_DEBUG` | `0` | `1` habilita logs detallados y `last-prompt.txt` en `~/.config/dots-acp`. |
+| `DOTS_LOG_FORMAT` | texto | `json` escribe un objeto por línea con `timestamp`, `pid` y `message` en stderr y en el archivo de log |
+| `DOTS_DEBUG` | `0` | `1` habilita logs detallados en `~/.config/dots-acp` |
 | `DOTS_DELEGATE_MAX_ACTIVE` | `2` | Máximo de encargos `delegate` simultáneos por chat (hasta `8`). |
 | `DOTS_DELEGATE_TIMEOUT_MS` | `1200000` | Tiempo máximo por encargo `delegate` (20 min). |
 | `DOTS_DOT_NAME` | `Dot` | Nombre visible de Dot; sobrescribe `names.dot` de `config.json`. |
@@ -132,6 +133,8 @@ El archivo de configuración se guarda en `~/.config/dots-acp/config.json` (o `%
 | `DOTS_TURN_TIMEOUT_MS` | `600000` | Tiempo máximo por turno en el daemon MCP (10 min). |
 | `DOTS_URL` | `https://chatgpt.com/` / `https://muse.ai/` | URL base del asistente (Dot / Muse). |
 | `DOTS_USER_AGENT` | — | User-Agent que usa Chromium en modo headless; por defecto el UA normal de un navegador visible. |
+
+El log oculta los tokens MCP, IPC y de herramientas, las cabeceras `Authorization` y `Cookie`, y abrevia las rutas del usuario con `~`. Las URLs de conversaciones se reducen al host y a un prefijo del identificador. Por defecto solo se registra la longitud del prompt. Con `DOTS_DEBUG=1` el log muestra el prompt completo con la misma redacción.
 
 Comandos de barra en el chat: `/goal <objetivo>`, `/goal` (estado) y `/goal clear` (cancelar).
 
