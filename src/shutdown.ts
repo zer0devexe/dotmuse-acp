@@ -65,24 +65,31 @@ export async function withCdpRetry<T>(attempt: (n: number) => Promise<T>, o: Cdp
   }
 }
 
-export type SendResume = { mineBefore?: number; recovering?: boolean };
+export type SendResume = { mineBefore?: number; threadId?: string; recovering?: boolean };
+
+/** What the tab shows after reconnecting: which thread, whether its history finished loading, and copies of our message. */
+export type ThreadSnapshot = { threadId?: string; loaded: boolean; mine: number };
 
 /** Raised when, after a CDP drop, we cannot tell whether the message reached the thread. Never retried. */
 export const UNCERTAIN_SEND = "Estado incierto tras perder CDP: no se puede confirmar si el mensaje llegó al chat; no se reenvía automáticamente.";
 
 /**
  * After reconnecting: true if the message is already in the thread (resume reading), false if it
- * never arrived (safe to send). Throws UNCERTAIN_SEND when the thread cannot be read reliably.
+ * never arrived (safe to send). Only decides when the tab is on the SAME thread as before and its
+ * history finished loading; otherwise (unknown/different thread, still loading, unreadable, fewer
+ * copies than before) throws UNCERTAIN_SEND.
  */
-export async function messageAlreadySent(count: () => Promise<number>, mineBefore: number): Promise<boolean> {
-  let now: number;
-  try { now = await count(); } catch (e) {
+export async function messageAlreadySent(snapshot: () => Promise<ThreadSnapshot>, before: { mineBefore: number; threadId?: string }): Promise<boolean> {
+  let now: ThreadSnapshot;
+  try { now = await snapshot(); } catch (e) {
     if (isCdpDisconnect(e)) throw e;
     throw new Error(UNCERTAIN_SEND, { cause: e });
   }
-  if (now > mineBefore) return true;
-  if (now === mineBefore) return false;
-  throw new Error(UNCERTAIN_SEND); // fewer copies than before: history not fully loaded, cannot decide
+  if (!before.threadId || now.threadId !== before.threadId) throw new Error(UNCERTAIN_SEND); // unknown or different thread
+  if (!now.loaded) throw new Error(UNCERTAIN_SEND); // history still loading: an equal count proves nothing
+  if (now.mine > before.mineBefore) return true;
+  if (now.mine === before.mineBefore) return false;
+  throw new Error(UNCERTAIN_SEND); // fewer copies than before: cannot decide
 }
 
 /**

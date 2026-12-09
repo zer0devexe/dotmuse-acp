@@ -1085,6 +1085,12 @@ async function focusComposer(page: Page, composer: ReturnType<Page["locator"]>):
   await composer.focus({ timeout: 3_000 });
 }
 
+/** Stable id of the conversation the tab shows (its URL path), or undefined if it is not a conversation. */
+function threadIdOf(url: string): string | undefined {
+  if (!isConversationUrl(url, CHATGPT_URL)) return undefined;
+  return new URL(url).pathname.replace(/\/+$/, "");
+}
+
 /** How many of the user's own messages contain `sent`. */
 async function countMine(page: Page, sent: string): Promise<number> {
   return page.evaluate(
@@ -1159,11 +1165,12 @@ async function sendAndStreamNow(
   // only messages that appear after we send are part of this turn.
   let prevCount = -1;
   let zeroCount = 0;
+  let historyLoaded = false; // count settled (or stayed empty); false if we gave up waiting
   for (let i = 0; i < 15; i++) {
     if (signal.aborted) return "cancelled";
     const n = await page.locator(selectors.assistantMessage).count();
-    if (n === prevCount && n > 0) break;
-    if (n === 0 && ++zeroCount >= 3) break;
+    if (n === prevCount && n > 0) { historyLoaded = true; break; }
+    if (n === 0 && ++zeroCount >= 3) { historyLoaded = true; break; }
     if (n > 0) zeroCount = 0;
     prevCount = n;
     await page.waitForTimeout(pollIntervalMs);
@@ -1177,7 +1184,10 @@ async function sendAndStreamNow(
   const resume = sendOpts?.resume;
   let alreadySent = false;
   if (resume?.recovering && resume.mineBefore !== undefined) {
-    alreadySent = await messageAlreadySent(() => countMine(page, text), resume.mineBefore);
+    alreadySent = await messageAlreadySent(
+      async () => ({ threadId: threadIdOf(page.url()), loaded: historyLoaded, mine: await countMine(page, text) }),
+      { mineBefore: resume.mineBefore, threadId: resume.threadId },
+    );
     if (alreadySent) {
       // Replies already under our message belong to this turn: do not treat them as history.
       for (const m of await repliesAfter(page, text)) seen.delete(m.id);
@@ -1233,10 +1243,12 @@ async function sendAndStreamNow(
     }
     return false;
   };
-  if (!alreadySent && resume) resume.mineBefore = mineBefore;
+  if (!alreadySent && resume) { resume.mineBefore = mineBefore; resume.threadId = threadIdOf(page.url()); }
   if (!alreadySent && (!(await typeAndSend(mineBefore)) || !(await waitForSent(mineBefore, "El mensaje no apareció en el chat del Dot.")))) {
     return "cancelled";
   }
+  // A new chat only gets its conversation URL once the message lands: record the thread it went to.
+  if (!alreadySent && resume) resume.threadId = threadIdOf(page.url());
 
   const responseTimeoutMs = opts?.responseTimeoutMs ?? parseMs(process.env.DOTS_TIMEOUT_MS, RESPONSE_TIMEOUT_MS);
   let deadline = Date.now() + responseTimeoutMs;

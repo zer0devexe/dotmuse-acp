@@ -100,11 +100,12 @@ test("CDP drop after the message was sent: resumes reading in the same thread wi
   const out: string[] = [];
   const res = await sendWithCdpRetry(new AbortController().signal, (c) => out.push(c), async (delta, n, resume) => {
     const before = mine;
-    if (resume.recovering && resume.mineBefore !== undefined && await messageAlreadySent(async () => mine, resume.mineBefore)) {
+    if (resume.recovering && resume.mineBefore !== undefined && await messageAlreadySent(async () => ({ threadId: "/c/t1", loaded: true, mine }), { mineBefore: resume.mineBefore, threadId: resume.threadId })) {
       delta("Hola, "); delta("mundo"); // reading resumes from the DOM: text already forwarded is not repeated
       return "end_turn";
     }
     resume.mineBefore = before;
+    resume.threadId = "/c/t1";
     sends.push(n);
     mine++; // message reached the thread
     delta("Hola, ");
@@ -119,8 +120,9 @@ test("CDP drop before the message reached the thread: resends once", async () =>
   let mine = 0;
   const sends: number[] = [];
   const res = await sendWithCdpRetry(new AbortController().signal, () => {}, async (_d, n, resume) => {
-    if (resume.recovering && resume.mineBefore !== undefined && await messageAlreadySent(async () => mine, resume.mineBefore)) return "end_turn";
+    if (resume.recovering && resume.mineBefore !== undefined && await messageAlreadySent(async () => ({ threadId: "/c/t1", loaded: true, mine }), { mineBefore: resume.mineBefore, threadId: resume.threadId })) return "end_turn";
     resume.mineBefore = mine;
+    resume.threadId = "/c/t1";
     sends.push(n);
     if (n === 1) throw new Error("Target closed");
     mine++;
@@ -131,13 +133,41 @@ test("CDP drop before the message reached the thread: resends once", async () =>
 });
 
 test("messageAlreadySent reports an uncertain state instead of guessing", async () => {
-  assert.equal(await messageAlreadySent(async () => 2, 1), true);
-  assert.equal(await messageAlreadySent(async () => 1, 1), false);
-  await assert.rejects(messageAlreadySent(async () => 0, 1), (e: Error) => e.message === UNCERTAIN_SEND);
-  await assert.rejects(messageAlreadySent(async () => { throw new Error("selector roto"); }, 1), (e: Error) => e.message === UNCERTAIN_SEND);
-  await assert.rejects(messageAlreadySent(async () => { throw new Error("Target closed"); }, 1), /Target closed/);
+  const before = { mineBefore: 1, threadId: "/c/t1" };
+  const snap = (mine: number, o: { threadId?: string; loaded?: boolean } = {}) => async () => ({ threadId: "threadId" in o ? o.threadId : "/c/t1", loaded: o.loaded ?? true, mine });
+  const uncertain = (e: Error) => e.message === UNCERTAIN_SEND;
+  // Same thread, history loaded: the count decides.
+  assert.equal(await messageAlreadySent(snap(2), before), true);
+  assert.equal(await messageAlreadySent(snap(1), before), false);
+  await assert.rejects(messageAlreadySent(snap(0), before), uncertain);
+  // Different or unknown thread: never resend, even if the count matches.
+  await assert.rejects(messageAlreadySent(snap(1, { threadId: "/c/otro" }), before), uncertain);
+  await assert.rejects(messageAlreadySent(snap(1, { threadId: undefined }), before), uncertain);
+  await assert.rejects(messageAlreadySent(snap(1), { mineBefore: 1 }), uncertain);
+  // History still loading: an equal (or higher) count is not proof.
+  await assert.rejects(messageAlreadySent(snap(1, { loaded: false }), before), uncertain);
+  await assert.rejects(messageAlreadySent(snap(2, { loaded: false }), before), uncertain);
+  await assert.rejects(messageAlreadySent(async () => { throw new Error("selector roto"); }, before), uncertain);
+  await assert.rejects(messageAlreadySent(async () => { throw new Error("Target closed"); }, before), /Target closed/);
   // An uncertain state is never retried (no automatic resend).
   let calls = 0;
   await assert.rejects(sendWithCdpRetry(new AbortController().signal, () => {}, async () => { calls++; throw new Error(UNCERTAIN_SEND); }, { sleep: instant }));
   assert.equal(calls, 1);
 });
+
+for (const [name, after] of [
+  ["a different thread", { threadId: "/c/otro", loaded: true }],
+  ["history still loading", { threadId: "/c/t1", loaded: false }],
+] as const) {
+  test(`CDP drop, reconnected to ${name}: UNCERTAIN_SEND without resending`, async () => {
+    const sends: number[] = [];
+    await assert.rejects(sendWithCdpRetry(new AbortController().signal, () => {}, async (_d, n, resume) => {
+      if (resume.recovering && resume.mineBefore !== undefined && await messageAlreadySent(async () => ({ ...after, mine: 0 }), { mineBefore: resume.mineBefore, threadId: resume.threadId })) return "end_turn";
+      resume.mineBefore = 0;
+      resume.threadId = "/c/t1";
+      sends.push(n);
+      throw new Error("Target closed");
+    }, { sleep: instant, onRetry: () => {} }), (e: Error) => e.message === UNCERTAIN_SEND);
+    assert.deepEqual(sends, [1]);
+  });
+}
