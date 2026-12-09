@@ -728,17 +728,27 @@ async function tryNewChatShortcut(page: Page, beforeUrl: string, beforeMsgs: num
   } catch {
     return false;
   }
-  const deadline = Date.now() + newChatSettleMs;
+  let deadline = Date.now() + newChatSettleMs;
+  let moved = false;
   while (Date.now() < deadline) {
     const url = page.url();
-    if (url !== beforeUrl && isConversationUrl(url, CHATGPT_URL)) return true;
-    if ((await countConversationMessages(page)) === 0) {
-      await page.waitForSelector(selectors.composer, { timeout: 15_000 }).catch(() => {});
-      return true;
+    if ((url !== beforeUrl && isConversationUrl(url, CHATGPT_URL)) || (await countConversationMessages(page)) === 0) {
+      moved = true;
+      break;
     }
     await page.waitForTimeout(100);
   }
-  return false;
+  if (!moved) return false;
+  // Fail closed: the new chat must show its composer and stay empty for the whole settle time
+  // (a transient zero count while the old history loads is not a new chat).
+  const composer = await page.waitForSelector(selectors.composer, { timeout: 15_000 }).then(() => true, () => false);
+  if (!composer) return false;
+  deadline = Date.now() + newChatSettleMs;
+  do {
+    if ((await countConversationMessages(page)) > 0) return false;
+    await page.waitForTimeout(100);
+  } while (Date.now() < deadline);
+  return true;
 }
 
 /**

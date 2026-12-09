@@ -717,3 +717,24 @@ test("Muse falls back to the new-chat keyboard shortcut when no button is visibl
   assert.equal(url, "https://muse.ai/c/from-key");
   assert.deepEqual(keys, [selectorsFor("meta").newChatShortcut]);
 });
+
+test("Muse rejects the keyboard shortcut when the old history reappears after loading", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-key-reload-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const browser = createFakeBrowser({
+    backend: "meta", hasNewChatButton: false, initialMessages: 3,
+    // The count drops to zero while the page re-renders, then the same old history comes back.
+    onKey: (state) => { state.messages = 0; setTimeout(() => { state.messages = 3; }, 10); },
+  });
+  const muse = createBackend("meta", {
+    dataDir: root, profileDir: path.join(root, "meta-profile"), newChatSettleMs: 60, lockPollMs: 5,
+    getContext: async () => browser.ctx,
+    sendRaw: async (_page, _text, onDelta) => { onDelta("ok"); return "end_turn"; },
+  });
+  let isolated: boolean | undefined;
+  await muse.runTurn("sess-key-reload", new AbortController().signal, async (conv) => {
+    isolated = conv.isolated;
+    return "end_turn";
+  });
+  assert.equal(isolated, false, "a transient empty count must not be taken as a new chat");
+});
