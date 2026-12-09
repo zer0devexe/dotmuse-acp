@@ -549,6 +549,8 @@ export type BackendOptions = {
   getContext?: () => Promise<BrowserContext>;
   sendRaw?: (page: Page, text: string, onDelta: (chunk: string) => void, signal: AbortSignal, opts?: SendOptions) => Promise<"end_turn" | "cancelled">;
   newChatSettleMs?: number;
+  /** How long to wait for the new-chat button to render after the composer is ready (UI hydration). */
+  newChatButtonWaitMs?: number;
   /**
    * Opt-in: a URL that opens a blank new chat, tried when no new-chat button is found
    * (DOTS_MUSE_NEW_CHAT_URL for Muse, e.g. "https://muse.ai/" if its home page is always a fresh chat).
@@ -604,6 +606,8 @@ const PINNED_URL = opts?.pinnedUrl !== undefined
 const TURN_LOCK_FILE = path.join(PROFILE_DIR, TURN_LOCK_FILE_NAME);
 const supportsNewChat = Boolean(selectors.newChatButton) && !PINNED_URL;
 const newChatSettleMs = opts?.newChatSettleMs ?? 4_000;
+// Muse renders the side panel (and its "+") ~1 s after the composer: checking once right away misses it.
+const newChatButtonWaitMs = opts?.newChatButtonWaitMs ?? parseMs(process.env.DOTS_NEW_CHAT_WAIT_MS, 8_000);
 const newChatUrl = opts?.newChatUrl !== undefined ? opts.newChatUrl : (IS_META ? process.env.DOTS_MUSE_NEW_CHAT_URL?.trim() || "" : "");
 
 const CDP_PORT = (kind === BACKEND && Number(process.env.DOTS_CDP_PORT)) || (IS_META ? 9334 : 9333);
@@ -692,9 +696,49 @@ async function countConversationMessagesStrict(page: Page): Promise<number | nul
   }
 }
 
+/** One-line diagnostic of what the page shows when the new-chat button cannot be found. */
+async function describeNewChatState(page: Page, exact: string): Promise<string> {
+  const vp = page.viewportSize?.();
+  const count = async (sel: string) => sel ? await page.locator(sel.replace(/:visible$/, "")).count().catch(() => -1) : -1;
+  const inner = await page.evaluate?.(() => `${innerWidth}x${innerHeight}`).catch(() => "?") ?? "?";
+  let where = "?";
+  try {
+    const u = new URL(page.url());
+    where = `${u.origin} ruta=${isConversationUrl(u.href, CHATGPT_URL) ? "conversación" : u.pathname === "/" ? "inicio" : "otra"}`;
+  } catch {}
+  return `origen=${where} viewport=${vp ? `${vp.width}x${vp.height}` : inner} ` +
+    `exacto_en_dom=${await count(exact)} toggle_visible=${selectors.sidebarToggle ? await page.locator(selectors.sidebarToggle).first().isVisible().catch(() => false) : "n/a"}`;
+}
+
+/** Resolves with `p`, or with false as soon as `signal` aborts (the underlying wait is abandoned). */
+function untilAborted(p: Promise<boolean>, signal?: AbortSignal): Promise<boolean> {
+  if (!signal) return p;
+  if (signal.aborted) return Promise.resolve(false);
+  let onAbort!: () => void;
+  const aborted = new Promise<boolean>((r) => { onAbort = () => r(false); signal.addEventListener("abort", onAbort, { once: true }); });
+  return Promise.race([p, aborted]).finally(() => signal.removeEventListener("abort", onAbort));
+}
+
+/** Waits `ms` but resolves at once when `signal` aborts. */
+function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal?.addEventListener("abort", done, { once: true });
+  });
+}
+
+const CANCELLED = { ok: false, reason: "cancelled" } as const;
+
 /** Tries to start a brand-new isolated chat in `page` (e.g. Muse side chat). */
-async function tryStartNewChat(page: Page): Promise<{ ok: boolean; reason?: string }> {
+async function tryStartNewChat(page: Page, signal?: AbortSignal): Promise<{ ok: boolean; reason?: string }> {
   if (!selectors.newChatButton && !newChatUrl) return { ok: false, reason: "unsupported" };
+  if (signal?.aborted) return CANCELLED;
   const beforeUrl = page.url();
   const beforeMsgs = await countConversationMessages(page);
 
@@ -709,20 +753,32 @@ async function tryStartNewChat(page: Page): Promise<{ ok: boolean; reason?: stri
     return selectors.newChatButton && await btn.isVisible().catch(() => false) ? btn : null;
   };
   let newChatBtn = await pick();
+  // The button appears after hydration, not with the composer: poll for it before giving up.
+  if (!newChatBtn && selectors.newChatButton) {
+    const deadline = Date.now() + newChatButtonWaitMs;
+    while (!signal?.aborted && !(newChatBtn = await pick()) && Date.now() < deadline) await abortableDelay(150, signal);
+  }
+  if (signal?.aborted) return CANCELLED;
   if (!newChatBtn && selectors.newChatButton && selectors.sidebarToggle) {
     const toggle = page.locator(selectors.sidebarToggle).first();
-    if (await toggle.isVisible().catch(() => false)) {
+    // Re-check after the visibility read: a cancel during that await must not still click.
+    if (await toggle.isVisible().catch(() => false) && !signal?.aborted) {
       await toggle.click({ timeout: 2_000 }).catch(() => {});
       const deadline = Date.now() + 2_000;
-      while (!(newChatBtn = await pick()) && Date.now() < deadline) await page.waitForTimeout(100);
+      while (!signal?.aborted && !(newChatBtn = await pick()) && Date.now() < deadline) await abortableDelay(100, signal);
     }
   }
+  if (signal?.aborted) return CANCELLED;
   const visible = Boolean(newChatBtn);
   if (!visible) {
-    if (await tryNewChatShortcut(page, beforeUrl, beforeMsgs)) return { ok: true };
+    log(`botón de chat nuevo no visible tras ${newChatButtonWaitMs} ms: ${await describeNewChatState(page, exact)}`);
+    if (signal?.aborted) return CANCELLED;
+    if (await tryNewChatShortcut(page, beforeUrl, beforeMsgs, signal)) return { ok: true };
+    if (signal?.aborted) return CANCELLED;
     return newChatUrl ? openNewChatUrl(page) : { ok: false, reason: "no_button" };
   }
 
+  if (signal?.aborted) return CANCELLED;
   try {
     await newChatBtn!.click({ timeout: 5_000 });
   } catch {
@@ -731,39 +787,42 @@ async function tryStartNewChat(page: Page): Promise<{ ok: boolean; reason?: stri
   // Some "+" buttons open a create menu (chat, note, task...) first.
   if (selectors.newChatMenuItem) {
     const item = page.locator(selectors.newChatMenuItem).first();
-    if (await item.waitFor({ state: "visible", timeout: 1_500 }).then(() => true, () => false)) {
+    if (await item.waitFor({ state: "visible", timeout: 1_500 }).then(() => true, () => false) && !signal?.aborted) {
       await item.click({ timeout: 3_000 }).catch(() => {});
     }
   }
 
   // Same strict check as the shortcut: a visible button does not prove the chat is independent.
-  return (await confirmIsolatedChat(page, beforeUrl)) ? { ok: true } : { ok: false, reason: "unchanged" };
+  if (await confirmIsolatedChat(page, beforeUrl, signal)) return { ok: true };
+  return signal?.aborted ? CANCELLED : { ok: false, reason: "unchanged" };
 }
 
 /**
  * Fallback when no button is visible: press `selectors.newChatShortcut` and accept it only if the
  * page visibly moved to a new chat (new conversation URL, or a non-empty chat emptied).
  */
-async function tryNewChatShortcut(page: Page, beforeUrl: string, beforeMsgs: number): Promise<boolean> {
+async function tryNewChatShortcut(page: Page, beforeUrl: string, beforeMsgs: number, signal?: AbortSignal): Promise<boolean> {
   const key = (selectors as { newChatShortcut?: string }).newChatShortcut;
-  if (!key || beforeMsgs === 0) return false; // an empty page gives nothing to verify against
+  if (!key || beforeMsgs === 0 || signal?.aborted) return false; // an empty page gives nothing to verify against
   try {
     await page.locator(selectors.composer).first().click({ timeout: 2_000 }).catch(() => {});
+    if (signal?.aborted) return false;
     await page.keyboard.press(key);
   } catch {
     return false;
   }
-  return confirmIsolatedChat(page, beforeUrl);
+  return confirmIsolatedChat(page, beforeUrl, signal);
 }
 
 /**
  * Accepts the page as a brand-new chat only if it moved (new conversation URL or an empty history),
  * shows its composer and stays readable and empty for the whole settle time (fail closed).
  */
-async function confirmIsolatedChat(page: Page, beforeUrl: string): Promise<boolean> {
+async function confirmIsolatedChat(page: Page, beforeUrl: string, signal?: AbortSignal): Promise<boolean> {
   let deadline = Date.now() + newChatSettleMs;
   let moved = false;
   while (Date.now() < deadline) {
+    if (signal?.aborted) return false;
     const url = page.url();
     if (url !== beforeUrl && isConversationUrl(url, CHATGPT_URL)) {
       moved = true;
@@ -775,18 +834,19 @@ async function confirmIsolatedChat(page: Page, beforeUrl: string): Promise<boole
       moved = true;
       break;
     }
-    await page.waitForTimeout(100);
+    await abortableDelay(100, signal);
   }
-  if (!moved) return false;
+  if (!moved || signal?.aborted) return false;
   // Fail closed: the new chat must show its composer and stay empty for the whole settle time
   // (a transient zero count while the old history loads is not a new chat).
-  const composer = await page.waitForSelector(selectors.composer, { timeout: 15_000 }).then(() => true, () => false);
-  if (!composer) return false;
+  const composer = await untilAborted(page.waitForSelector(selectors.composer, { timeout: 15_000 }).then(() => true, () => false), signal);
+  if (!composer || signal?.aborted) return false;
   deadline = Date.now() + newChatSettleMs;
   do {
-    if ((await countConversationMessagesStrict(page)) !== 0) return false;
-    await page.waitForTimeout(100);
+    if (signal?.aborted || (await countConversationMessagesStrict(page)) !== 0) return false;
+    await abortableDelay(100, signal);
   } while (Date.now() < deadline);
+  if (signal?.aborted) return false;
   // Last check when the wait closes: still readable and still empty.
   return (await countConversationMessagesStrict(page)) === 0;
 }
@@ -899,7 +959,12 @@ async function openSessionConversation(sessionId: string, signal?: AbortSignal):
       throw e;
     }
 
-    const started = await tryStartNewChat(page);
+    const started = await tryStartNewChat(page, signal);
+    if (started.reason === "cancelled") {
+      // Cancelled mid-wait: no click, no fallback; free the tab for the next turn.
+      claimedPages.delete(page);
+      return null;
+    }
     if (started.ok) {
       const url = page.url();
       const entry: SessionEntry = { page, isolated: true, urlSaved: false };
