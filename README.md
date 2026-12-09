@@ -20,6 +20,14 @@ Usa tus asistentes de **ChatGPT Dot** (`chatgpt.com/dots`) y **Muse** (`muse.ai`
 
 ---
 
+## Diagnóstico local
+
+Ejecuta `dots-acp doctor` para comprobar Node.js, el ejecutable de Chromium, el acceso CDP de Dot y Muse, el IPC del daemon MCP, el archivo `mcp-token`, las suscripciones caducadas en disco y el tamaño del log.
+
+El comando lee el estado local sin crear archivos, iniciar procesos ni limpiar suscripciones. Un navegador cerrado aparece como CDP inaccesible, incluso si Chromium está instalado. La presencia del almacén de cookies indica que el perfil se ha inicializado. Para confirmar que la sesión sigue vigente, abre el perfil con `dots-acp login` o `muse-acp login`. En Windows, el diagnóstico comprueba el archivo del token sin validar su ACL.
+
+Usa `dots-acp doctor --json` para obtener un objeto con `ok` y `checks`. Cada comprobación tiene `id`, `status` (`OK` o `FALLO`), `detail` y, si falla, `advice`. El comando devuelve 0 si pasan todas las comprobaciones, 1 si alguna falla y 2 si recibe argumentos inválidos.
+
 ## Instalación e inicio rápido
 
 Requiere **Node.js 20.19+, 22.13+ o 24+** (el runtime funciona en Node 20+, pero desarrollo y `pnpm run lint` con ESLint 10 exigen `^20.19.0 || ^22.13.0 || >=24`) y **[pnpm](https://pnpm.io)** (`corepack enable`). En Windows, consulta además [`docs/windows.md`](docs/windows.md).
@@ -89,9 +97,9 @@ El archivo de configuración se guarda en `~/.config/dots-acp/config.json` (o `%
 | `DOTS_TIMEOUT_MS` | `300000` | Tiempo máximo de espera por respuesta (5 min) |
 | `DOTS_CDP_PORT` | `9333` / `9334` | Puerto CDP local del navegador compartido (Dot / Muse) |
 | `DOTS_LOG_FORMAT` | texto | `json` escribe un objeto por línea con `timestamp`, `pid` y `message` en stderr y en el archivo de log |
-| `DOTS_DEBUG` | `0` | `1` habilita logs detallados y `last-prompt.txt` en `~/.config/dots-acp` |
+| `DOTS_DEBUG` | `0` | `1` habilita logs detallados en `~/.config/dots-acp` |
 
-El log oculta los tokens MCP, IPC y de herramientas, las cabeceras `Authorization` y `Cookie`, y abrevia las rutas del usuario con `~`. Las URLs de conversaciones se reducen al host y a un prefijo del identificador. Los prompts se previsualizan con hasta 40 caracteres por defecto. Con `DOTS_DEBUG=1` el log muestra el prompt completo con la misma redacción y el archivo de diagnóstico `last-prompt.txt` guarda el prompt original.
+El log oculta los tokens MCP, IPC y de herramientas, las cabeceras `Authorization` y `Cookie`, y abrevia las rutas del usuario con `~`. Las URLs de conversaciones se reducen al host y a un prefijo del identificador. Por defecto solo se registra la longitud del prompt. Con `DOTS_DEBUG=1` el log muestra el prompt completo con la misma redacción.
 
 Comandos de barra en el chat: `/goal <objetivo>`, `/goal` (estado) y `/goal clear` (cancelar).
 

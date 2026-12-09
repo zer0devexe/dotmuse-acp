@@ -266,7 +266,7 @@ test("log redacts credentials, conversations and home paths in both sinks and fo
   }
 });
 
-test("prompt previews truncate after redaction unless debug is enabled", () => {
+test("prompt contents appear only in debug logs after redaction", () => {
   const prompt = "Bearer hidden-credential " + "a".repeat(90) + " prompt-end";
   for (const debug of ["0", "1"]) {
     const result = runNode(
@@ -275,12 +275,14 @@ test("prompt previews truncate after redaction unless debug is enabled", () => {
       { DOTS_LOG_FILE: "0", DOTS_LOG_FORMAT: undefined, DOTS_DEBUG: debug },
     );
     assert.equal(result.status, 0, result.stderr);
-    assert.match(result.stderr, /Bearer <redacted>/);
     assert.doesNotMatch(result.stderr, /hidden-credential/);
-    if (debug === "1") assert.match(result.stderr, /prompt-end/);
+    if (debug === "1") {
+      assert.match(result.stderr, /prompt-end/);
+      assert.match(result.stderr, /Bearer <redacted>/);
+    }
     else {
       assert.doesNotMatch(result.stderr, /prompt-end/);
-      assert.match(result.stderr, /… \(\+\d+\)/);
+      assert.doesNotMatch(result.stderr, /Bearer/);
     }
   }
 });

@@ -114,8 +114,7 @@ async function mcpTurn(sessionId: string, text: string, onChunk: (t: string) => 
   return "end_turn";
 }
 import { log, logPrompt, redactLog } from "./log.js";
-import { DEBUG, ensurePrivateDir, writePrivateFile } from "./secure.js";
-import nodePath from "node:path";
+import { DEBUG } from "./secure.js";
 import { DATA_DIR } from "./paths.js";
 import { StringDecoder } from "node:string_decoder";
 import { BACKEND, type Backend } from "./selectors.js";
@@ -800,11 +799,6 @@ export async function runAgent(shutdown = new AbortController().signal) {
         .map((b: any) => (b.type === "text" ? b.text : b.type === "resource_link" ? b.uri : ""))
         .filter(Boolean).join("\n\n");
       const text = toDotText(rawText);
-      // DOTS_DEBUG=1: keep the last raw prompt (0600) for debugging what the client actually sends.
-      if (DEBUG) try {
-        ensurePrivateDir(DATA_DIR);
-        writePrivateFile(nodePath.join(DATA_DIR, "last-prompt.txt"), JSON.stringify(params.prompt, null, 1));
-      } catch {}
       logPrompt(`prompt: ${rawText.length} caracteres recibidos -> ${text.length} enviados`, text);
       const run = s.busy.then(async () => { try {
         if (requestSignal.aborted || shutdown.aborted) return { stopReason: "cancelled" as const };

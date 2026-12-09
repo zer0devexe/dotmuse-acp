@@ -10,6 +10,7 @@ El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y e
 
 - **Logs estructurados:** `DOTS_LOG_FORMAT=json` emite un objeto JSON por línea en stderr y en el archivo de log.
 
+- **`dots-acp doctor [--json]`:** comprueba Node.js, Chromium y CDP, perfiles de Dot y Muse, IPC del daemon, permisos del token MCP, suscripciones caducadas y tamaño del log sin modificar el estado local.
 - Prueba de humo ACP en CI con el SDK sobre stdio y un navegador simulado. Cubre el cambio entre F.R.I.D.A.Y y J.A.R.V.I.S, el streaming, los permisos de herramientas, la cancelación y el cierre.
 - **`data.toolToken` en eventos `t3.prompt`:** el token de herramientas por turno se envía en el campo `data.toolToken` del payload del evento MCP en lugar de incrustarlo en el texto del prompt.
 - **Mensaje de diagnóstico claro ante suscripción `t3.prompt` caducada:** el daemon descarta suscripciones caducadas (sin reactivarlas a ciegas) e indica cómo comprobar daemon/túnel y reconectar o resuscribir el conector MCP en ChatGPT.
@@ -23,7 +24,7 @@ El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y e
 
 ### Cambiado
 
-- **Redacción de logs:** se ocultan credenciales, se abrevian las rutas del usuario y las URLs de chat se reducen al host y un prefijo del identificador. Los prompts se previsualizan con hasta 40 caracteres salvo con `DOTS_DEBUG=1`.
+- **Redacción de logs:** se ocultan credenciales, se abrevian las rutas del usuario y las URLs de chat se reducen al host y un prefijo del identificador. Por defecto solo se registra la longitud del prompt.
 
 - **Navegador oculto (`headless`) por defecto (`DOTS_HEADLESS=1`):** Chromium se lanza en segundo plano con un `User-Agent` estándar (configurable con `DOTS_USER_AGENT`) para evitar bloqueos de Cloudflare sin robar foco ni ratón; pasa `DOTS_HEADLESS=0` si prefieres ventana visible.
 - **Aviso en `dots-acp login` con navegador compartido oculto:** avisa al usuario si el perfil ya está abierto en modo headless/oculto para que cierre sesiones activas antes de iniciar sesión.

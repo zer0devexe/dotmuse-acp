@@ -2,10 +2,10 @@ import fs from "node:fs";
 import { homedir } from "node:os";
 import { format } from "node:util";
 import { LOG_FILE } from "./paths.js";
-import { chmodQuiet, escapeRegExp, preview } from "./secure.js";
+import { chmodQuiet, escapeRegExp, DEBUG, preview } from "./secure.js";
 import { acquireFileLock, isConversationUrl } from "./sessions.js";
 
-const MAX_LOG_BYTES = 5 * 1024 * 1024;
+export const MAX_LOG_BYTES = 5 * 1024 * 1024;
 
 const REDACTED = "<redacted>";
 const CHAT_ROUTE = /\/(?:c|chats?|threads?|conversations?|share)\/([^/]+)/i;
@@ -59,7 +59,7 @@ export function redactLog(message: string): string {
 }
 
 export function logPrompt(summary: string, prompt: string) {
-  log(`${summary}: ${preview(redactLog(prompt))}`);
+  log(DEBUG ? `${summary}: ${preview(redactLog(prompt))}` : summary);
 }
 
 export function createFileLogger(file: string, maxBytes = MAX_LOG_BYTES) {

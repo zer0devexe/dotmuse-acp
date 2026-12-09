@@ -15,7 +15,7 @@ export { CONFIG_DIR };
 export const IPC_PORT = Number(process.env.DOTS_IPC_PORT ?? 8788);
 const DEFAULT_TTL_MS = 24 * 3600_000;
 const MIN_TTL_MS = 60_000;
-const MIN_MCP_TOKEN_LENGTH = 24;
+export const MIN_MCP_TOKEN_LENGTH = 24;
 const MAX_MCP_BODY_BYTES = 1 << 20;
 const MAX_MCP_HEADER_BYTES = 16 << 10;
 const MAX_MCP_HEADERS = 100;
@@ -449,6 +449,10 @@ export class Daemon {
 
   /** IPC: POST /prompt {sessionId, turnId, text} -> NDJSON stream of {text, done} or {error}. */
   private async handleIpc(req: http.IncomingMessage, res: http.ServerResponse) {
+    if (req.method === "GET" && req.url === "/health") {
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true }));
+      return;
+    }
     const auth = req.headers.authorization ?? "";
     if (!auth.startsWith("Bearer ") || !safeEqual(auth.slice(7), this.ipcToken)) { res.writeHead(401).end(); return; }
     if (req.method === "GET" && req.url === "/status") {
