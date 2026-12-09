@@ -100,6 +100,8 @@ El archivo de configuración se guarda en `~/.config/dots-acp/config.json` (o `%
 | `DOTS_CONVERSATION_URL` | — | URL de una conversación concreta que se abre en lugar de buscar el Dot en la barra lateral. |
 | `DOTS_DATA_DIR` | `~/.config/dots-acp` | Carpeta base de datos, perfiles y log (`%LOCALAPPDATA%\dots-acp` en Windows). |
 | `DOTS_LOG_FORMAT` | texto | `json` escribe un objeto por línea con `timestamp`, `pid` y `message` en stderr y en el archivo de log |
+| `DOTS_CDP_RETRIES` | `3` | Número máximo de reintentos tras perder la conexión CDP. |
+| `DOTS_SHUTDOWN_TIMEOUT_MS` | `10000` | Tiempo máximo en milisegundos para terminar los turnos durante el apagado. |
 | `DOTS_DEBUG` | `0` | `1` habilita logs detallados en `~/.config/dots-acp` |
 | `DOTS_DELEGATE_MAX_ACTIVE` | `2` | Máximo de encargos `delegate` simultáneos por chat (hasta `8`). |
 | `DOTS_DELEGATE_TIMEOUT_MS` | `1200000` | Tiempo máximo por encargo `delegate` (20 min). |
