@@ -372,16 +372,23 @@ export async function agentLoop(
   let prevReply = "";
   for (let step = 0; ; step++) {
     if (signal.aborted) return "cancelled";
-    let reply = "";
+    let streamedReply = "";
+    let finalReply: string | undefined;
     opts?.onStep?.();
     const streamProse = toolProseStream(onChunk);
-    const reason = await turn(msg, (c) => { reply += c; streamProse(c); });
-    if (step === 0 && (reason === "end_turn" || reply.length > 0)) {
+    const reason = await turn(msg, (chunk) => {
+      streamedReply += chunk;
+      streamProse(chunk);
+    }, {
+      onFinalReply: (reply) => { finalReply = reply; },
+    });
+    if (step === 0 && (reason === "end_turn" || streamedReply.length > 0)) {
       s.primed.add(assistantId);
       opts?.onFirstStepSent?.();
     }
     if (reason === "cancelled" || signal.aborted) return "cancelled";
     streamProse("", true);
+    const reply = finalReply ?? streamedReply;
     if (step > 0 && reply.trim() && reply.trim() === prevReply) {
       // The page handed back the previous message again (no new reply): don't re-run its tools.
       onChunk("\n\n[dots-acp] Error: el asistente no respondió a los resultados de las herramientas (se recibió de nuevo el mensaje anterior). Vuelve a intentarlo.");

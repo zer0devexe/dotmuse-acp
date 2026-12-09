@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { BrowserContext, Page } from "playwright";
+import { agentLoop, type Session } from "../agent.js";
 import { createBackend, looksLikePendingReply, parseMs } from "../browser.js";
 import { selectorsFor } from "../selectors.js";
 import { Daemon } from "../mcp/daemon.js";
@@ -697,4 +698,47 @@ test("flushes a complete correction when the DOM rewrites text already streamed"
   );
   assert.equal(reason, "end_turn");
   assert.deepEqual(chunks, ["Consulta README para los pasos.", `\n\n${finalReply}`]);
+});
+
+test("agentLoop skips a provisional tool call withdrawn by a DOM rewrite", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-withdrawn-tool-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const fake = createStreamableFakeBrowser();
+  const dot = quickBackend(fake, root);
+  const provisionalReply = 'Voy a escribir el archivo.\n{"name":"write_file","path":"withdrawn.txt","content":"provisional"}';
+  const finalReply = "El archivo queda como está.";
+  fake.onSent(() => {
+    if (fake.userCount() === 1) fake.pushAssistant("reply", provisionalReply);
+    else fake.pushAssistant("unexpected-follow-up", "Listo.");
+  });
+  const signal = new AbortController().signal;
+  const session: Session = {
+    assistant: "dot", busy: Promise.resolve(), cwd: root, primed: new Set(["dot"]), alwaysAllow: new Set(),
+  };
+  const requests: string[] = [];
+  const updates: string[] = [];
+  const client = {
+    notify: (_method: string, event: { update: { sessionUpdate: string } }) => {
+      updates.push(event.update.sessionUpdate);
+    },
+    request: async (method: string) => {
+      requests.push(method);
+      return { outcome: { outcome: "selected", optionId: "reject" } };
+    },
+  };
+  let output = "";
+  const reason = await dot.runTurn("sess-withdrawn-tool", signal, (conv) =>
+    agentLoop(client, "sess-withdrawn-tool", session, "dot", "Revisa el archivo",
+      (text, onDelta, opts) => conv.send(text, onDelta, signal, opts),
+      (chunk) => {
+        if (!output) fake.pushAssistant("reply", finalReply);
+        output += chunk;
+      }, signal),
+  );
+  assert.equal(reason, "end_turn");
+  assert.deepEqual(requests, []);
+  assert.deepEqual(updates, []);
+  assert.equal(fake.userCount(), 1);
+  assert.match(output, /^Voy a escribir el archivo\./);
+  assert.ok(output.endsWith(finalReply));
 });
