@@ -661,7 +661,9 @@ async function tryStartNewChat(page: Page): Promise<{ ok: boolean; reason?: stri
   const beforeMsgs = await countConversationMessages(page);
 
   const newChatBtn = page.locator(selectors.newChatButton || "dots-acp-no-new-chat-button").first();
-  let visible = Boolean(selectors.newChatButton) && await newChatBtn.isVisible().catch(() => false);
+  // The side navigation renders after the composer; give it a moment before declaring "no_button".
+  let visible = Boolean(selectors.newChatButton) &&
+    await newChatBtn.waitFor({ state: "visible", timeout: 5_000 }).then(() => true, () => false);
   if (!visible && selectors.newChatButton && selectors.sidebarToggle) {
     const toggle = page.locator(selectors.sidebarToggle).first();
     if (await toggle.isVisible().catch(() => false)) {
