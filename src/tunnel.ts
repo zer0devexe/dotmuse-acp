@@ -23,7 +23,7 @@ export function getNamedTunnelUrl(port = process.env.DOTS_MCP_PORT ?? "8787"): s
   const env = process.env.DOTS_TUNNEL_URL?.trim();
   if (env) return env.replace(/\/+$/, "");
   const dir = join(homedir(), ".cloudflared");
-  let files: string[] = [];
+  let files: string[];
   try { files = readdirSync(dir).filter(f => /\.ya?ml$/.test(f)); } catch { return null; }
   for (const f of files) {
     let host: string | null = null;

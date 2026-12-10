@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from "node:timers/promises";
 import path from "node:path";
 import fs from "node:fs";
 import { Readable, Writable, PassThrough } from "node:stream";
@@ -7,7 +8,7 @@ import { toDotText, AVAILABLE_COMMANDS } from "./prompt.js";
 import { backend, closeContext, DOTS_NAME, parseMs, RESPONSE_TIMEOUT_MS, type SendOptions } from "./browser.js";
 import { promptViaDaemon, registerToolSession, type ToolSessionClient } from "./mcp/client.js";
 import { PROJECT_TOOLS, type ToolActivity, type ToolEvent } from "./mcp/tool-sessions.js";
-import { TOOLS_ENABLED, MAX_TOOL_STEPS, toolInstructions, parseToolCalls, runTool, formatResults, needsPermission, toolKind, toolTitle, isDelegateTool, delegateGuide, type TeamInfo, type ToolCall } from "./tools.js";
+import { TOOLS_ENABLED, MAX_TOOL_STEPS, toolInstructions, parseToolCalls, toolProseStream, runTool, formatResults, needsPermission, toolKind, toolTitle, isDelegateTool, delegateGuide, type TeamInfo, type ToolCall } from "./tools.js";
 import { KeyedLock } from "./sessions.js";
 import { cancelDelegations, runDelegateTool, unsettledDelegations, waitDelegations, finishedMessage, progressLines, MAX_ACTIVE_DELEGATIONS, MAX_DELEGATE_DEPTH, type Delegation, type DelegateRunHooks, type DelegationHost } from "./delegate.js";
 
@@ -41,7 +42,7 @@ const modelConfig = (current: string) => [{
   id: "model", name: "Model", category: "model", type: "select" as const,
   currentValue: current, options: ASSISTANTS.map((a) => ({ value: a.id, name: a.name })),
 }];
-/** Transport for Friday: env wins, then config.json {"transport": "mcp-events"}. Muse always uses the browser. */
+/** Transport for F.R.I.D.A.Y: env wins, then config.json {"transport": "mcp-events"}. Muse always uses the browser. */
 function configTransport(): string | undefined {
   try { return JSON.parse(fs.readFileSync(path.join(DATA_DIR, "config.json"), "utf8"))?.transport; } catch { return undefined; }
 }
@@ -80,11 +81,10 @@ async function fakeTurn(
   signal: AbortSignal,
   opts?: SendOptions,
 ): Promise<"end_turn" | "cancelled"> {
-  const sleepAbortable = (ms: number) =>
-    new Promise<void>((r) => {
-      const t = setTimeout(r, ms);
-      signal.addEventListener("abort", () => { clearTimeout(t); r(); }, { once: true });
-    });
+  const sleepAbortable = async (ms: number) => {
+    try { await sleep(ms, undefined, { signal }); }
+    catch (e) { if (!signal.aborted) throw e; }
+  };
   const { reply, delay: stepDelay = 0 } = typeof text === "string" ? { reply: text } : text;
   const delay = Number(process.env.DOTS_ACP_FAKE_DELAY_MS ?? 0) + stepDelay;
   if (delay > 0) await sleepAbortable(delay);
@@ -113,12 +113,12 @@ async function mcpTurn(sessionId: string, text: string, onChunk: (t: string) => 
   if (timeout.aborted) onChunk("\n\n[dots-acp] Tiempo de espera agotado esperando t3_reply.");
   return "end_turn";
 }
-import { log } from "./log.js";
-import { DEBUG, ensurePrivateDir, preview, writePrivateFile } from "./secure.js";
-import nodePath from "node:path";
+import { log, logPrompt, redactLog } from "./log.js";
+import { DEBUG } from "./secure.js";
 import { DATA_DIR } from "./paths.js";
 import { StringDecoder } from "node:string_decoder";
 import { BACKEND, type Backend } from "./selectors.js";
+import { SHUTDOWN_TIMEOUT_MS, drainWithTimeout } from "./shutdown.js";
 
 export type Session = {
   assistant: string; abort?: AbortController; busy: Promise<unknown>; cwd: string; primed: Set<string>; alwaysAllow: Set<string>;
@@ -153,11 +153,11 @@ function tapStdin() {
       const line = buf.slice(0, i).replace(/\r$/, "");
       buf = buf.slice(i + 1);
       // Params (initialize, session/new with MCP server env, prompts...) may hold secrets:
-      // only method names by default, full detail with DOTS_DEBUG=1.
+      // only method names by default, additional detail with DOTS_DEBUG=1.
       try {
         const m = JSON.parse(line);
-        const detail = DEBUG && m.method !== "session/prompt" ? JSON.stringify(m.params ?? m.result ?? m.error ?? {}).slice(0, 300)
-          : m.error ? JSON.stringify({ code: m.error.code, message: String(m.error.message ?? "").slice(0, 120) }) : "";
+        const detail = DEBUG && m.method !== "session/prompt" ? redactLog(JSON.stringify(m.params ?? m.result ?? m.error ?? {})).slice(0, 300)
+          : m.error ? JSON.stringify({ code: m.error.code, message: redactLog(String(m.error.message ?? "")).slice(0, 120) }) : "";
         log(`<- ${m.method ?? "respuesta"} ${detail}`);
       } catch {}
     }
@@ -372,14 +372,23 @@ export async function agentLoop(
   let prevReply = "";
   for (let step = 0; ; step++) {
     if (signal.aborted) return "cancelled";
-    let reply = "";
+    let streamedReply = "";
+    let finalReply: string | undefined;
     opts?.onStep?.();
-    const reason = await turn(msg, (c) => { reply += c; onChunk(c); });
-    if (step === 0 && (reason === "end_turn" || reply.length > 0)) {
+    const streamProse = toolProseStream(onChunk);
+    const reason = await turn(msg, (chunk) => {
+      streamedReply += chunk;
+      streamProse(chunk);
+    }, {
+      onFinalReply: (reply) => { finalReply = reply; },
+    });
+    if (step === 0 && (reason === "end_turn" || streamedReply.length > 0)) {
       s.primed.add(assistantId);
       opts?.onFirstStepSent?.();
     }
     if (reason === "cancelled" || signal.aborted) return "cancelled";
+    streamProse("", true);
+    const reply = finalReply ?? streamedReply;
     if (step > 0 && reply.trim() && reply.trim() === prevReply) {
       // The page handed back the previous message again (no new reply): don't re-run its tools.
       onChunk("\n\n[dots-acp] Error: el asistente no respondió a los resultados de las herramientas (se recibió de nuevo el mensaje anterior). Vuelve a intentarlo.");
@@ -755,7 +764,41 @@ async function runAssistantTurnOnce(
   }
 }
 
+function selectModel(sessionId: string, value: unknown): Session | undefined {
+  const s = sessions.get(sessionId);
+  const model = ASSISTANTS.find((a) => a.id === resolveId(value));
+  if (s && model) {
+    s.assistant = model.id;
+    log(`sesión ${sessionId.slice(0, 8)} -> ${model.name}`);
+    if (!MCP && !FAKE) backend(model.backend).prewarm().catch((e) => log("precarga falló:", e?.message ?? e));
+  }
+  return s;
+}
+
+/**
+ * Graceful stop: new prompts are refused at once, in-flight turns get `timeoutMs` to finish,
+ * then they are cancelled (and given a short grace to report "cancelled") before `close` runs.
+ */
+export async function drainTurns(
+  busy: () => Promise<unknown>[],
+  cancelTurns: () => void,
+  close: () => void,
+  timeoutMs: number,
+  deps: { sleep?: (ms: number) => Promise<unknown>; graceMs?: number } = {},
+): Promise<boolean> {
+  const finished = await drainWithTimeout(busy(), timeoutMs, deps);
+  if (!finished) {
+    log(`apagado: turnos en curso sin terminar tras ${timeoutMs} ms; se cancelan.`);
+    cancelTurns();
+    await drainWithTimeout(busy(), deps.graceMs ?? 2_000, deps);
+  }
+  close();
+  return finished;
+}
+
 export async function runAgent(shutdown = new AbortController().signal) {
+  // Turns are cancelled by this (after the drain timeout), not directly by the shutdown signal.
+  const turnStop = new AbortController();
   const app = agent({ name: "dots-acp" })
     .onRequest("initialize", () => {
       // Prewarm the browser safely so the first prompt doesn't pay for launch latency.
@@ -780,12 +823,7 @@ export async function runAgent(shutdown = new AbortController().signal) {
         .map((b: any) => (b.type === "text" ? b.text : b.type === "resource_link" ? b.uri : ""))
         .filter(Boolean).join("\n\n");
       const text = toDotText(rawText);
-      // DOTS_DEBUG=1: keep the last raw prompt (0600) for debugging what the client actually sends.
-      if (DEBUG) try {
-        ensurePrivateDir(DATA_DIR);
-        writePrivateFile(nodePath.join(DATA_DIR, "last-prompt.txt"), JSON.stringify(params.prompt, null, 1));
-      } catch {}
-      log(`prompt: ${rawText.length} caracteres recibidos -> ${text.length} enviados${DEBUG ? `: ${preview(text)}` : ""}`);
+      logPrompt(`prompt: ${rawText.length} caracteres recibidos -> ${text.length} enviados`, text);
       const run = s.busy.then(async () => { try {
         if (requestSignal.aborted || shutdown.aborted) return { stopReason: "cancelled" as const };
         s.abort = new AbortController();
@@ -795,7 +833,7 @@ export async function runAgent(shutdown = new AbortController().signal) {
             update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: chunk } },
           });
         };
-        const signal = AbortSignal.any([s.abort.signal, requestSignal, shutdown]);
+        const signal = AbortSignal.any([s.abort.signal, requestSignal, turnStop.signal]);
         // Cancelling this chat also cancels the tasks it delegated, waited for or not.
         const cancelChildren = () => cancelDelegations(delegationHost(s));
         signal.addEventListener("abort", cancelChildren, { once: true });
@@ -811,28 +849,19 @@ export async function runAgent(shutdown = new AbortController().signal) {
     })
     // Picking Dot or Muse in the client switches which web assistant this session talks to.
     .onRequest("session/set_config_option", async ({ params }: any) => {
-      const s = sessions.get(params.sessionId);
-      if (s && params.configId === "model" && ASSISTANTS.some((a) => a.id === resolveId(params.value))) {
-        s.assistant = resolveId(params.value);
-        log(`sesión ${params.sessionId.slice(0, 8)} -> ${assistant(s.assistant).name}`);
-        if (!MCP && !FAKE) backend(assistant(s.assistant).backend).prewarm().catch((e) => log("precarga falló:", e?.message ?? e));
-      }
+      const s = params.configId === "model" ? selectModel(params.sessionId, params.value) : sessions.get(params.sessionId);
       return { configOptions: modelConfig(s?.assistant ?? DEFAULT_ASSISTANT) };
     })
-    // Unstable `session/set_model` and anything else the SDK doesn't know.
-    .onRequest("*", async (ctx: any) => {
-      const method = ctx?.method ?? ctx?.request?.method; const params = ctx?.params ?? {};
-      if (method === "session/set_model") {
-        const s = sessions.get(params.sessionId);
-        if (s && ASSISTANTS.some((a) => a.id === resolveId(params.modelId))) {
-          s.assistant = resolveId(params.modelId);
-          log(`sesión ${String(params.sessionId).slice(0, 8)} -> ${assistant(s.assistant).name}`);
-          if (!MCP && !FAKE) backend(assistant(s.assistant).backend).prewarm().catch((e) => log("precarga falló:", e?.message ?? e));
-        }
-        return {};
+    // Older clients still use the unstable model picker method.
+    .onRequest("session/set_model", (params) => {
+      if (!params || typeof params !== "object" || !("sessionId" in params) || !("modelId" in params) ||
+        typeof params.sessionId !== "string" || typeof params.modelId !== "string") {
+        throw RequestError.invalidParams();
       }
-      log(`método no soportado: ${method}`);
-      throw RequestError.methodNotFound?.(method) ?? new Error(`method not found: ${method}`);
+      return { sessionId: params.sessionId, modelId: params.modelId };
+    }, ({ params }) => {
+      selectModel(params.sessionId, params.modelId);
+      return {};
     })
     .onNotification("session/cancel", async ({ params }) => {
       const s = sessions.get(params.sessionId);
@@ -845,7 +874,15 @@ export async function runAgent(shutdown = new AbortController().signal) {
     Readable.toWeb(tapStdin()) as unknown as ReadableStream<Uint8Array>,
   );
   const conn = app.connect(stream);
-  const stop = () => conn.close();
+  const stop = () => {
+    log(`apagando agente ACP (hasta ${SHUTDOWN_TIMEOUT_MS} ms para turnos en curso)…`);
+    void drainTurns(
+      () => [...sessions.values()].map((s) => s.busy),
+      () => turnStop.abort(),
+      () => conn.close(),
+      SHUTDOWN_TIMEOUT_MS,
+    );
+  };
   shutdown.addEventListener("abort", stop, { once: true });
   if (shutdown.aborted) stop();
   log("ACP listo (stdio)");

@@ -76,7 +76,7 @@ test("MCP project tools validate credentials, schemas and session working direct
 });
 
 test("MCP rejects denied, expired and unregistered tool approvals", async (t) => {
-  const { cwd, ipc, call } = await fixture(t, 300);
+  const { cwd, ipc, call } = await fixture(t);
   const sessionId = "permission-test";
   const { registrationId, toolToken } = await ipc("register", { sessionId, cwd });
   const registration = { sessionId, registrationId };
@@ -89,21 +89,26 @@ test("MCP rejects denied, expired and unregistered tool approvals", async (t) =>
   assert.deepEqual(await ipc("decision", { ...registration, toolCallId, allowed: false }), { accepted: true });
   assert.match((await write).content[0].text, /Permiso rechazado en T3 Code/);
 
-  const expired = await call("write_file", args);
+  const expiry = await fixture(t, 1);
+  const expiring = await expiry.ipc("register", { sessionId, cwd: expiry.cwd });
+  const expiryRegistration = { sessionId, registrationId: expiring.registrationId };
+  const expired = await expiry.call("write_file", { ...args, toolToken: expiring.toolToken });
   assert.equal(expired.isError, true);
   assert.match(expired.content[0].text, /tiempo de espera/);
-  const updates = await ipc("poll", { ...registration, cursor: queued.cursor });
-  assert.deepEqual(updates.events.map((event) => event.type), ["finished", "started", "finished"]);
-  const late = await ipc("decision", { ...registration, toolCallId: updates.events[1].toolCallId, allowed: true });
+  const updates = await expiry.ipc("poll", { ...expiryRegistration, cursor: 0 });
+  assert.deepEqual(updates.events.map((event) => event.type), ["started", "finished"]);
+  const late = await expiry.ipc("decision", { ...expiryRegistration, toolCallId: updates.events[0].toolCallId, allowed: true });
   assert.deepEqual(late, { accepted: false });
+  assert.equal(fs.existsSync(join(expiry.cwd, args.path)), false);
 
   const pending = call("write_file", args);
-  const next = await ipc("poll", { ...registration, cursor: updates.cursor });
+  const next = await ipc("poll", { ...registration, cursor: queued.cursor });
+  assert.deepEqual(next.events.map((event) => event.type), ["finished", "started"]);
   const closed = await ipc("unregister", { ...registration, cursor: next.cursor });
   assert.equal(closed.events[0].type, "finished");
   assert.equal(closed.events[0].failed, true);
   assert.equal((await pending).isError, true);
-  assert.deepEqual(await ipc("decision", { ...registration, toolCallId: next.events[0].toolCallId, allowed: true }), { accepted: false });
+  assert.deepEqual(await ipc("decision", { ...registration, toolCallId: next.events[1].toolCallId, allowed: true }), { accepted: false });
   assert.equal(fs.existsSync(join(cwd, args.path)), false);
 });
 
@@ -241,7 +246,7 @@ test("the ACP agent waits for active MCP tool calls and post-tool cooldown befor
 });
 
 for (const configuredBy of ["environment", "config.json"]) {
-  test(`Friday forwards the turn token in MCP Events text (${configuredBy})`, async (t) => {
+  test(`F.R.I.D.A.Y forwards the turn token in MCP Events text (${configuredBy})`, async (t) => {
     const stateDir = fs.mkdtempSync(join(tmpdir(), "dots-mcp-events-"));
     const toolToken = "A".repeat(32);
     if (configuredBy === "config.json") {

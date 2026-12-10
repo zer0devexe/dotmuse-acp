@@ -40,8 +40,15 @@ const chatgptSelectors = {
    * Empty for ChatGPT Dots: each Dot has a single continuous conversation (chatgpt.com/dots/home).
    */
   newChatButton: "",
+  /**
+   * Exact, verified new-chat control, tried on its own before `newChatButton` (a comma list matches in
+   * DOM order, not in list order, so it cannot express priority).
+   */
+  newChatButtonExact: "",
   /** Optional menu entry to pick when `newChatButton` opens a "create" menu instead of a chat. */
   newChatMenuItem: "",
+  /** Optional keyboard shortcut that opens a new chat, tried when no `newChatButton` is visible. */
+  newChatShortcut: "",
   /** Optional button to reveal the sidebar/menu if `newChatButton` lives inside it. */
   sidebarToggle: 'button[aria-label*="Open sidebar" i]:visible, button[aria-label*="Toggle sidebar" i]:visible, button[aria-label*="Abrir barra lateral" i]:visible, button[aria-label*="Alternar barra lateral" i]:visible',
   /** Sidebar entry for the Dot, found by visible name. */
@@ -51,7 +58,7 @@ const chatgptSelectors = {
   },
 };
 
-/** muse.ai (Meta). Core selectors checked against the live page on 2026-12-04; new-chat selectors proposed (see newChatButton). */
+/** muse.ai (Meta). Core selectors checked against the live page on 2026-12-04; new-chat button verified live on 2026-12-09. */
 const metaSelectors: typeof chatgptSelectors = {
   composer: 'textarea[aria-label="Message"]:visible, textarea[aria-label="Mensaje"]:visible, [contenteditable="true"][aria-label="Message"]:visible, [contenteditable="true"][aria-label="Mensaje"]:visible',
   sendButton: 'button[aria-label="Send" i], button[aria-label*="Send message" i], button[aria-label="Enviar" i], button[aria-label*="Enviar mensaje" i]',
@@ -64,10 +71,11 @@ const metaSelectors: typeof chatgptSelectors = {
   assistantMarkdown: '[data-message-accessibility-surrogate="true"]',
   assistantSurrogate: '[data-message-accessibility-surrogate="true"]',
   loginButton: 'a[href*="login" i]:visible, button:has-text("Log in"):visible, button:has-text("Iniciar sesión"):visible',
-  // New chat. Not verified against the live page (the browser was busy): candidates for the "+" in a
+  // New chat. The first entry was verified live; the rest are fallbacks: candidates for the "+" in a
   // square in the left icon rail (under chats / search / notes / ideas / tasks / apps), most specific
   // first. Playwright picks the first visible match in page order. If none matches, openSessionConversation
   // logs "no_button" and falls back to the shared conversation (turns run one at a time). See notes/selectors.md.
+  newChatButtonExact: 'button[data-testid="hatch-chat-compose"]:visible',
   newChatButton: [
     // Verified live 2026-12-10: "+" next to "Chats paralelos" is button[data-testid="hatch-chat-compose"][aria-label="Nuevo chat paralelo"].
     'button[data-testid="hatch-chat-compose"]:visible',
@@ -99,6 +107,8 @@ const metaSelectors: typeof chatgptSelectors = {
       `[role="dialog"] :is(button, a, [role="menuitem"]):has-text("${n}"):visible`,
     ]),
   ].join(", "),
+  // Common "new chat" shortcut in Meta/ChatGPT-style UIs; only accepted if the page visibly changes.
+  newChatShortcut: "ControlOrMeta+Shift+O",
   sidebarToggle: [
     'button[aria-label*="Menu" i]:visible',
     'button[aria-label*="Open sidebar" i]:visible',

@@ -25,7 +25,7 @@ export const TOOL_PROCESS_GRACE_MS = 3_000;
 const CMD_TIMEOUT_MS = posInt(process.env.DOTS_TOOL_TIMEOUT_MS, 120_000, 3_600_000);
 const MAX_READ_BYTES = 5_000_000;
 /** Files whose content should not reach a web chat without asking. */
-const SENSITIVE = /(^|[\/\\])(\.env(\..*)?|\.npmrc|\.netrc|\.pypirc|id_[a-z0-9]+|.*\.(pem|key|p12|pfx)|credentials(\.json)?|secrets?(\.[a-z]+)?)$/i;
+const SENSITIVE = /(^|[/\\])(\.env(\..*)?|\.npmrc|\.netrc|\.pypirc|id_[a-z0-9]+|.*\.(pem|key|p12|pfx)|credentials(\.json)?|secrets?(\.[a-z]+)?)$/i;
 /** Glob form of SENSITIVE, excluded from `rg` and `grep` searches unless the user names a sensitive path. */
 export const SENSITIVE_GLOBS = [".env*", ".npmrc", ".netrc", ".pypirc", "id_*", "*.pem", "*.key", "*.p12", "*.pfx", "*credentials*", "*secret*"];
 
@@ -108,7 +108,7 @@ function balancedJson(text: string, i: number): string | null {
 /** Web chats may render the fence as a code block, so the page text loses the ```: "tool\n{...}". */
 function unfencedBlocks(text: string): string[] {
   const out: string[] = [];
-  const re = /^tool[ \t]*\n[ \t]*(?=[{\[])/gm;
+  const re = /^tool[ \t]*\n[ \t]*(?=[{[])/gm;
   let m;
   while ((m = re.exec(text))) {
     const body = balancedJson(text, m.index + m[0].length);
@@ -121,6 +121,75 @@ function unfencedBlocks(text: string): string[] {
 const BROKEN_CALL = /"name"\s*:\s*"(list_dir|read_file|search|write_file|edit_file|run|gh|delegate|delegate_status)"|^tool[ \t]*$|\\n\\n|\\n"\s*\}\s*$|^\s*"\s*\}\s*$/m;
 const BROKEN_HINT = `parecía una llamada a herramienta pero no se pudo leer (la web pudo renderizar su contenido). Repítela dentro de un bloque \`\`\`tool con JSON válido. Para archivos largos o con Markdown (tablas, imágenes, \`\`\`), escríbelos en varias partes: write_file con la primera y edit_file para añadir el resto.`;
 
+const FENCE_LINE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+
+function openingFence(match: RegExpExecArray | null) {
+  if (!match || (match[1][0] === "`" && match[2].includes("`"))) return;
+  return { marker: match[1], tool: match[1][0] === "`" && match[2].trimEnd() === "tool" };
+}
+
+function closesFence(match: RegExpExecArray | null, marker: string) {
+  return match && match[1][0] === marker[0] && match[1].length >= marker.length && !match[2].trim();
+}
+
+/** Filters display deltas while the caller retains the original reply for tool execution. */
+export function toolProseStream(emit: (text: string) => void) {
+  let pending = "";
+  let fence: ReturnType<typeof openingFence>;
+  let midLine = false;
+  let jsonStart: number | undefined;
+
+  return (delta: string, final = false) => {
+    pending += delta;
+    while (pending) {
+      if (jsonStart !== undefined) {
+        const body = balancedJson(pending, jsonStart);
+        if (!body) {
+          if (final) pending = "";
+          return;
+        }
+        pending = pending.slice(jsonStart + body.length);
+        jsonStart = undefined;
+        midLine = true;
+        continue;
+      }
+
+      const newline = pending.indexOf("\n");
+      const complete = newline !== -1;
+      const length = complete ? newline + 1 : pending.length;
+      const line = pending.slice(0, length).replace(/\r?\n$|\r$/, "");
+      if (!midLine && !fence && /^tool[ \t]*$/.test(line)) {
+        const tail = pending.slice(length);
+        const first = /[^ \t]/.exec(tail);
+        if (!first && !final) return;
+        if (first && (first[0] === "{" || first[0] === "[")) {
+          jsonStart = length + first.index;
+          continue;
+        }
+      }
+
+      if (!midLine && !complete && !final &&
+          (/^ {0,3}(?:`.*|~.*)?$/.test(line) ||
+           (!fence && ("tool".startsWith(line) || /^tool[ \t]*$/.test(line))))) return;
+
+      let visible = !fence?.tool;
+      if (!midLine && (complete || final)) {
+        const match = FENCE_LINE.exec(line);
+        if (fence) {
+          if (closesFence(match, fence.marker)) fence = undefined;
+        } else {
+          fence = openingFence(match);
+          visible = !fence?.tool;
+        }
+      }
+
+      if (visible) emit(pending.slice(0, length));
+      pending = pending.slice(length);
+      midLine = !complete;
+    }
+  };
+}
+
 export function parseToolCalls(text: string): { calls: ToolCall[]; errors: string[] } {
   const calls: ToolCall[] = [];
   const errors: string[] = [];
@@ -129,18 +198,20 @@ export function parseToolCalls(text: string): { calls: ToolCall[]; errors: strin
   const lines = text.split(/\r?\n/);
   let fence: { marker: string; tool: boolean; start: number } | undefined;
   for (const [i, line] of lines.entries()) {
-    const match = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    const match = FENCE_LINE.exec(line);
     if (fence) {
-      if (match && match[1][0] === fence.marker[0] &&
-          match[1].length >= fence.marker.length && !match[2].trim()) {
+      if (closesFence(match, fence.marker)) {
         if (fence.tool) framed.push(lines.slice(fence.start, i).join("\n"));
         fence = undefined;
       }
-    } else if (match && (match[1][0] === "~" || !match[2].includes("`"))) {
-      fence = { marker: match[1], tool: match[1][0] === "`" && match[2].trimEnd() === "tool", start: i + 1 };
-      plain.push("");
     } else {
-      plain.push(line);
+      const opener = openingFence(match);
+      if (opener) {
+        fence = { ...opener, start: i + 1 };
+        plain.push("");
+      } else {
+        plain.push(line);
+      }
     }
   }
   if (fence?.tool) errors.push("bloque tool sin cierre");
@@ -210,16 +281,18 @@ export function toolTitle(c: ToolCall): string {
 export function resolveInside(cwd: string, p: unknown): string {
   const root = fs.realpathSync(cwd);
   const target = path.resolve(root, String(p ?? "."));
-  let real = target;
   // For files not created yet, check the closest existing parent.
   let probe = target;
   while (!fs.existsSync(probe) && path.dirname(probe) !== probe) probe = path.dirname(probe);
-  real = path.join(fs.realpathSync(probe), path.relative(probe, target));
+  const real = path.join(fs.realpathSync(probe), path.relative(probe, target));
   if (real !== root && !real.startsWith(root + path.sep)) throw new Error(`ruta fuera del proyecto: ${p}`);
   return real;
 }
 
 const isLink = (f: string) => { try { return fs.lstatSync(f).isSymbolicLink(); } catch { return false; } };
+/** True if the requested path (before symlink resolution) or resolved path is a symlink. */
+const isTargetLink = (cwd: string, p: unknown, resolved: string) =>
+  isLink(resolved) || isLink(path.resolve(fs.realpathSync(cwd), String(p ?? ".")));
 /** Reads only regular files of bounded size (no FIFOs or devices that could block). */
 function readRegular(f: string): string {
   const st = fs.statSync(f);
@@ -281,7 +354,16 @@ function exec(cmd: string, args: string[], cwd: string, signal: AbortSignal, pen
       clearTimeout(pipeTimer);
       signal.removeEventListener("abort", onAbort);
       // The leader can close its pipes while its descendants still occupy the group.
-      if (killTimer && !signalTree(0)) forgetKill();
+      // Descendants may still be dying (or awaiting reaping by init) once the leader closes:
+      // keep the hook only while the group exists and drop it as soon as the group is gone.
+      if (killTimer) {
+        const reap = () => {
+          if (!killTimer) return;
+          if (!signalTree(0)) forgetKill();
+          else setTimeout(reap, 25).unref();
+        };
+        reap();
+      }
       resolve(msg);
     };
     child.on("error", (e) => done(`error: ${e.message}`));
@@ -295,6 +377,7 @@ export async function runTool(c: ToolCall, cwd: string, signal: AbortSignal, pen
     switch (c.name) {
       case "list_dir": {
         const dir = resolveInside(cwd, c.path);
+        if (SENSITIVE.test(dir) && !touchesSensitive(c)) return "error: usa la ruta real del directorio sensible";
         return cap(fs.readdirSync(dir, { withFileTypes: true })
           .filter((e) => e.name !== ".git" && e.name !== "node_modules")
           .map((e) => e.name + (e.isDirectory() ? "/" : "")).sort().join("\n") || "(vacía)");
@@ -313,22 +396,23 @@ export async function runTool(c: ToolCall, cwd: string, signal: AbortSignal, pen
       }
       case "search": {
         const where = resolveInside(cwd, c.path);
-        const named = SENSITIVE.test(normPath(c.path));
+        const named = touchesSensitive(c);
+        if (SENSITIVE.test(where) && !named) return "error: usa la ruta real del archivo o directorio sensible";
         const hide = named ? [] : SENSITIVE_GLOBS.flatMap((g) => ["--glob", `!${g}`]);
         const grepHide = named ? [] : SENSITIVE_GLOBS.map((g) => `--exclude=${g}`);
-        return cap(await exec("rg", ["-n", "--no-heading", "-m", "50", ...hide, "--", String(c.pattern ?? ""), where], cwd, signal, pendingKills)
+        return cap(await exec("rg", ["--no-config", "-n", "--no-heading", "-m", "50", ...hide, "--", String(c.pattern ?? ""), where], cwd, signal, pendingKills)
           .then((r) => r.startsWith("error:") ? exec("grep", ["-rnE", "--exclude-dir=node_modules", "--exclude-dir=.git", ...grepHide, "--", String(c.pattern ?? ""), where], cwd, signal, pendingKills) : r));
       }
       case "write_file": {
         const f = resolveInside(cwd, c.path);
-        if (isLink(f)) return `error: ${c.path} es un enlace simbólico; no se escribe a través de enlaces`;
+        if (isTargetLink(cwd, c.path, f)) return `error: ${c.path} es un enlace simbólico; no se escribe a través de enlaces`;
         fs.mkdirSync(path.dirname(f), { recursive: true });
         fs.writeFileSync(f, String(c.content ?? ""));
-        return `escrito ${path.relative(cwd, f)} (${String(c.content ?? "").length} caracteres)`;
+        return `escrito ${path.relative(fs.realpathSync(cwd), f)} (${String(c.content ?? "").length} caracteres)`;
       }
       case "edit_file": {
         const f = resolveInside(cwd, c.path);
-        if (isLink(f)) return `error: ${c.path} es un enlace simbólico; no se escribe a través de enlaces`;
+        if (isTargetLink(cwd, c.path, f)) return `error: ${c.path} es un enlace simbólico; no se escribe a través de enlaces`;
         const src = readRegular(f);
         const old = String(c.old ?? "");
         const n = old ? src.split(old).length - 1 : 0;

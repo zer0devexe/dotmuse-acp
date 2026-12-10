@@ -183,7 +183,7 @@ function removeClientFile(file: string) {
 /** Other processes still attached to the profile's browser (dead ones are pruned). */
 export function liveClients(profileDir: string, exceptFile?: string): string[] {
   const dir = path.join(profileDir, CLIENTS_DIR);
-  let names: string[] = [];
+  let names: string[];
   try { names = fs.readdirSync(dir); } catch { return []; }
   const alive: string[] = [];
   for (const name of names) {
@@ -218,12 +218,14 @@ export function profileHolderPid(profileDir: string): number | null {
 }
 
 async function tryConnect(deps: SharedBrowserDeps, profileDir: string, port: number, timeoutMs: number) {
+  const info = readCdpInfo(profileDir);
+  if (info?.detached && info.pid && !isPidAlive(info.pid)) return null;
   let ws: string;
   try { ws = ownBrowserWsUrl(profileDir, port); } catch { return null; }
   try {
     return { browser: await deps.connect(ws, timeoutMs), ws };
-  } catch (e: any) {
-    log(`el navegador registrado en ${profileDir} no responde (${e?.message ?? e}); lo relanzo`);
+  } catch {
+    log(`el navegador registrado en ${profileDir} no responde por CDP; intento recuperarlo`);
     return null;
   }
 }
@@ -239,7 +241,7 @@ async function launch(deps: SharedBrowserDeps, o: Required<Pick<SharedBrowserOpt
   // If something already answers on the port it is not the browser we are about to launch:
   // refuse rather than trust whatever WebSocket URL it hands out.
   if (await deps.probeCdp(o.port, 1_000))
-    throw new Error(`El puerto ${o.port} ya está en uso por otro proceso; no puedo lanzar el navegador de ${o.profileDir}.`);
+    throw new Error(`El puerto ${o.port} ya está en uso por otro proceso; no puedo lanzar el navegador de ${o.profileDir} (ciérralo o cambia el puerto con DOTS_CDP_PORT).`);
   const portFile = path.join(o.profileDir, DEVTOOLS_ACTIVE_PORT);
   try { fs.unlinkSync(portFile); } catch {}
   try { fs.unlinkSync(path.join(o.profileDir, CDP_FILE)); } catch {}
@@ -269,7 +271,7 @@ async function launch(deps: SharedBrowserDeps, o: Required<Pick<SharedBrowserOpt
     await sleep(o.pollMs);
   }
   child.kill(); // our own just-spawned process, useless without CDP
-  throw new Error(`Chromium no abrió el puerto de depuración ${o.port} en ${o.launchTimeoutMs} ms; ¿está ocupado el puerto?`);
+  throw new Error(`Chromium no abrió el puerto de depuración ${o.port} en ${o.launchTimeoutMs} ms; ¿está ocupado el puerto? Puedes cambiarlo con DOTS_CDP_PORT.`);
 }
 
 /**
@@ -321,16 +323,15 @@ export async function attachSharedBrowser(opts: SharedBrowserOptions): Promise<S
       const launchedBrowser = await launch(deps, o);
       ws = launchedBrowser.ws;
       launched = true;
-      let lastErr: unknown;
       let connected: Browser | null = null;
       for (let i = 0; i < 3 && !connected; i++) {
         try { connected = await deps.connect(ws, connectTimeoutMs); }
-        catch (e) { lastErr = e; await sleep(o.pollMs); }
+        catch { if (i < 2) await sleep(o.pollMs); }
       }
       if (!connected) {
         launchedBrowser.child.kill();
         try { fs.unlinkSync(path.join(o.profileDir, CDP_FILE)); } catch {}
-        throw lastErr;
+        throw new Error(`Chromium arrancó, pero no pude conectar por CDP al puerto ${o.port}.`);
       }
       browser = connected;
     }

@@ -5,11 +5,21 @@ import { CHATGPT_URL } from "./selectors.js";
 import { CDP_FILE, type CdpInfo } from "./shared-browser.js";
 import { log } from "./log.js";
 
-export async function runLogin() {
-  log(`Abriendo navegador con perfil ${PROFILE_DIR}. Inicia sesión en ${CHATGPT_URL} y cierra la ventana al terminar.`);
-  const ctx = await getContext(false, true);
+export type LoginDeps = {
+  getContext: typeof getContext;
+  closeContext: typeof closeContext;
+  profileDir: string;
+  url: string;
+};
+
+const defaultDeps: LoginDeps = { getContext, closeContext, profileDir: PROFILE_DIR, url: CHATGPT_URL };
+
+export async function runLogin(overrides?: Partial<LoginDeps>) {
+  const { getContext: openContext, closeContext: releaseContext, profileDir, url } = { ...defaultDeps, ...overrides };
+  log(`Abriendo navegador con perfil ${profileDir}. Inicia sesión en ${url} y cierra la pestaña o la ventana al terminar.`);
+  const ctx = await openContext(false, true);
   try {
-    const info = JSON.parse(fs.readFileSync(path.join(PROFILE_DIR, CDP_FILE), "utf8")) as CdpInfo;
+    const info = JSON.parse(fs.readFileSync(path.join(profileDir, CDP_FILE), "utf8")) as CdpInfo;
     if (info.headless === true || info.visible === false) {
       log(
         "Aviso: el navegador compartido ya estaba abierto en modo oculto/headless. " +
@@ -20,7 +30,7 @@ export async function runLogin() {
   // Reuse only a freshly launched browser's blank tab; never navigate a tab another process is using.
   const pages = ctx.pages();
   const page = pages.length === 1 && pages[0].url() === "about:blank" ? pages[0] : await ctx.newPage();
-  await page.goto(CHATGPT_URL);
+  await page.goto(url);
   await page.bringToFront().catch(() => {});
   // Wait for the user to close the login tab or the whole window (works when attached to a shared browser too).
   await new Promise<void>((r) => {
@@ -28,6 +38,6 @@ export async function runLogin() {
     ctx.on("close", () => r());
     ctx.browser()?.on("disconnected", () => r());
   });
-  await closeContext();
-  log("Sesión guardada.");
+  await releaseContext();
+  log(`Sesión guardada en ${profileDir}.`);
 }

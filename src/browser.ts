@@ -1,11 +1,13 @@
 import type { BrowserContext, Page } from "playwright";
-import { DATA_DIR } from "./paths.js";
+import { DATA_DIR, browserProfileDir, browserCdpPort } from "./paths.js";
 import fs from "node:fs";
 import path from "node:path";
 import { BACKEND, urlFor, selectorsFor, type Backend } from "./selectors.js";
 import { log } from "./log.js";
 import { escapeRegExp } from "./secure.js";
 import { attachSharedBrowser, type SharedBrowserHandle } from "./shared-browser.js";
+import { messageAlreadySent, sendWithCdpRetry, type SendResume } from "./shutdown.js";
+export { UNCERTAIN_SEND, type SendResume } from "./shutdown.js";
 import {
   KeyedLock,
   acquireFileLock,
@@ -21,7 +23,20 @@ export const DOTS_HOME_URL = "https://chatgpt.com/dots/home";
 export const DEFAULT_QUIET_MS = 20_000;
 export const DEFAULT_SETTLE_MS = 4_000;
 export const DEFAULT_CONTINUATION_MS = 20_000;
+/** Reload a silent tab once after this long without a reply or indicator (see stallReloadMs). */
+export const DEFAULT_STALL_RELOAD_MS = 45_000;
 export const DEFAULT_MCP_TOOL_QUIET_MS = 20_000;
+
+/** Host plus a truncated thread id, never the full conversation URL (for logs). */
+export function redactUrl(raw: string): string {
+  try {
+    const u = new URL(raw);
+    const last = u.pathname.split("/").filter(Boolean).pop() ?? "";
+    return last ? `${u.host} …${last.slice(0, 8)}` : u.host;
+  } catch {
+    return "url?";
+  }
+}
 
 export function parseMs(value: string | undefined, fallback: number): number {
   if (value === undefined || value.trim() === "") return fallback;
@@ -111,6 +126,17 @@ export function safeStreamingPrefix(text: string): string {
       prefix.trimEnd(),
     );
   return header ? prefix.trimEnd().slice(0, header.index).trimEnd() : prefix;
+}
+
+/**
+ * Computes what to stream next given what was already emitted. Never throws: if the reply was
+ * rewritten after part of it was sent, streaming pauses and, on flush, the complete final text is
+ * appended (separated by a blank line) so the user sees the complete correction.
+ */
+export function nextStreamChunk(emitted: string, target: string, flush: boolean): { chunk: string; emitted: string } {
+  if (target.startsWith(emitted)) return { chunk: target.slice(emitted.length), emitted: target };
+  if (!flush || !target.trim()) return { chunk: "", emitted };
+  return { chunk: (emitted ? "\n\n" : "") + target, emitted: target };
 }
 
 export type ExtractRepliesArgs = {
@@ -453,7 +479,19 @@ export function extractRepliesInPage({
     const extra: string[] = [];
     for (const a of Array.from(el.querySelectorAll("a[href]"))) {
       if (a.closest?.("pre, code, button, [role='toolbar'], [role='menu']")) continue;
-      const href = (a as HTMLAnchorElement).href || a.getAttribute("href") || "";
+      let href = (a as HTMLAnchorElement).href || a.getAttribute("href") || "";
+      // Muse wraps outbound links in Meta's redirector (l.meta.ai/?u=<url>&h=...): keep the target.
+      try {
+        const u = new URL(href);
+        const target = u.searchParams.get("u");
+        if (target && /^(l\.meta\.ai|l\.facebook\.com|lm\.facebook\.com|l\.instagram\.com)$/i.test(u.hostname)) {
+          // Only absolute http(s) targets without control characters or whitespace; normalize via URL.
+          if (/^https?:\/\//i.test(target) && !/[\u0000-\u0020\u007f-\u009f]/.test(target)) {
+            const t = new URL(target);
+            if ((t.protocol === "http:" || t.protocol === "https:") && t.hostname) href = t.href;
+          }
+        }
+      } catch {}
       if (!/^https?:\/\//i.test(href) || seenHref.has(href)) continue;
       seenHref.add(href);
       if (prose.some((part) => part.includes(href))) continue;
@@ -462,7 +500,9 @@ export function extractRepliesInPage({
       try { host = new URL(href).hostname.replace(/^www\./, ""); } catch {}
       const words = raw.split(/\s+/).filter(Boolean);
       const isCard = !raw || (host !== "" && raw.includes(host) && words.length > 1) || /\n/.test(raw);
-      const repl = isCard ? href : `[${raw}](${href})`;
+      // Markdown link destination: percent-encode delimiters that would end or nest it.
+      const dest = href.replace(/[()<>\\\s]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0"));
+      const repl = isCard ? href : `[${raw}](${dest})`;
       if (raw) {
         const escaped = words.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("\\s+");
         const lead = /^[\p{L}\p{N}_]/u.test(raw) ? "(?<![\\p{L}\\p{N}_])" : "";
@@ -471,7 +511,7 @@ export function extractRepliesInPage({
         const i = prose.findIndex((part) => re.test(part));
         if (i !== -1) { prose[i] = prose[i].replace(re, () => repl); continue; }
       }
-      extra.push(raw && raw !== href && !isCard ? `[${raw}](${href})` : href);
+      extra.push(raw && raw !== href && !isCard ? `[${raw}](${dest})` : href);
     }
     text = parts.map((part, i) => i % 4 === 0 ? prose[i / 4] : i % 4 === 1 ? part : "").join("");
     return extra.length ? `${text.trimEnd()}\n\n${extra.join("\n")}` : text;
@@ -511,9 +551,18 @@ const TURN_LOCK_FILE_NAME = "dotmuse-turn.lock";
 export { ownBrowserWsUrl } from "./shared-browser.js";
 
 export type SendOptions = {
+  /** Final DOM text for consumers that need the settled reply independently of streamed deltas. */
+  onFinalReply?: (reply: string) => void;
   /** Optional MCP tool activity signal for this session (active call count + last call timestamp). */
   toolActivity?: (refresh?: boolean) => Promise<ToolActivity> | ToolActivity;
+  /**
+   * CDP-retry bookkeeping shared across attempts of one send. The first attempt records how many
+   * copies of the message were in the thread before sending; a recovering attempt recounts them
+   * in the same thread and only resends if the message is not there.
+   */
+  resume?: SendResume;
 };
+
 
 export type TurnContext = {
   /** True if this session has its own dedicated web conversation; false if sharing the assistant's chat. */
@@ -531,6 +580,8 @@ export type BackendOptions = {
   getContext?: () => Promise<BrowserContext>;
   sendRaw?: (page: Page, text: string, onDelta: (chunk: string) => void, signal: AbortSignal, opts?: SendOptions) => Promise<"end_turn" | "cancelled">;
   newChatSettleMs?: number;
+  /** How long to wait for the new-chat button to render after the composer is ready (UI hydration). */
+  newChatButtonWaitMs?: number;
   /**
    * Opt-in: a URL that opens a blank new chat, tried when no new-chat button is found
    * (DOTS_MUSE_NEW_CHAT_URL for Muse, e.g. "https://muse.ai/" if its home page is always a fresh chat).
@@ -543,6 +594,12 @@ export type BackendOptions = {
   continuationMs?: number;
   mcpToolQuietMs?: number;
   pollIntervalMs?: number;
+  /**
+   * With no reply and no working indicator this long after sending, reload the tab once to re-read the
+   * thread from the server. Muse can stop painting a new chat's first reply after it swaps the URL from
+   * /thread/new to /thread/<uuid>, although the server already answered (DOTS_STALL_RELOAD_MS).
+   */
+  stallReloadMs?: number;
 };
 
 type SessionEntry = {
@@ -579,16 +636,18 @@ const CHATGPT_URL = urlFor(kind);
 const selectors = selectorsFor(kind);
 const dataDir = opts?.dataDir ?? DATA_DIR;
 const PROFILE_DIR = opts?.profileDir
-  ?? ((kind === BACKEND && process.env.DOTS_PROFILE_DIR) || path.join(dataDir, IS_META ? "meta-profile" : "profile"));
+  ?? browserProfileDir(dataDir, kind, kind === BACKEND ? process.env.DOTS_PROFILE_DIR : undefined);
 const PINNED_URL = opts?.pinnedUrl !== undefined
   ? opts.pinnedUrl
   : (kind === BACKEND ? process.env.DOTS_CONVERSATION_URL : undefined);
 const TURN_LOCK_FILE = path.join(PROFILE_DIR, TURN_LOCK_FILE_NAME);
 const supportsNewChat = Boolean(selectors.newChatButton) && !PINNED_URL;
 const newChatSettleMs = opts?.newChatSettleMs ?? 4_000;
+// Muse renders the side panel (and its "+") ~1 s after the composer: checking once right away misses it.
+const newChatButtonWaitMs = opts?.newChatButtonWaitMs ?? parseMs(process.env.DOTS_NEW_CHAT_WAIT_MS, 5_000);
 const newChatUrl = opts?.newChatUrl !== undefined ? opts.newChatUrl : (IS_META ? process.env.DOTS_MUSE_NEW_CHAT_URL?.trim() || "" : "");
 
-const CDP_PORT = (kind === BACKEND && Number(process.env.DOTS_CDP_PORT)) || (IS_META ? 9334 : 9333);
+const CDP_PORT = browserCdpPort(kind, kind === BACKEND ? process.env.DOTS_CDP_PORT : undefined);
 const WINDOW_CLASS = IS_META ? "muse-acp" : "dots-acp";
 const conversations = new ConversationStore(dataDir);
 const sharedTracker = new SharedSessionTracker(PROFILE_DIR);
@@ -663,52 +722,170 @@ async function countConversationMessages(page: Page): Promise<number> {
   return u + a;
 }
 
+/** Like countConversationMessages but returns null when any selector read fails (never a fake zero). */
+async function countConversationMessagesStrict(page: Page): Promise<number | null> {
+  try {
+    const u = await page.locator(selectors.userMessage).count();
+    const a = await page.locator(selectors.assistantMessage).count();
+    return u + a;
+  } catch {
+    return null;
+  }
+}
+
+/** One-line diagnostic of what the page shows when the new-chat button cannot be found. */
+async function describeNewChatState(page: Page, exact: string): Promise<string> {
+  const vp = page.viewportSize?.();
+  const count = async (sel: string) => sel ? await page.locator(sel.replace(/:visible$/, "")).count().catch(() => -1) : -1;
+  const inner = await page.evaluate?.(() => `${innerWidth}x${innerHeight}`).catch(() => "?") ?? "?";
+  let where = "?";
+  try {
+    const u = new URL(page.url());
+    where = `${u.origin} ruta=${isConversationUrl(u.href, CHATGPT_URL) ? "conversación" : u.pathname === "/" ? "inicio" : "otra"}`;
+  } catch {}
+  return `origen=${where} viewport=${vp ? `${vp.width}x${vp.height}` : inner} ` +
+    `exacto_en_dom=${await count(exact)} toggle_visible=${selectors.sidebarToggle ? await page.locator(selectors.sidebarToggle).first().isVisible().catch(() => false) : "n/a"}`;
+}
+
+/** Resolves with `p`, or with false as soon as `signal` aborts (the underlying wait is abandoned). */
+function untilAborted(p: Promise<boolean>, signal?: AbortSignal): Promise<boolean> {
+  if (!signal) return p;
+  if (signal.aborted) return Promise.resolve(false);
+  let onAbort!: () => void;
+  const aborted = new Promise<boolean>((r) => { onAbort = () => r(false); signal.addEventListener("abort", onAbort, { once: true }); });
+  return Promise.race([p, aborted]).finally(() => signal.removeEventListener("abort", onAbort));
+}
+
+/** Waits `ms` but resolves at once when `signal` aborts. */
+function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal?.addEventListener("abort", done, { once: true });
+  });
+}
+
+const CANCELLED = { ok: false, reason: "cancelled" } as const;
+
 /** Tries to start a brand-new isolated chat in `page` (e.g. Muse side chat). */
-async function tryStartNewChat(page: Page): Promise<{ ok: boolean; reason?: string }> {
+async function tryStartNewChat(page: Page, signal?: AbortSignal): Promise<{ ok: boolean; reason?: string }> {
   if (!selectors.newChatButton && !newChatUrl) return { ok: false, reason: "unsupported" };
+  if (signal?.aborted) return CANCELLED;
   const beforeUrl = page.url();
   const beforeMsgs = await countConversationMessages(page);
 
-  const newChatBtn = page.locator(selectors.newChatButton || "dots-acp-no-new-chat-button").first();
-  // The side navigation renders after the composer; give it a moment before declaring "no_button".
-  let visible = Boolean(selectors.newChatButton) &&
-    await newChatBtn.waitFor({ state: "visible", timeout: 5_000 }).then(() => true, () => false);
-  if (!visible && selectors.newChatButton && selectors.sidebarToggle) {
+  // The exact, verified control first, on its own: in a comma list Playwright follows DOM order.
+  const exact = (selectors as { newChatButtonExact?: string }).newChatButtonExact || "";
+  const pick = async () => {
+    if (exact) {
+      const btn = page.locator(exact).first();
+      if (await btn.isVisible().catch(() => false)) return btn;
+    }
+    const btn = page.locator(selectors.newChatButton || "dots-acp-no-new-chat-button").first();
+    return selectors.newChatButton && await btn.isVisible().catch(() => false) ? btn : null;
+  };
+  let newChatBtn = await pick();
+  // The button appears after hydration, not with the composer: poll for it before giving up.
+  if (!newChatBtn && selectors.newChatButton) {
+    const deadline = Date.now() + newChatButtonWaitMs;
+    while (!signal?.aborted && !(newChatBtn = await pick()) && Date.now() < deadline) await abortableDelay(150, signal);
+  }
+  if (signal?.aborted) return CANCELLED;
+  if (!newChatBtn && selectors.newChatButton && selectors.sidebarToggle) {
     const toggle = page.locator(selectors.sidebarToggle).first();
-    if (await toggle.isVisible().catch(() => false)) {
+    // Re-check after the visibility read: a cancel during that await must not still click.
+    if (await toggle.isVisible().catch(() => false) && !signal?.aborted) {
       await toggle.click({ timeout: 2_000 }).catch(() => {});
-      await newChatBtn.waitFor({ state: "visible", timeout: 2_000 }).catch(() => {});
-      visible = await newChatBtn.isVisible().catch(() => false);
+      const deadline = Date.now() + 2_000;
+      while (!signal?.aborted && !(newChatBtn = await pick()) && Date.now() < deadline) await abortableDelay(100, signal);
     }
   }
-  if (!visible) return newChatUrl ? openNewChatUrl(page) : { ok: false, reason: "no_button" };
+  if (signal?.aborted) return CANCELLED;
+  const visible = Boolean(newChatBtn);
+  if (!visible) {
+    log(`botón de chat nuevo no visible tras ${newChatButtonWaitMs} ms: ${await describeNewChatState(page, exact)}`);
+    if (signal?.aborted) return CANCELLED;
+    if (await tryNewChatShortcut(page, beforeUrl, beforeMsgs, signal)) return { ok: true };
+    if (signal?.aborted) return CANCELLED;
+    return newChatUrl ? openNewChatUrl(page) : { ok: false, reason: "no_button" };
+  }
 
+  if (signal?.aborted) return CANCELLED;
   try {
-    await newChatBtn.click({ timeout: 5_000 });
+    await newChatBtn!.click({ timeout: 5_000 });
   } catch {
     return { ok: false, reason: "click_failed" };
   }
   // Some "+" buttons open a create menu (chat, note, task...) first.
   if (selectors.newChatMenuItem) {
     const item = page.locator(selectors.newChatMenuItem).first();
-    if (await item.waitFor({ state: "visible", timeout: 1_500 }).then(() => true, () => false)) {
+    if (await item.waitFor({ state: "visible", timeout: 1_500 }).then(() => true, () => false) && !signal?.aborted) {
       await item.click({ timeout: 3_000 }).catch(() => {});
     }
   }
 
-  const deadline = Date.now() + newChatSettleMs;
-  while (Date.now() < deadline) {
-    if (page.url() !== beforeUrl) break;
-    if (beforeMsgs > 0 && (await countConversationMessages(page)) === 0) break;
-    await page.waitForTimeout(100);
-  }
+  // Same strict check as the shortcut: a visible button does not prove the chat is independent.
+  if (await confirmIsolatedChat(page, beforeUrl, signal)) return { ok: true };
+  return signal?.aborted ? CANCELLED : { ok: false, reason: "unchanged" };
+}
 
-  await page.waitForSelector(selectors.composer, { timeout: 15_000 }).catch(() => {});
-  const afterUrl = page.url();
-  const afterMsgs = await countConversationMessages(page);
-  if (afterUrl !== beforeUrl && isConversationUrl(afterUrl, CHATGPT_URL)) return { ok: true };
-  if (afterMsgs === 0) return { ok: true };
-  return { ok: false, reason: "unchanged" };
+/**
+ * Fallback when no button is visible: press `selectors.newChatShortcut` and accept it only if the
+ * page visibly moved to a new chat (new conversation URL, or a non-empty chat emptied).
+ */
+async function tryNewChatShortcut(page: Page, beforeUrl: string, beforeMsgs: number, signal?: AbortSignal): Promise<boolean> {
+  const key = (selectors as { newChatShortcut?: string }).newChatShortcut;
+  if (!key || beforeMsgs === 0 || signal?.aborted) return false; // an empty page gives nothing to verify against
+  try {
+    await page.locator(selectors.composer).first().click({ timeout: 2_000 }).catch(() => {});
+    if (signal?.aborted) return false;
+    await page.keyboard.press(key);
+  } catch {
+    return false;
+  }
+  return confirmIsolatedChat(page, beforeUrl, signal);
+}
+
+/**
+ * Accepts the page as a brand-new chat only if it moved (new conversation URL or an empty history),
+ * shows its composer and stays readable and empty for the whole settle time (fail closed).
+ */
+async function confirmIsolatedChat(page: Page, beforeUrl: string, signal?: AbortSignal): Promise<boolean> {
+  let deadline = Date.now() + newChatSettleMs;
+  let moved = false;
+  while (Date.now() < deadline) {
+    if (signal?.aborted) return false;
+    const url = page.url();
+    if (url !== beforeUrl && isConversationUrl(url, CHATGPT_URL)) {
+      moved = true;
+      break;
+    }
+    const n = await countConversationMessagesStrict(page);
+    if (n === null) return false; // a failed read is not an empty chat
+    if (n === 0) {
+      moved = true;
+      break;
+    }
+    await abortableDelay(100, signal);
+  }
+  if (!moved || signal?.aborted) return false;
+  // Fail closed: the new chat must show its composer and stay empty for the whole settle time
+  // (a transient zero count while the old history loads is not a new chat).
+  const composer = await untilAborted(page.waitForSelector(selectors.composer, { timeout: 15_000 }).then(() => true, () => false), signal);
+  if (!composer || signal?.aborted) return false;
+  deadline = Date.now() + newChatSettleMs;
+  do {
+    if (signal?.aborted || (await countConversationMessagesStrict(page)) !== 0) return false;
+    await abortableDelay(100, signal);
+  } while (Date.now() < deadline);
+  if (signal?.aborted) return false;
+  // Last check when the wait closes: still readable and still empty.
+  return (await countConversationMessagesStrict(page)) === 0;
 }
 
 /**
@@ -819,7 +996,12 @@ async function openSessionConversation(sessionId: string, signal?: AbortSignal):
       throw e;
     }
 
-    const started = await tryStartNewChat(page);
+    const started = await tryStartNewChat(page, signal);
+    if (started.reason === "cancelled") {
+      // Cancelled mid-wait: no click, no fallback; free the tab for the next turn.
+      claimedPages.delete(page);
+      return null;
+    }
     if (started.ok) {
       const url = page.url();
       const entry: SessionEntry = { page, isolated: true, urlSaved: false };
@@ -931,6 +1113,12 @@ async function focusComposer(page: Page, composer: ReturnType<Page["locator"]>):
   await composer.focus({ timeout: 3_000 });
 }
 
+/** Stable id of the conversation the tab shows (its URL path), or undefined if it is not a conversation. */
+function threadIdOf(url: string): string | undefined {
+  if (!isConversationUrl(url, CHATGPT_URL)) return undefined;
+  return new URL(url).pathname.replace(/\/+$/, "");
+}
+
 /** How many of the user's own messages contain `sent`. */
 async function countMine(page: Page, sent: string): Promise<number> {
   return page.evaluate(
@@ -1020,6 +1208,23 @@ async function sendAndStreamNow(
     selectors.assistantMessage,
   ));
   const mineBefore = await countMine(page, text);
+  const resume = sendOpts?.resume;
+  let alreadySent = false;
+  if (resume?.recovering && resume.mineBefore !== undefined) {
+    alreadySent = await messageAlreadySent(
+      async () => {
+        const mine = await countMine(page, text);
+        // The UI can hydrate in batches. Only a new copy proves delivery.
+        return { threadId: threadIdOf(page.url()), loaded: mine > resume.mineBefore!, mine };
+      },
+      { mineBefore: resume.mineBefore, threadId: resume.threadId },
+    );
+    if (alreadySent) {
+      // Replies already under our message belong to this turn: do not treat them as history.
+      for (const m of await repliesAfter(page, text)) seen.delete(m.id);
+      log("CDP recuperado: el mensaje ya estaba en el chat; se reanuda la lectura sin reenviarlo.");
+    }
+  }
   // Type, making sure the text actually landed (the page may still be hydrating).
   const composer = page.locator(selectors.composer).first();
   const send = page.locator(selectors.sendButton).first();
@@ -1069,9 +1274,41 @@ async function sendAndStreamNow(
     }
     return false;
   };
-  if (!(await typeAndSend(mineBefore)) || !(await waitForSent(mineBefore, "El mensaje no apareció en el chat del Dot."))) {
+  if (!alreadySent && resume) { resume.mineBefore = mineBefore; resume.threadId = threadIdOf(page.url()); }
+  if (!alreadySent && (!(await typeAndSend(mineBefore)) || !(await waitForSent(mineBefore, "El mensaje no apareció en el chat del Dot.")))) {
     return "cancelled";
   }
+  // A new chat only gets its conversation URL once the message lands: record the thread it went to.
+  if (!alreadySent && resume) resume.threadId = threadIdOf(page.url());
+  const sentAt = Date.now();
+  const stallReloadMs = opts?.stallReloadMs ?? parseMs(process.env.DOTS_STALL_RELOAD_MS, DEFAULT_STALL_RELOAD_MS);
+  let reloaded = false;
+  // An early (stall) reload that could not read the tab back blocks any later resend.
+  let earlyUnread = false;
+  // Only Muse (meta) stops painting a new chat's first reply; ChatGPT/Dot never reload.
+  const canReload = IS_META;
+  // Re-read the thread from the server once. Returns "ok" if our message is visible afterwards (the
+  // anchor for replies), "unread" if the tab could not be read back, or "aborted" on cancellation.
+  const reloadView = async (why: string): Promise<"ok" | "unread" | "aborted"> => {
+    reloaded = true;
+    if (signal.aborted) return "aborted";
+    log(`${why}: recargo la pestaña para releer el hilo (${redactUrl(page.url())})`);
+    const aborted = new Promise<"aborted">((resolve) => {
+      if (signal.aborted) resolve("aborted");
+      else signal.addEventListener("abort", () => resolve("aborted"), { once: true });
+    });
+    const reload = (async () => {
+      await page.reload({ waitUntil: "domcontentloaded" }).catch(() => {});
+      if (signal.aborted) return "aborted" as const;
+      await page.waitForSelector(selectors.composer, { timeout: 15_000 }).catch(() => {});
+      for (let i = 0; i < 20 && !signal.aborted; i++) {
+        if ((await countMine(page, text).catch(() => 0)) > 0) return "ok" as const;
+        await page.waitForTimeout(Math.min(250, pollIntervalMs));
+      }
+      return signal.aborted ? "aborted" as const : "unread" as const;
+    })();
+    return Promise.race([reload, aborted]);
+  };
 
   const responseTimeoutMs = opts?.responseTimeoutMs ?? parseMs(process.env.DOTS_TIMEOUT_MS, RESPONSE_TIMEOUT_MS);
   let deadline = Date.now() + responseTimeoutMs;
@@ -1103,28 +1340,23 @@ async function sendAndStreamNow(
   let emitted = "";
   let stableSince = 0;
 
-  const emit = (flush: boolean) => {
-    const reply = [...latest.values()].join("\n\n");
-    const target = flush ? reply : safeStreamingPrefix(reply);
-    if (target.startsWith(emitted)) {
-      if (target.length > emitted.length) onDelta(target.slice(emitted.length));
-      emitted = target;
-    } else if (flush) {
-      log("la respuesta cambió después de empezar a enviarse; emito el resto pendiente");
-      let common = 0;
-      while (common < emitted.length && common < target.length && emitted[common] === target[common]) common++;
-      const tail = target.slice(common);
-      const needsBreak =
-        tail.length > 0 &&
-        emitted.length > 0 &&
-        !emitted.endsWith("\n") &&
-        (/^[ \t]*(?:`{3,}|~{3,})/.test(tail) || common < emitted.length);
-      if (tail) onDelta(needsBreak ? `\n\n${tail}` : tail);
-      emitted = target;
+  const emit = (target: string, flush: boolean) => {
+    const next = nextStreamChunk(emitted, target, flush);
+    if (flush && next.chunk && !target.startsWith(emitted)) {
+      log("la respuesta cambió después de empezar a enviarse; emito la versión final completa");
     }
+    if (next.chunk) onDelta(next.chunk);
+    emitted = next.emitted;
   };
 
   const newReplies = async () => (await repliesAfter(page, text)).filter((m) => !seen.has(m.id) && m.text.trim());
+  const finish = async () => {
+    const reply = (await newReplies()).map((message) => message.text).join("\n\n");
+    if (signal.aborted) return "cancelled";
+    emit(reply, true);
+    sendOpts?.onFinalReply?.(reply);
+    return "end_turn";
+  };
   const isStreaming = async () =>
     (await page.locator(selectors.stopButton).first().isVisible().catch(() => false)) || (await busyAfter(page, text));
   for (;;) {
@@ -1162,7 +1394,7 @@ async function sendAndStreamNow(
       }
       lastMessageText = m.text;
     }
-    emit(false);
+    emit(safeStreamingPrefix([...latest.values()].join("\n\n")), false);
     const streaming = await isStreaming();
     const now = Date.now();
     if (streaming) {
@@ -1184,6 +1416,12 @@ async function sendAndStreamNow(
       mcpBusy = isMcpBusy(activity, now);
     }
 
+    if (canReload && !reloaded && latest.size === 0 && !sawBusy && !streaming && !mcpBusy && now - sentAt >= stallReloadMs && now < deadline) {
+      if (signal.aborted) continue;
+      if ((await reloadView("sin respuesta ni indicador")) === "unread") earlyUnread = true;
+      continue;
+    }
+
     if (latest.size > 0 && !streaming && !mcpBusy) {
       const looksPending = looksLikePendingReply(lastMessageText);
       const baseWaitMs = sawBusy ? settleMs : quietMs;
@@ -1199,7 +1437,8 @@ async function sendAndStreamNow(
         }
         if (signal.aborted) continue;
         if (!mcpBusy) {
-          emit(true);
+          const reason = await finish();
+          if (reason === "cancelled") return reason;
           log(
             `fin de turno: ${latest.size} mensaje(s) del Dot ` +
             `(indicador ${sawBusy ? "visto" : "no visto"}` +
@@ -1219,10 +1458,24 @@ async function sendAndStreamNow(
     if (streaming || (activityAtDeadline && isMcpBusy(activityAtDeadline, Date.now()))) throw new Error(timeoutError);
     if (latest.size > 0) {
       log("timeout esperando respuesta (devuelvo lo recibido)");
-      emit(true);
-      return "end_turn";
+      return finish();
     }
     if (retryChecked) throw new Error(timeoutError);
+    // The stall reload already failed to read the thread back: no proof the reply is missing.
+    if (earlyUnread) throw new Error(`${timeoutError}; no se pudo releer la pestaña tras recargar`);
+    if (canReload && !reloaded) {
+      // The reply may already exist server-side; re-check the whole turn state before resending.
+      const state = await reloadView("timeout sin respuesta visible");
+      if (state === "aborted" || signal.aborted) continue;
+      // A tab we could not read back is not proof of a missing reply: never resend on that basis.
+      if (state === "unread") throw new Error(`${timeoutError}; no se pudo releer la pestaña tras recargar`);
+      const activityAfter = await sendOpts?.toolActivity?.(true);
+      if (signal.aborted) continue;
+      if ((await newReplies()).length || (await isStreaming()) || (activityAfter && isMcpBusy(activityAfter, Date.now()))) {
+        deadline = Date.now() + responseTimeoutMs;
+        continue;
+      }
+    }
     retryChecked = true;
 
     const mineBeforeResend = await countMine(page, text);
@@ -1257,10 +1510,14 @@ async function runWithSharedLock(
     if (!releaseFile) return "cancelled";
     const page = await openDot();
     if (signal.aborted) return "cancelled";
+    let current = page;
     return await fn({
       isolated: false,
       url: page.url(),
-      send: (text, onDelta, sig, sendOpts) => sendRaw(page, text, onDelta, sig, sendOpts),
+      send: (text, onDelta, sig, sendOpts) => sendWithCdpRetry(sig, onDelta, async (delta, n, resume) => {
+        if (n > 1) current = await openDot();
+        return sendRaw(current, text, delta, sig, { ...sendOpts, resume });
+      }),
     });
   } finally {
     releaseFile?.();
@@ -1287,12 +1544,20 @@ async function runTurn(
     const entry = await openSessionConversation(sessionId, signal);
     if (!entry || signal.aborted) return "cancelled";
     if (entry.isolated && entry.page) {
-      const page = entry.page;
+      const page: Page = entry.page;
       return await fn({
         isolated: true,
         url: page.url(),
         send: async (text, onDelta, sig, sendOpts) => {
-          const res = await sendRaw(page, text, onDelta, sig, sendOpts);
+          let current = page;
+          const res = await sendWithCdpRetry(sig, onDelta, async (delta, n, resume) => {
+            if (n > 1) {
+              const reopened = await openSessionConversation(sessionId, sig);
+              if (!reopened?.page) throw new Error("Browser has been closed: no se pudo reabrir la conversación tras perder CDP.");
+              current = reopened.page;
+            }
+            return sendRaw(current, text, delta, sig, { ...sendOpts, resume });
+          });
           captureUrl(sessionId, entry);
           return res;
         },

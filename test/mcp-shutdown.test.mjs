@@ -16,7 +16,8 @@ function processStopped(pid) {
 
 for (const state of ["active", "cancelled", "unresponsive"]) {
   test(`daemon close kills descendants when a call is ${state}`, {
-    skip: process.platform !== "linux", timeout: 8000,
+    skip: process.platform !== "linux" && "Requires Linux /proc process states",
+    timeout: 8000,
   }, async (t) => {
     const cwd = fs.mkdtempSync(join(tmpdir(), "dots-mcp-shutdown-"));
     const daemon = new Daemon({ token: "public-test-token", ipcToken: "local-test-token", stateDir: cwd, mcpPort: 0, ipcPort: 0 });

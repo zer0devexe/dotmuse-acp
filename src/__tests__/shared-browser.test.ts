@@ -1,14 +1,18 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import {
   attachSharedBrowser,
   sharedBrowserArgs,
   liveClients,
+  profileHolderPid,
   CDP_FILE,
   CLIENTS_DIR,
+  LAUNCH_LOCK_FILE,
   type SharedBrowserDeps,
   type SharedBrowserOptions,
 } from "../shared-browser.js";
@@ -147,6 +151,26 @@ test("a registered but dead browser is relaunched", async (t) => {
   await h.release();
 });
 
+test("skips the stale CDP endpoint of a dead detached process", async (t) => {
+  const profileDir = tmpProfile(t);
+  const w = fakeWorld();
+  const stale = `ws://127.0.0.1:${PORT}/devtools/browser/stale`;
+  fs.mkdirSync(profileDir, { recursive: true });
+  fs.writeFileSync(path.join(profileDir, CDP_FILE), JSON.stringify({
+    port: PORT, ws: stale, detached: true, pid: 2 ** 31 - 1,
+  }));
+  const connect = w.deps.connect;
+  const attempts: string[] = [];
+  w.deps.connect = (ws, timeoutMs) => {
+    attempts.push(ws);
+    return connect(ws, timeoutMs);
+  };
+  const handle = await attachSharedBrowser(baseOpts(profileDir, w.deps));
+  assert.equal(handle.launched, true);
+  assert.deepEqual(attempts, [`ws://127.0.0.1:${PORT}/devtools/browser/fake-1`]);
+  await handle.release();
+});
+
 test("never closes a browser launched by an older dots-acp (not detached)", async (t) => {
   const profileDir = tmpProfile(t);
   const w = fakeWorld();
@@ -224,10 +248,12 @@ test("failed connect after launch kills spawned browser and removes CDP_FILE", a
       return { ...child, kill: () => { killed = true; child.kill(); } };
     },
     async connect() {
-      throw new Error("connect boom");
+      throw new Error("connect boom ws://127.0.0.1:9555/devtools/browser/private-id");
     },
   };
-  await assert.rejects(attachSharedBrowser(baseOpts(profileDir, deps)), /connect boom/);
+  await assert.rejects(attachSharedBrowser(baseOpts(profileDir, deps)), {
+    message: "Chromium arrancó, pero no pude conectar por CDP al puerto 9555.",
+  });
   assert.equal(killed, true, "spawned child must be killed when connect fails");
   assert.equal(fs.existsSync(path.join(profileDir, CDP_FILE)), false, "CDP_FILE must be cleaned up");
 });
@@ -286,4 +312,164 @@ test("records headless/visible metadata in CDP_FILE and sets attachedHidden when
 
   await second.release();
   await first.release();
+});
+
+test("profileHolderPid validates SingletonLock target, hostname, liveness and Chromium process name", {
+  skip: process.platform === "win32",
+}, (t) => {
+  const profileDir = tmpProfile(t);
+  fs.mkdirSync(profileDir, { recursive: true });
+  const lock = path.join(profileDir, "SingletonLock");
+
+  assert.equal(profileHolderPid(profileDir), null, "missing SingletonLock");
+
+  fs.symlinkSync("malformed-target", lock);
+  assert.equal(profileHolderPid(profileDir), null, "malformed target");
+
+  fs.unlinkSync(lock);
+  fs.symlinkSync(`other-host-${process.pid}`, lock);
+  assert.equal(profileHolderPid(profileDir), null, "different hostname");
+
+  const deadPid = spawnSync(process.execPath, ["-e", ""]).pid!;
+  fs.unlinkSync(lock);
+  fs.symlinkSync(`${os.hostname()}-${deadPid}`, lock);
+  assert.equal(profileHolderPid(profileDir), null, "dead PID");
+
+  if (process.platform === "linux") {
+    fs.unlinkSync(lock);
+    fs.symlinkSync(`${os.hostname()}-${process.pid}`, lock);
+    assert.equal(profileHolderPid(profileDir), null, "reused PID belonging to node, not Chromium");
+  }
+});
+
+test("launch timeout kills the spawned browser and lock timeout fails cleanly", async (t) => {
+  const profileDir = tmpProfile(t);
+  const w = fakeWorld();
+  let killed = false;
+  const timeoutDeps: SharedBrowserDeps = {
+    ...w.deps,
+    spawnBrowser() {
+      return { pid: process.pid, exited: new Promise(() => {}), hasExited: () => false, kill: () => { killed = true; } };
+    },
+  };
+  await assert.rejects(
+    attachSharedBrowser({ ...baseOpts(profileDir, timeoutDeps), launchTimeoutMs: 30, pollMs: 5 }),
+    /no abrió el puerto de depuración/,
+  );
+  assert.equal(killed, true);
+  assert.deepEqual(fs.readdirSync(path.join(profileDir, CLIENTS_DIR)), []);
+
+  // Lock held by current live PID causes lock timeout.
+  fs.writeFileSync(
+    path.join(profileDir, LAUNCH_LOCK_FILE),
+    JSON.stringify({ pid: process.pid, token: "held", ts: Date.now() }),
+    { mode: 0o600 },
+  );
+  await assert.rejects(
+    attachSharedBrowser({ ...baseOpts(profileDir, w.deps), lockTimeoutMs: 40, pollMs: 10 }),
+    /Otro proceso lleva demasiado tiempo/,
+  );
+});
+
+test("empty browser.contexts() creates a newContext, release() is idempotent and tolerates CDP close errors", async (t) => {
+  const profileDir = tmpProfile(t);
+  const w = fakeWorld();
+  let newContextCalls = 0;
+  let disconnectCalls = 0;
+  const deps: SharedBrowserDeps = {
+    ...w.deps,
+    async connect(ws, timeoutMs) {
+      const browser = await w.deps.connect(ws, timeoutMs);
+      const origClose = browser.close.bind(browser);
+      (browser as any).contexts = () => [];
+      (browser as any).newContext = async () => { newContextCalls++; return { pages: () => [] }; };
+      (browser as any).newBrowserCDPSession = async () => ({
+        send: async () => { throw new Error("cdp failed"); },
+      });
+      (browser as any).close = async () => { disconnectCalls++; return origClose(); };
+      return browser;
+    },
+  };
+  const h = await attachSharedBrowser({ ...baseOpts(profileDir, deps), closeWaitMs: 30 });
+  assert.equal(newContextCalls, 1);
+  // Second release call must be a no-op; CDP close failure must still remove CDP_FILE and disconnect.
+  await h.release();
+  await h.release();
+  assert.equal(disconnectCalls, 1);
+  assert.equal(fs.existsSync(path.join(profileDir, CDP_FILE)), false);
+});
+
+test("liveClients handles missing dir, exceptFile and corrupt client entries", (t) => {
+  const profileDir = tmpProfile(t);
+  assert.deepEqual(liveClients(profileDir), []);
+
+  const clientsDir = path.join(profileDir, CLIENTS_DIR);
+  fs.mkdirSync(clientsDir, { recursive: true });
+  const keep = path.join(clientsDir, "self.json");
+  const other = path.join(clientsDir, "other.json");
+  const corrupt = path.join(clientsDir, "corrupt.json");
+  fs.writeFileSync(keep, JSON.stringify({ pid: process.pid }));
+  fs.writeFileSync(other, JSON.stringify({ pid: process.pid }));
+  fs.writeFileSync(corrupt, "{not json");
+
+  assert.deepEqual(liveClients(profileDir, keep), [other]);
+  assert.equal(fs.existsSync(corrupt), false, "corrupt client file should be pruned");
+});
+
+test("default probeCdp detects occupied ports over HTTP and ignores mismatched DevToolsActivePort", async (t) => {
+  const profileDir = tmpProfile(t);
+  let body = JSON.stringify({ webSocketDebuggerUrl: "ws://127.0.0.1:0/devtools/browser/external" });
+  const srv = http.createServer((_req, res) => res.writeHead(200, { "content-type": "application/json" }).end(body));
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  t.after(() => { srv.closeAllConnections(); srv.close(); });
+  const port = (srv.address() as { port: number }).port;
+
+  // Omit probeCdp from deps so defaultDeps.probeCdp is exercised against our real HTTP server.
+  const w = fakeWorld();
+  const { probeCdp: _omit, ...noProbeDeps } = w.deps;
+  await assert.rejects(
+    attachSharedBrowser({ ...baseOpts(profileDir, w.deps), port, deps: noProbeDeps }),
+    /ya está en uso/,
+  );
+
+  // When /json/version returns non-string webSocketDebuggerUrl, probeCdp returns null (not occupied).
+  body = JSON.stringify({ webSocketDebuggerUrl: 123 });
+  // Spawn writes mismatched DevToolsActivePort first, then switches HTTP response to valid ws URL.
+  const deps: Partial<SharedBrowserDeps> = {
+    ...noProbeDeps,
+    spawnBrowser(_exe, args) {
+      const dir = args.find((a) => a.startsWith("--user-data-dir="))!.slice("--user-data-dir=".length);
+      fs.writeFileSync(path.join(dir, "DevToolsActivePort"), `${port + 1}\n/devtools/browser/wrong-port`);
+      const ws = `ws://127.0.0.1:${port}/devtools/browser/via-http`;
+      setTimeout(() => {
+        body = JSON.stringify({ webSocketDebuggerUrl: ws });
+        w.alive.add(ws);
+      }, 15);
+      return { pid: process.pid, exited: new Promise(() => {}), hasExited: () => false, kill: () => {} };
+    },
+  };
+  const h = await attachSharedBrowser({ ...baseOpts(profileDir, w.deps), port, deps, closeWaitMs: 20 });
+  assert.equal(h.launched, true);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(profileDir, CDP_FILE), "utf8")).ws, `ws://127.0.0.1:${port}/devtools/browser/via-http`);
+  body = "{invalid-json";
+  await h.release();
+});
+
+test("sharedBrowserArgs honors DOTS_USER_AGENT override in headless mode", (t) => {
+  const prev = process.env.DOTS_USER_AGENT;
+  t.after(() => {
+    if (prev === undefined) delete process.env.DOTS_USER_AGENT;
+    else process.env.DOTS_USER_AGENT = prev;
+  });
+  process.env.DOTS_USER_AGENT = "  CustomAgent/1.0  ";
+  const args = sharedBrowserArgs({
+    profileDir: "/p",
+    port: 9333,
+    windowClass: "dots-acp",
+    headless: true,
+    visible: false,
+    platform: "darwin",
+  });
+  assert.ok(args.includes("--user-agent=CustomAgent/1.0"));
+  assert.ok(!args.some((a) => a.startsWith("--class=")));
 });

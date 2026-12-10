@@ -118,7 +118,7 @@ export async function* promptViaDaemon(
     });
   } catch (e: any) {
     if (signal.aborted) return;
-    throw new Error(`No se puede contactar con el daemon (¿está corriendo 'dots-acp serve'?): ${e?.message ?? e}`);
+    throw new Error(`No se puede contactar con el daemon (¿está corriendo 'dots-acp serve'?): ${e?.message ?? e}`, { cause: e });
   }
   if (res.status === 401) throw new Error(`El daemon rechazó el token IPC (${join(CONFIG_DIR, "ipc-token")} o DOTS_IPC_TOKEN).`);
   if (!res.ok || !res.body) throw new Error(`daemon respondió ${res.status}`);
@@ -137,4 +137,5 @@ export async function* promptViaDaemon(
       }
     }
   } catch (e: any) { if (signal.aborted) return; throw e; }
+  if (!signal.aborted) throw new Error("El daemon cerró el flujo de respuesta antes de finalizar el turno.");
 }

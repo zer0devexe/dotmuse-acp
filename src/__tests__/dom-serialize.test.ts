@@ -99,7 +99,8 @@ class FakeElement {
   }
 
   closest(selectorList: string): FakeElement | null {
-    let cur: FakeElement | null = this;
+    if (this.matches(selectorList)) return this;
+    let cur = this.parentNode;
     while (cur) {
       if (cur.matches(selectorList)) return cur;
       cur = cur.parentNode;
@@ -126,14 +127,14 @@ class FakeElement {
   }
 
   compareDocumentPosition(other: FakeElement): number {
-    let root: FakeElement = this;
-    while (root.parentNode) root = root.parentNode;
+    let root = this.parentNode;
+    while (root?.parentNode) root = root.parentNode;
     const order: FakeElement[] = [];
     const visit = (el: FakeElement) => {
       order.push(el);
       for (const c of el.childNodes) if (c.nodeType === 1) visit(c as FakeElement);
     };
-    visit(root);
+    visit(root ?? this);
     const a = order.indexOf(this);
     const b = order.indexOf(other);
     return a >= 0 && b > a ? FAKE_NODE.DOCUMENT_POSITION_FOLLOWING : 0;
@@ -315,7 +316,7 @@ function createDomFakeBrowser(kind: Backend) {
       };
       return loc;
     },
-    evaluate: async (fn: Function, arg: unknown) => {
+    evaluate: async (fn: (...args: any[]) => unknown, arg: unknown) => {
       // Run `fn.toString()` in an isolated VM context so any accidental closure over Node globals fails!
       const document = getDocument();
       const compiled = vm.runInNewContext(`(${fn.toString()})`, {
@@ -866,6 +867,48 @@ test("Muse link cards keep their URL instead of only the card text", async (t) =
   );
   assert.equal(reason, "end_turn");
   assert.equal(received, "Mira https://github.com/x/y y [la doc](https://docs.example.com/a) y https://example.org/ya");
+});
+
+test("Muse unwraps Meta redirector links (l.meta.ai/?u=...) to the real target", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dots-dom-redirect-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const fake = createDomFakeBrowser("meta");
+  const muse = makeBackend("meta", root, fake);
+  const wrap = (host: string, target: string) =>
+    `https://${host}/?u=${encodeURIComponent(target)}&h=AT0abc`;
+  const md = (u: string) => u.replace(/[()]/g, (c) => (c === "(" ? "%28" : "%29"));
+  fake.onSent(() => {
+    setTimeout(() => {
+      fake.setAssistant("m-redir", [
+        el("p", {
+          children: [
+            "PR ",
+            el("a", { attrs: { href: wrap("l.meta.ai", "https://github.com/zer0devexe/dotmuse-acp/pull/4") }, children: ["aquí"] }),
+            " y ",
+            el("a", { attrs: { href: wrap("l.facebook.com", "https://example.org/x?a=1&b=2") }, children: ["fb"] }),
+            " y ",
+            el("a", { attrs: { href: wrap("l.meta.ai", "javascript:alert(1)") }, children: ["malo"] }),
+            " y ",
+            el("a", { attrs: { href: wrap("l.meta.ai", "https://evil.example/a\n[x](y)") }, children: ["ctl"] }),
+            " y ",
+            el("a", { attrs: { href: wrap("l.meta.ai", "https://en.wikipedia.org/wiki/Foo_(bar)?q=1") }, children: ["wiki"] }),
+          ],
+        }),
+      ]);
+    }, 15);
+  });
+  let received = "";
+  const reason = await muse.runTurn("sess-redir", new AbortController().signal, (conv) =>
+    conv.send("Dame el PR", (chunk) => { received += chunk; }, new AbortController().signal),
+  );
+  assert.equal(reason, "end_turn");
+  assert.equal(
+    received,
+    "PR [aquí](https://github.com/zer0devexe/dotmuse-acp/pull/4) y [fb](https://example.org/x?a=1&b=2) y " +
+      `[malo](${md(wrap("l.meta.ai", "javascript:alert(1)"))}) y ` +
+      `[ctl](${md(wrap("l.meta.ai", "https://evil.example/a\n[x](y)"))}) y ` +
+      "[wiki](https://en.wikipedia.org/wiki/Foo_%28bar%29?q=1)",
+  );
 });
 
 test("Muse links leave a matching label in tool JSON intact and preserve nested Markdown fences", async (t) => {

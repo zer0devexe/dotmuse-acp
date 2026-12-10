@@ -137,7 +137,7 @@ test("delegate without waiting returns an id; delegate_status reports progress a
   assert.match(list, /- d1 → J\.A\.R\.V\.I\.S: terminado/);
 });
 
-test("Friday delegates through MCP and a Friday task's tools are relayed to the parent chat", async (t) => {
+test("F.R.I.D.A.Y delegates through MCP and a F.R.I.D.A.Y task's tools are relayed to the parent chat", async (t) => {
   const { client, cwd, sessionId, prompt, nextPermission, answer, registrations, mcp, toolOutputs } = await setup(t, {
     DOTS_ACP_FAKE_DELAY_MS: "300", DOTS_MCP_TOOL_QUIET_MS: "200",
   });
@@ -147,7 +147,7 @@ test("Friday delegates through MCP and a Friday task's tools are relayed to the 
   const parent = registrations.find((r) => r.sessionId === sessionId);
   assert.equal(parent.delegate, true);
 
-  // Friday (via its MCP connector) hands a task to Jarvis and waits for it.
+  // F.R.I.D.A.Y (via its MCP connector) hands a task to J.A.R.V.I.S and waits for it.
   const jarvisTask = script(tools({ name: "write_file", path: "jarvis.txt", content: "J" }), "Jarvis terminó.");
   const delegated = mcp("delegate", { toolToken: parent.toolToken, assistant: "jarvis", task: jarvisTask });
   const ask = await nextPermission();
@@ -163,13 +163,13 @@ test("Friday delegates through MCP and a Friday task's tools are relayed to the 
   assert.equal(fs.readFileSync(join(cwd, "jarvis.txt"), "utf8"), "J");
   assert.equal((await turn).stopReason, "end_turn");
 
-  // Jarvis hands a task to Friday: Friday's own MCP calls ask in the parent chat too.
+  // J.A.R.V.I.S hands a task to F.R.I.D.A.Y: F.R.I.D.A.Y's own MCP calls ask in the parent chat too.
   await client.call("session/set_config_option", { sessionId, configId: "model", value: "jarvis" });
   const second = prompt(script(tools({ name: "delegate", assistant: "friday", task: "Escribe friday.txt" }), "Ok."));
   answer(await nextPermission());
   const child = await waitForRegistration(registrations, (id) => id !== sessionId);
   assert.equal(child.delegate, "nested");
-  // A delegated Friday cannot delegate either.
+  // A delegated F.R.I.D.A.Y cannot delegate either.
   const nested = await mcp("delegate", { toolToken: child.toolToken, assistant: "jarvis", task: "x" });
   assert.equal(nested.isError, true);
   assert.match(nested.content[0].text, /no puede delegar/);
@@ -250,7 +250,7 @@ test("at most 2 delegated tasks at once; 'allow always' skips later prompts; the
 });
 
 test("a turn that ends with tasks still running waits for them, keeps their permission prompts in the turn and hands the results back", async (t) => {
-  const { prompt, nextPermission, answer, client, cwd, sessionId, updates, toolOutputs, waitFor } = await setup(t);
+  const { prompt, nextPermission, answer, client, cwd, sessionId, updates, waitFor } = await setup(t);
   const task = script({ reply: tools({ name: "write_file", path: "api.txt", content: "API" }), delay: 300 }, "API lista en api.txt.");
   let settled = false;
   const turn = prompt(script(
@@ -374,7 +374,7 @@ test("a task that outlives DOTS_DELEGATE_TIMEOUT_MS is cancelled and reported as
   assert.match(result, /^error: \[encargo d1 · J\.A\.R\.V\.I\.S · tiempo agotado \(1 s\)\]/);
 });
 
-test("Friday through MCP: delegating to itself is refused, and its turn waits for Jarvis and gets the results back", async (t) => {
+test("F.R.I.D.A.Y through MCP: delegating to itself is refused, and its turn waits for J.A.R.V.I.S and gets the results back", async (t) => {
   const { client, sessionId, prompt, nextPermission, answer, registrations, mcp, updates } = await setup(t, {
     DOTS_ACP_FAKE_DELAY_MS: "300", DOTS_MCP_TOOL_QUIET_MS: "200",
   });
@@ -522,4 +522,29 @@ test("finished uncollected delegation results are retained at capacity", async (
   assert.equal(host.delegations.size, 20);
   assert.equal(host.delegations.has("d1"), false);
   assert.match(await collect("d2"), /resultado d2/);
+});
+
+test("a cancelled delegation still counts against the limit while its runner exits", async () => {
+  const host = { depth: 0, delegations: new Map(), delegateSeq: 0 };
+  const turn = new AbortController();
+  let finish;
+  const deps = {
+    resolve: () => ({ id: "target", name: "Target" }),
+    choices: ["target"],
+    blocksInline: () => undefined,
+    maxActive: 1,
+    run: () => new Promise((resolve) => { finish = resolve; }),
+  };
+  const call = { name: "delegate", task: "task", wait: false };
+  await runDelegateTool(host, call, turn.signal, deps);
+  const first = host.delegations.get("d1");
+  first.abort.abort();
+  await first.done;
+  assert.equal(first.state, "cancelled");
+  assert.match(await runDelegateTool(host, call, turn.signal, deps), /el máximo es 1/);
+  finish({ reason: "cancelled", text: "" });
+  await Promise.resolve();
+  turn.abort();
+  assert.match(await runDelegateTool(host, call, turn.signal, deps), /turno cancelado/);
+  assert.equal(host.delegateSeq, 1);
 });
