@@ -56,7 +56,7 @@ export function connectorSteps(url: string | null, fixed = false): string {
   ].join("\n");
   const base = url ?? "https://<URL-del-túnel>";
   return [
-    url ? `URL actual del túnel: ${url}` : "No encuentro el túnel cloudflared (¿está activo dotmuse-cloudflared.service?).",
+    url ? `URL actual del túnel: ${url}` : "No encuentro el túnel cloudflared (¿está activo dotmuse-tunnel.service?).",
     "El túnel rápido de cloudflared cambia de URL en cada reinicio; hay que actualizar el conector:",
     "  1. ChatGPT > Ajustes > Conectores > DotA.Y (MCP) > editar la URL del servidor.",
     `  2. Pon ${base}/mcp/<token>  (el token está en ~/.config/dots-acp/mcp-token; no lo compartas).`,
