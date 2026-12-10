@@ -87,7 +87,13 @@ systemctl --user daemon-reload
 systemctl --user enable --now dotmuse-mcp-daemon.service dotmuse-cloudflared.service
 ```
 
-Para ver la URL activa si usas Quick Tunnel:
+Para ver la URL activa del túnel (Named Tunnel vía `DOTS_TUNNEL_URL` o `~/.cloudflared/*.yml`, o Quick Tunnel vía las métricas de cloudflared) y los pasos para configurar el conector, ejecuta:
+
+```bash
+dots-acp tunnel-url
+```
+
+No imprime el token. Alternativa manual si usas Quick Tunnel:
 
 ```bash
 echo "$(journalctl --user -u dotmuse-cloudflared.service -n 200 --no-pager | grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' | tail -n1)/mcp/$(cat ~/.config/dots-acp/mcp-token)"

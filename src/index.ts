@@ -3,6 +3,7 @@ import { runLogin } from "./login.js";
 import { runServe } from "./mcp/daemon.js";
 import { closeContext } from "./browser.js";
 import { log } from "./log.js";
+import { runTunnelUrl } from "./tunnel.js";
 
 const cmd = process.argv[2];
 const shutdown = new AbortController();
@@ -18,7 +19,7 @@ function stop(signal: NodeJS.Signals) {
 
 for (const signal of signals) process.on(signal, stop);
 try {
-  await (cmd === "login" ? runLogin() : cmd === "serve" ? runServe(shutdown.signal) : runAgent(shutdown.signal));
+  await (cmd === "tunnel-url" ? runTunnelUrl() : cmd === "login" ? runLogin() : cmd === "serve" ? runServe(shutdown.signal) : runAgent(shutdown.signal));
   if (shutdown.signal.aborted && cmd !== "serve") process.exit();
 } catch (e: any) {
   log("error fatal:", e?.stack ?? e);
