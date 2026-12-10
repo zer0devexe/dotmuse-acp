@@ -1,5 +1,6 @@
 import type { BrowserContext, Page } from "playwright";
 import { DATA_DIR, browserProfileDir, browserCdpPort } from "./paths.js";
+import fs from "node:fs";
 import path from "node:path";
 import { BACKEND, urlFor, selectorsFor, type Backend } from "./selectors.js";
 import { log } from "./log.js";
@@ -43,7 +44,15 @@ export function parseMs(value: string | undefined, fallback: number): number {
   return Number.isFinite(n) && n >= 0 ? n : fallback;
 }
 
-export const RESPONSE_TIMEOUT_MS = parseMs(process.env.DOTS_TIMEOUT_MS, 300_000);
+/** Turn timeout: env DOTS_TIMEOUT_MS wins, then config.json {"timeoutMs": n}, then 5 min. */
+function configTimeoutMs(): string | undefined {
+  try {
+    const v = JSON.parse(fs.readFileSync(path.join(DATA_DIR, "config.json"), "utf8"))?.timeoutMs;
+    return v === undefined ? undefined : String(v);
+  } catch { return undefined; }
+}
+
+export const RESPONSE_TIMEOUT_MS = parseMs(process.env.DOTS_TIMEOUT_MS ?? configTimeoutMs(), 300_000);
 
 const FILLER_PREFIX =
   /^(?:(?:vale|ok|okay|perfecto|entendido|claro|bien|ahora|enseguida|en seguida|primero|luego|despues|a continuacion|entonces|bueno|genial|listo|de acuerdo|si|sure|alright|great|now|first|next|then|got it)[,.;:\s]+)+/;
@@ -635,7 +644,7 @@ const TURN_LOCK_FILE = path.join(PROFILE_DIR, TURN_LOCK_FILE_NAME);
 const supportsNewChat = Boolean(selectors.newChatButton) && !PINNED_URL;
 const newChatSettleMs = opts?.newChatSettleMs ?? 4_000;
 // Muse renders the side panel (and its "+") ~1 s after the composer: checking once right away misses it.
-const newChatButtonWaitMs = opts?.newChatButtonWaitMs ?? parseMs(process.env.DOTS_NEW_CHAT_WAIT_MS, 8_000);
+const newChatButtonWaitMs = opts?.newChatButtonWaitMs ?? parseMs(process.env.DOTS_NEW_CHAT_WAIT_MS, 5_000);
 const newChatUrl = opts?.newChatUrl !== undefined ? opts.newChatUrl : (IS_META ? process.env.DOTS_MUSE_NEW_CHAT_URL?.trim() || "" : "");
 
 const CDP_PORT = browserCdpPort(kind, kind === BACKEND ? process.env.DOTS_CDP_PORT : undefined);

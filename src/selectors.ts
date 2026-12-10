@@ -77,12 +77,11 @@ const metaSelectors: typeof chatgptSelectors = {
   // logs "no_button" and falls back to the shared conversation (turns run one at a time). See notes/selectors.md.
   newChatButtonExact: 'button[data-testid="hatch-chat-compose"]:visible',
   newChatButton: [
-    // Verified live 2026-12-09: the "+" next to "Side chats" in the left panel is
-    // <button data-testid="hatch-chat-compose" aria-label="New side chat" title="New side chat">.
-    // There is no stable new-chat URL (/new and /chat/new just render the main chat).
+    // Verified live 2026-12-10: "+" next to "Chats paralelos" is button[data-testid="hatch-chat-compose"][aria-label="Nuevo chat paralelo"].
     'button[data-testid="hatch-chat-compose"]:visible',
+    '[data-testid*="chat-compose" i]:visible',
     // Accessible name of the "+" (English / Spanish UI).
-    ...["New chat", "New side chat", "New conversation", "Start a new chat", "Start new chat", "Nuevo chat", "Nueva conversación", "Nuevo chat lateral"]
+    ...["New chat", "New side chat", "New conversation", "Start a new chat", "Start new chat", "Nuevo chat", "Nueva conversación", "Nuevo chat lateral", "New parallel chat", "Nuevo chat paralelo"]
       .flatMap((n) => [`button[aria-label*="${n}" i]:visible`, `a[aria-label*="${n}" i]:visible`, `[role="button"][aria-label*="${n}" i]:visible`, `[title*="${n}" i]:visible`]),
     // Bare "New" / "Create" only inside the side navigation, where they can only mean a new item.
     ...["New", "Create", "Nuevo", "Nueva", "Crear"]

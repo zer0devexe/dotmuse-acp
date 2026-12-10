@@ -120,6 +120,13 @@ systemctl --user daemon-reload
 systemctl --user enable --now dotmuse-mcp.service dotmuse-tunnel.service
 ```
 
+Para ver la URL activa del túnel (Named Tunnel vía `DOTS_TUNNEL_URL` o `~/.cloudflared/*.yml`, o Quick Tunnel vía las métricas de cloudflared) y los pasos para configurar el conector, ejecuta:
+
+```bash
+dots-acp tunnel-url
+```
+
+No imprime el token. 
 Comandos útiles de operación y diagnóstico:
 
 ```bash

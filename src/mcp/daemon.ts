@@ -1,3 +1,4 @@
+import { connectorSteps, getTunnelUrl } from "../tunnel.js";
 import http from "node:http";
 import fs from "node:fs";
 import { CONFIG_DIR } from "../paths.js";
@@ -523,7 +524,8 @@ export class Daemon {
     }
     res.writeHead(200, { "content-type": "application/x-ndjson" });
     if (!this.activeSubs().length) {
-      res.end(JSON.stringify({ error: NO_SUB_ERROR }) + "\n");
+      const steps = (({ url, fixed }) => connectorSteps(url, fixed))(await getTunnelUrl());
+      res.end(JSON.stringify({ error: NO_SUB_ERROR + "\n" + steps + "\n(Ejecuta `dots-acp tunnel-url` para volver a verlo.)" }) + "\n");
       return;
     }
     res.flushHeaders();

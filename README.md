@@ -76,13 +76,17 @@ El archivo de configuración se guarda en `~/.config/dots-acp/config.json` (o `%
 {
   "names": { "dot": "F.R.I.D.A.Y", "muse": "J.A.R.V.I.S" },
   "ids": { "dot": "friday", "muse": "jarvis" },
-  "transport": "mcp-events"
+  "transport": "mcp-events",
+  "timeoutMs": 300000,
+  "maxToolSteps": 25
 }
 ```
 
 - **`names`**: nombres visibles en el selector de modelos (por defecto `"Dot"` y `"Muse"`). También configurables con `DOTS_DOT_NAME` y `DOTS_MUSE_NAME`.
 - **`ids`**: identificadores de modelo expuestos al cliente ACP (por defecto `"dot"` y `"muse"`). Útil si prefieres exponer `"friday"` y `"jarvis"` o mantener compatibilidad con hilos anteriores. En cualquier caso, los cuatro alias (`dot`, `muse`, `friday`, `jarvis`) se aceptan siempre al cambiar de modelo y en la herramienta `delegate`.
 - **`transport`**: fija `"mcp-events"` para usar el transporte oficial en **Dot** (añádelo **solo tras** conectar `dots-acp serve` y confirmar `subscriptions >= 1`). `DOTS_TRANSPORT` tiene prioridad sobre `config.json`. **Muse** usa siempre navegador local.
+- **`timeoutMs`**: tiempo máximo de espera por respuesta en ms (por defecto `300000`). `DOTS_TIMEOUT_MS` tiene prioridad.
+- **`maxToolSteps`**: máximo de pasos de herramientas por turno (por defecto `25`, tope `200`). `DOTS_MAX_TOOL_STEPS` tiene prioridad.
 
 ### Variables de entorno `DOTS_*`
 
@@ -122,7 +126,7 @@ El archivo de configuración se guarda en `~/.config/dots-acp/config.json` (o `%
 | `DOTS_MUSE_NAME` | `Muse` | Nombre visible de Muse; sobrescribe `names.muse` de `config.json`. |
 | `DOTS_MUSE_NEW_CHAT_URL` | — | URL opcional que abre un chat vacío en Muse si falla el selector del botón `+`. |
 | `DOTS_NAME` | — | Nombre de tu Dot en la barra lateral si tienes varios. |
-| `DOTS_NEW_CHAT_WAIT_MS` | `8000` | Tiempo máximo en ms esperando el botón de chat nuevo. |
+| `DOTS_NEW_CHAT_WAIT_MS` | `5000` | Tiempo máximo en ms esperando el botón de chat nuevo. |
 | `DOTS_PROFILE_DIR` | — | Carpeta del perfil de Chromium; por defecto `profile` (Dot) o `meta-profile` (Muse) dentro de `DOTS_DATA_DIR`. |
 | `DOTS_QUIET_MS` | `20000` | Silencio en ms sin cambios en la página antes de dar la respuesta por terminada. |
 | `DOTS_SETTLE_MS` | `4000` | Tiempo en ms esperando que la página se estabilice antes de leer la respuesta. |

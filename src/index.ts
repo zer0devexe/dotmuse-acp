@@ -4,6 +4,7 @@ import { runLogin } from "./login.js";
 import { rotateToken, runServe } from "./mcp/daemon.js";
 import { closeContext } from "./browser.js";
 import { flushLog, log } from "./log.js";
+import { runTunnelUrl } from "./tunnel.js";
 
 const cmd = process.argv[2];
 if (cmd === "--help" || cmd === "-h" || cmd === "help") {
@@ -14,6 +15,7 @@ if (cmd === "--help" || cmd === "-h" || cmd === "help") {
     "  login          Abre Chromium para iniciar sesión en Dot (o Muse con DOTS_BACKEND=meta)\n" +
     "  doctor [--json]  Diagnostica la instalación y el estado local\n" +
     "  serve          Arranca el daemon MCP + IPC local para herramientas nativas y MCP Events\n" +
+    "  tunnel-url     Muestra la URL del túnel y los pasos del conector (sin token)\n" +
     "  rotate-token https://<tu-host>  Regenera el token MCP e imprime la URL para ChatGPT\n" +
     "  --help, -h     Muestra esta ayuda\n\n" +
     "Variables útiles:\n" +
@@ -57,7 +59,7 @@ async function run() {
 
   for (const signal of signals) process.on(signal, stop);
   try {
-    await (cmd === "login" ? runLogin() : cmd === "serve" ? runServe(shutdown.signal) : runAgent(shutdown.signal));
+    await (cmd === "tunnel-url" ? runTunnelUrl() : cmd === "login" ? runLogin() : cmd === "serve" ? runServe(shutdown.signal) : runAgent(shutdown.signal));
     await flushLog();
     if (shutdown.signal.aborted && cmd !== "serve") process.exit();
   } catch (e: any) {
