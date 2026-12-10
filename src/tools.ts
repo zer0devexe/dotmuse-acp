@@ -4,13 +4,21 @@
 import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
+import { DATA_DIR } from "./paths.js";
 
 export const TOOLS_ENABLED = process.env.DOTS_TOOLS !== "0";
 const posInt = (v: string | undefined, def: number, max: number) => {
   const n = Number(v);
   return Number.isFinite(n) && n >= 1 ? Math.min(Math.floor(n), max) : def;
 };
-export const MAX_TOOL_STEPS = posInt(process.env.DOTS_MAX_TOOL_STEPS, 25, 200);
+/** Env DOTS_MAX_TOOL_STEPS wins, then config.json {"maxToolSteps": n}, then 25 (cap 200). */
+function configMaxSteps(): string | undefined {
+  try {
+    const v = JSON.parse(fs.readFileSync(path.join(DATA_DIR, "config.json"), "utf8"))?.maxToolSteps;
+    return v === undefined ? undefined : String(v);
+  } catch { return undefined; }
+}
+export const MAX_TOOL_STEPS = posInt(process.env.DOTS_MAX_TOOL_STEPS ?? configMaxSteps(), 25, 200);
 export const MAX_CALLS_PER_STEP = 8;
 const MAX_OUTPUT = posInt(process.env.DOTS_TOOL_OUTPUT_CHARS, 12_000, 200_000);
 export const TOOL_PROCESS_GRACE_MS = 3_000;
