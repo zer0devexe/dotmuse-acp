@@ -30,7 +30,7 @@ Usa `dots-acp doctor --json` para obtener un objeto con `ok` y `checks`. Cada co
 
 ## Instalación e inicio rápido
 
-Requiere **Node.js 20.19+, 22.13+ o 24+** (el runtime funciona en Node 20+, pero desarrollo y `pnpm run lint` con ESLint 10 exigen `^20.19.0 || ^22.13.0 || >=24`) y **[pnpm](https://pnpm.io)** (`corepack enable`). En Windows, consulta además [`docs/windows.md`](docs/windows.md).
+Requiere **Node.js 22.13+ o 24+** (recomendado: Node 26 LTS) y **[pnpm](https://pnpm.io)** (`corepack enable`). En Windows, consulta además [`docs/windows.md`](docs/windows.md).
 
 ### 1. Clonar, instalar y compilar
 
@@ -208,7 +208,7 @@ Usa `dots-acp doctor --json` para obtener un objeto con `ok` y `checks`. Cada co
 
 ## Desarrollo
 
-Para desarrollar y ejecutar el linter (`pnpm run lint`), **ESLint 10** exige **Node.js `^20.19.0 || ^22.13.0 || >=24`** (declarado en `engines.node` de `package.json`; el runtime funciona a partir de Node 20+).
+Para desarrollar y ejecutar el linter (`pnpm run lint`), **ESLint 10** exige **Node.js `^22.13.0 || >=24`** (declarado en `engines.node` de `package.json`).
 
 ```bash
 pnpm run build      # compila src/ con TypeScript 7 (tsc)

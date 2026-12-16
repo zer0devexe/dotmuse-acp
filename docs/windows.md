@@ -2,7 +2,7 @@
 
 ## Instalar desde PowerShell
 
-Instala Git, Node.js 20 o posterior y pnpm (`corepack enable` o `npm install -g pnpm`). Comprueba que `git`, `node` y `pnpm` están en el `PATH` de la terminal y de T3 Code. Si acabas de instalar Node.js, reinicia T3 Code para que herede el `PATH` actualizado.
+Instala Git, Node.js 22.13 o posterior y pnpm (`corepack enable` o `npm install -g pnpm`). Comprueba que `git`, `node` y `pnpm` están en el `PATH` de la terminal y de T3 Code. Si acabas de instalar Node.js, reinicia T3 Code para que herede el `PATH` actualizado.
 
 ```powershell
 git clone https://github.com/zer0devexe/dotmuse-acp.git
