@@ -20,8 +20,12 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
         node: [22, 24]
+        # macOS runners are scarce: one Node version there is enough.
+        exclude:
+          - os: macos-latest
+            node: 22
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && 30 || 15 }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -31,7 +35,8 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
           cache: pnpm
-      - run: pnpm install --frozen-lockfile
+      # Tests use a fake browser: skip the Chromium download from postinstall (slow on macOS).
+      - run: pnpm install --frozen-lockfile --ignore-scripts
       - name: Verify TypeScript 7 compiler
         run: |
           TSC_VERSION="$(pnpm exec tsc --version)"

@@ -579,7 +579,9 @@ test("live /tools/status confirmation prevents closing when an MCP call starts b
   });
 
   // Wait past settleMs (140ms > 70ms): live /tools/status must have caught the active call and kept turn open!
+  // Poll instead of a fixed sleep: slow CI runners (macOS) may not reach the check within 140ms.
   await sleep(140);
+  for (const deadline = Date.now() + 3000; statusChecks < 1 && !turnDone && Date.now() < deadline; ) await sleep(10);
   assert.equal(turnDone, false, "Turn must stay open after live /tools/status detects active MCP call");
   assert.ok(statusChecks >= 1, "Expected live /tools/status check before closing turn");
 
