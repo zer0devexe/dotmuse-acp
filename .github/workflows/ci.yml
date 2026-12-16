@@ -20,6 +20,10 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
         node: [22, 24]
+        # macOS runners are scarce: one Node version there is enough.
+        exclude:
+          - os: macos-latest
+            node: 22
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ matrix.os == 'macos-latest' && 30 || 15 }}
     steps:

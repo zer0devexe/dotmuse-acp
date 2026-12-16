@@ -119,6 +119,8 @@ test("CLI ACP agent exits 130 on SIGINT and ignores duplicate signals", {
 
   const exited = new Promise<number | null>((resolve) => child.once("exit", (code) => resolve(code)));
   child.kill("SIGINT");
+  // Let the SIGINT handler run first: two back-to-back signals can be delivered in either order.
+  await new Promise((r) => setTimeout(r, 200));
   child.kill("SIGTERM"); // second signal after abort must not overwrite exitCode 130
   assert.equal(await exited, 130);
 });
