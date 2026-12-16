@@ -23,7 +23,7 @@
     "node": "^22.13.0 || >=24"
   },
   "dependencies": {
-    "@agentclientprotocol/sdk": "2.13.0",
+    "@agentclientprotocol/sdk": "2.15.0",
     "playwright": "^1.65.2"
   },
   "devDependencies": {
