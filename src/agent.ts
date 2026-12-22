@@ -2,9 +2,11 @@ import { Readable, Writable } from "node:stream";
 import { randomUUID } from "node:crypto";
 import type { Page } from "playwright";
 import { agent, ndJsonStream, PROTOCOL_VERSION, RequestError } from "@agentclientprotocol/sdk";
-import { toDotText, AVAILABLE_COMMANDS } from "./prompt.js";
+import { cleanPrompt, toDotText, AVAILABLE_COMMANDS } from "./prompt.js";
 import { openDot, sendAndStream, closeContext, DOTS_NAME, RESPONSE_TIMEOUT_MS } from "./browser.js";
+import { dispatch, isDispatch } from "./t3dispatch.js";
 import { promptViaDaemon } from "./mcp/client.js";
+import { T3_TOOLS_ENABLED, T3_TOOLS_INSTRUCTIONS, MAX_TOOL_ROUNDS, parseToolCalls, toolResultsMessage } from "./t3tools.js";
 
 const MCP = process.env.DOTS_TRANSPORT === "mcp-events";
 /** Test mode (see test/README.md): no browser, echo the prompt back. */
@@ -32,8 +34,31 @@ async function mcpTurn(sessionId: string, text: string, onChunk: (t: string) => 
 }
 import { log } from "./log.js";
 
-type Session = { page: Promise<Page>; abort?: AbortController; busy: Promise<unknown> };
+type Session = { page: Promise<Page>; abort?: AbortController; busy: Promise<unknown>; toolsIntroduced?: boolean };
 const sessions = new Map<string, Session>();
+
+/** Browser turn with the read-only T3 tool loop (`T3>` lines in the Dot's reply). */
+async function browserTurn(s: Session, text: string, onChunk: (t: string) => void, signal: AbortSignal) {
+  const page = await s.page;
+  if (T3_TOOLS_ENABLED && !s.toolsIntroduced) {
+    text = `${T3_TOOLS_INSTRUCTIONS}\n\n${text}`;
+    s.toolsIntroduced = true;
+  }
+  for (let round = 0; ; round++) {
+    let reply = "";
+    const reason = await sendAndStream(page, text, (c) => { reply += c; onChunk(c); }, signal);
+    if (reason !== "end_turn" || !T3_TOOLS_ENABLED || signal.aborted) return reason;
+    const calls = parseToolCalls(reply);
+    if (!calls.length) return reason;
+    if (round >= MAX_TOOL_ROUNDS) {
+      onChunk(`\n\n[dots-acp] Límite de ${MAX_TOOL_ROUNDS} rondas de comandos T3 alcanzado.`);
+      return reason;
+    }
+    onChunk(`\n\n[dots-acp] Ejecutando ${calls.length} comando(s) T3…\n\n`);
+    text = await toolResultsMessage(calls, signal);
+    if (signal.aborted) return "cancelled" as const;
+  }
+}
 
 export async function runAgent() {
   const app = agent({ name: "dots-acp" })
@@ -77,11 +102,20 @@ export async function runAgent() {
             update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: chunk } },
           });
         };
+        const userText = cleanPrompt(rawText);
+        if (!FAKE && isDispatch(userText)) {
+          try {
+            onChunk(await dispatch(userText, s.abort.signal));
+            return { stopReason: "end_turn" as const };
+          } finally {
+            s.abort = undefined;
+          }
+        }
         const reason = MCP
           ? await mcpTurn(params.sessionId, text, onChunk, s.abort.signal)
           : FAKE
           ? await fakeTurn(text, onChunk, s.abort.signal)
-          : await sendAndStream(await s.page, text, onChunk, s.abort.signal);
+          : await browserTurn(s, text, onChunk, s.abort.signal);
         s.abort = undefined;
         return { stopReason: reason };
       });

@@ -20,6 +20,11 @@ export function cleanPrompt(raw: string): string {
 /** Slash commands advertised to the client. Advertising "goal" enables T3 Code's /goal. */
 export const AVAILABLE_COMMANDS = [
   {
+    name: "enviar",
+    description: "Envía un encargo a un hilo existente de un proyecto autorizado",
+    input: { hint: "<id-proyecto> <id-hilo> <encargo>" },
+  },
+  {
     name: "goal",
     description: "Da al Dot un objetivo para que trabaje en él hasta terminarlo",
     input: { hint: "objetivo (o: clear)" },

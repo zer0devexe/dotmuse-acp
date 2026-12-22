@@ -21,8 +21,17 @@ export async function getContext(headless = HEADLESS): Promise<BrowserContext> {
     fs.mkdirSync(PROFILE_DIR, { recursive: true });
     ctxPromise = chromium.launchPersistentContext(PROFILE_DIR, {
       headless,
+      // Optional: use a system browser (e.g. Omarchy's /usr/bin/chromium) instead of Playwright's bundled Chromium.
+      executablePath: process.env.DOTS_BROWSER_PATH || undefined,
       viewport: { width: 1280, height: 900 },
-      args: ["--disable-blink-features=AutomationControlled"],
+      args: [
+        "--disable-blink-features=AutomationControlled",
+        ...(process.env.DOTS_PASSWORD_STORE ? [`--password-store=${process.env.DOTS_PASSWORD_STORE}`] : []),
+        // DOTS_BROWSER_ARGS: extra Chromium flags (space-separated), e.g. --class=dots-acp so the WM can hide the window.
+        ...(process.env.DOTS_BROWSER_ARGS?.split(/\s+/).filter(Boolean) ?? []),
+      ],
+      // DOTS_PASSWORD_STORE (e.g. gnome-libsecret) lets the profile reuse cookies encrypted by the system keyring.
+      ignoreDefaultArgs: process.env.DOTS_PASSWORD_STORE ? ["--password-store=basic", "--use-mock-keychain"] : undefined,
     });
     ctxPromise.then((c) => c.on("close", () => (ctxPromise = null))).catch(() => (ctxPromise = null));
   }
@@ -118,6 +127,40 @@ async function repliesAfter(page: Page, sent: string): Promise<{ id: string; tex
   );
 }
 
+const normText = (t: string) => t.replace(/\s+/g, " ").trim();
+
+/** Waits until the number of message rows stops changing, then returns the normalized texts of the Dot's rows. */
+function dotTexts(page: Page): Promise<string[]> {
+  return page.evaluate(
+      ({ msg, md }) =>
+        Array.from(document.querySelectorAll(msg)).map((el) => {
+          const body = (el.querySelector(md) as HTMLElement | null) ?? (el as HTMLElement);
+          return body.innerText ?? "";
+        }),
+      { msg: selectors.assistantMessage, md: selectors.assistantMarkdown },
+    );
+}
+
+function countTexts(texts: string[]): Map<string, number> {
+  const m = new Map<string, number>();
+  for (const t of texts.map(normText).filter(Boolean)) m.set(t, (m.get(t) ?? 0) + 1);
+  return m;
+}
+
+async function settledDotTexts(page: Page): Promise<Map<string, number>> {
+  let last = -1;
+  let stableSince = Date.now();
+  const deadline = Date.now() + 10_000;
+  let texts: string[] = [];
+  while (Date.now() < deadline) {
+    texts = await dotTexts(page);
+    if (texts.length !== last) { last = texts.length; stableSince = Date.now(); }
+    else if (Date.now() - stableSince >= 1_500) break;
+    await page.waitForTimeout(250);
+  }
+  return countTexts(texts);
+}
+
 /**
  * Sends `text` and streams the reply. `onDelta` receives incremental text.
  * Resolves when streaming ends, timeout, or abort.
@@ -141,8 +184,9 @@ async function sendAndStreamNow(
   onDelta: (chunk: string) => void,
   signal: AbortSignal,
 ): Promise<"end_turn" | "cancelled"> {
-  // Let lazily-loaded history settle, then remember every message already on screen.
-  const seen = new Set<string>();
+  // Let lazily-loaded history settle, then remember every Dot message already on screen,
+  // so old rows that render late (after our message) are never streamed as the reply.
+  const seen = await settledDotTexts(page);
   const mineBefore = await countMine(page, text);
   // Type, making sure the text actually landed (the page may still be hydrating).
   const composer = page.locator(selectors.composer).first();
@@ -180,7 +224,22 @@ async function sendAndStreamNow(
       return "cancelled";
     }
     await page.waitForTimeout(400);
-    const fresh = (await repliesAfter(page, text)).filter((m) => !seen.has(m.id) && m.text.trim());
+    // A pre-existing row may render late after our message: skip as many copies of each text
+    // as existed before sending and are not already accounted for above our message.
+    const replies = await repliesAfter(page, text);
+    const all = countTexts(await dotTexts(page));
+    const after = countTexts(replies.map((m) => m.text));
+    const budget = new Map<string, number>();
+    for (const [t, n] of seen) budget.set(t, Math.max(0, n - ((all.get(t) ?? 0) - (after.get(t) ?? 0))));
+    const fresh = replies
+      .filter((m) => {
+        const t = normText(m.text);
+        if (!t) return false;
+        const b = budget.get(t) ?? 0;
+        if (b > 0) { budget.set(t, b - 1); return false; }
+        return true;
+      })
+      .map((m, i) => ({ ...m, id: `r${i}` }));
     for (const m of fresh) {
       const prev = emitted.get(m.id);
       if (prev === undefined) {
